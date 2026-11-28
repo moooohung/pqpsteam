@@ -346,24 +346,48 @@ pub fn inspect_fanatical(
         };
     };
     let api_url = format!("https://www.fanatical.com/api/products-group/{slug}/en");
-    let Ok(resp) = http
-        .get(api_url)
-        .header(reqwest::header::ACCEPT, "application/json")
-        .send()
-    else {
+    let referer = format!("https://www.fanatical.com/en/game/{slug}");
+    let mut last_status: Option<u16> = None;
+    let mut resp_ok = None;
+
+    for attempt in 0..2 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(800));
+        }
+        match http
+            .get(&api_url)
+            .header(reqwest::header::ACCEPT, "application/json, text/plain, */*")
+            .header(reqwest::header::REFERER, &referer)
+            .send()
+        {
+            Ok(resp) if resp.status().is_success() => {
+                resp_ok = Some(resp);
+                break;
+            }
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                last_status = Some(code);
+                if attempt == 0 && (code == 403 || code == 429 || resp.status().is_server_error()) {
+                    continue;
+                }
+                break;
+            }
+            Err(_) if attempt == 0 => continue,
+            Err(_) => break,
+        }
+    }
+
+    let Some(resp) = resp_ok else {
+        let detail = match last_status {
+            Some(code) => format!("Fanatical API {code} · 직접 확인 필요"),
+            None => "Fanatical API 조회 실패 · 직접 확인 필요".into(),
+        };
         return SiteClassification {
             status: Status::NeedsYou,
-            detail: "Fanatical API 조회 실패 · 직접 확인 필요".into(),
+            detail,
             claim_url: Some(url.to_string()),
         };
     };
-    if !resp.status().is_success() {
-        return SiteClassification {
-            status: Status::NeedsYou,
-            detail: format!("Fanatical API {} · 직접 확인 필요", resp.status().as_u16()),
-            claim_url: Some(url.to_string()),
-        };
-    }
     let Ok(doc) = resp.json::<serde_json::Value>() else {
         return SiteClassification {
             status: Status::NeedsYou,
@@ -597,6 +621,43 @@ pub fn claim_dungeonloot_key(accounts: &AccountsConfig, giveaway_url: &str) -> R
 static EXTERNAL_CLAIM_URL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)https?://(?:www\.|na\.|eu\.)?(?:gleam\.io/[a-z0-9]+(?:/[^\s"'<>)]*)?|fanatical\.com/(?:[a-z]{2}/)?(?:game|bundle|dlc)/[a-z0-9-]+|alienwarearena\.com/ucf/show/\d+[^\s"'<>)]*|freebies\.indiegala\.com/[a-z0-9-]+|indiegala\.com/(?:giveaways|store/game)/[^\s"'<>)]*|dungeonloot\.com/[a-z0-9-]+-[a-z0-9-]+|paradoxinteractive\.com/games/[^\s"'<>)]*|community\.amplitude-studios\.com[^\s"'<>)]*|paydaythegame\.com/static/payday2/social-safe[^\s"'<>)]*)"#).unwrap()
 });
+static CANON_GLEAM: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)gleam\.io/([A-Za-z0-9]{4,12})(?:/|\?|$)").unwrap());
+static CANON_AWA: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)alienwarearena\.com/ucf/show/(\d+)").unwrap());
+static CANON_DUNGEONLOOT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)dungeonloot\.com/([a-z0-9]+-[a-z0-9-]+)").unwrap());
+static CANON_IGFREE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)freebies\.indiegala\.com/([a-z0-9-]+)").unwrap());
+
+/// Maps known external giveaway URLs to a canonical `<provider>:<id>` key for cross-source dedup.
+pub fn canonical_external_target(url: &str) -> Option<String> {
+    if let Some(slug) = extract_fanatical_slug(url) {
+        return Some(format!("fanatical:{slug}"));
+    }
+    if let Some(c) = CANON_GLEAM.captures(url) {
+        return Some(format!("gleam:{}", &c[1]));
+    }
+    if let Some(c) = CANON_AWA.captures(url) {
+        return Some(format!("awa:{}", &c[1]));
+    }
+    if let Some(c) = CANON_DUNGEONLOOT.captures(url) {
+        let slug = c[1].to_ascii_lowercase();
+        if !matches!(slug.as_str(), "giveaways" | "terms-of-use" | "privacy-policy") {
+            return Some(format!("dungeonloot:{slug}"));
+        }
+    }
+    if let Some(c) = CANON_IGFREE.captures(url) {
+        return Some(format!("igfree:{}", c[1].to_ascii_lowercase()));
+    }
+    if url
+        .to_ascii_lowercase()
+        .contains("paydaythegame.com/static/payday2/social-safe")
+    {
+        return Some("payday2:social-safe".to_string());
+    }
+    None
+}
 
 pub fn extract_external_claim_url(text: &str) -> Option<String> {
     EXTERNAL_CLAIM_URL

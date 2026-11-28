@@ -24,7 +24,8 @@ const MAX_LICENSES_PER_RUN: usize = 10;
 const MAX_KEYS_PER_RUN: usize = 3;
 const MAX_THREADS_PER_RUN: usize = 12;
 const KEEP_OFFERS: usize = 200;
-const CURRENT_SCHEMA_VERSION: u32 = 1;
+const CURRENT_SCHEMA_VERSION: u32 = 2;
+const ROUTE_CACHE_TTL_SECS: u64 = 14 * 86_400;
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -61,6 +62,12 @@ struct Offer {
     notified_at: Option<u64>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+struct CachedRoute {
+    url: String,
+    checked_at: u64,
+}
+
 #[derive(Serialize, Deserialize, Default)]
 struct State {
     #[serde(default)]
@@ -70,6 +77,8 @@ struct State {
     seen_threads: BTreeSet<String>,
     #[serde(default)]
     tried_keys: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    gamerpower_routes: HashMap<String, CachedRoute>,
     #[serde(default)]
     last_run: u64,
     #[serde(default)]
@@ -169,6 +178,180 @@ fn key_id(key: &str) -> String {
     hex::encode(Sha256::digest(key.as_bytes()))
 }
 
+// ------------------------------------------------------------------ route cache & dedup
+
+fn prune_route_cache(routes: &mut HashMap<String, CachedRoute>, now_unix: u64) {
+    routes.retain(|_, v| !v.url.is_empty() && now_unix.saturating_sub(v.checked_at) < ROUTE_CACHE_TTL_SECS);
+}
+
+fn resolve_gamerpower_route<F>(
+    routes: &mut HashMap<String, CachedRoute>,
+    open_url: &str,
+    now_unix: u64,
+    fetch: F,
+) -> String
+where
+    F: FnOnce(&str) -> Option<String>,
+{
+    if let Some(entry) = routes.get(open_url)
+        && !entry.url.is_empty()
+        && now_unix.saturating_sub(entry.checked_at) < ROUTE_CACHE_TTL_SECS
+    {
+        return entry.url.clone();
+    }
+    if let Some(resolved) = fetch(open_url).filter(|s| !s.is_empty()) {
+        routes.insert(
+            open_url.to_string(),
+            CachedRoute {
+                url: resolved.clone(),
+                checked_at: now_unix,
+            },
+        );
+        return resolved;
+    }
+    open_url.to_string()
+}
+
+static TITLE_BRACKET_PREFIX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:\s*(?:\[[^\]]+\]|【[^】]+】))+\s*").unwrap());
+static TITLE_FREE_ON: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\s+(?:is\s+)?free\s+on\s+.*$").unwrap());
+static TITLE_PAREN_TAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\s*(?:\(|\[)(?:steam|pc|dlc|beta|giveaway|free|무료|스팀)(?:\)|\])").unwrap()
+});
+static TITLE_GIVEAWAY_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\s+(?:steam\s+key\s+giveaway|key\s+giveaway|steam\s+giveaway|giveaway)\s*$").unwrap()
+});
+static TITLE_KO_SUFFIX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\s*(?:무료\s*배포|무료|공짜|한정\s*무료)\s*$").unwrap());
+
+fn normalize_offer_title(title: &str) -> Option<String> {
+    let mut s = if let Some(start) = title.find('《') {
+        let rest = &title[start + '《'.len_utf8()..];
+        if let Some(end) = rest.find('》') {
+            rest[..end].to_string()
+        } else {
+            title.to_string()
+        }
+    } else {
+        title.to_string()
+    };
+    s = TITLE_BRACKET_PREFIX.replace(&s, "").to_string();
+    s = TITLE_FREE_ON.replace(&s, "").to_string();
+    s = TITLE_PAREN_TAG.replace_all(&s, " ").to_string();
+    s = TITLE_GIVEAWAY_SUFFIX.replace(&s, "").to_string();
+    s = TITLE_KO_SUFFIX.replace(&s, "").to_string();
+    let norm = s
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == ' ')
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    (norm.len() >= 5).then_some(norm)
+}
+
+fn dedup_keys(title: &str, url: &str, claim_url: Option<&str>, licenses: &[String]) -> Vec<String> {
+    let mut keys = Vec::new();
+    if licenses.len() == 1 {
+        keys.push(format!("steam:{}", licenses[0]));
+    }
+    if let Some(ext) = claim_url
+        .and_then(sites::canonical_external_target)
+        .or_else(|| sites::canonical_external_target(url))
+    {
+        keys.push(ext);
+    }
+    if let Some(norm) = normalize_offer_title(title) {
+        keys.push(format!("title:{norm}"));
+    }
+    keys
+}
+
+fn status_priority(s: Status) -> u8 {
+    match s {
+        Status::Claimed => 80,
+        Status::Owned => 70,
+        Status::RegionLocked => 60,
+        Status::NotSteam => 55,
+        Status::NotFree => 50,
+        Status::Notified => 30,
+        Status::NeedsYou => 20,
+        Status::Failed => 10,
+    }
+}
+
+fn offers_share_key(a: &[String], b: &[String]) -> bool {
+    a.iter().any(|k| b.contains(k))
+}
+
+fn merge_offer_pair(existing: &mut Offer, mut incoming: Offer) {
+    let inc_prio = status_priority(incoming.status);
+    let cur_prio = status_priority(existing.status);
+    if inc_prio > cur_prio {
+        if incoming.claim_url.is_none() {
+            incoming.claim_url = existing.claim_url.take();
+        }
+        if incoming.ends.is_none() {
+            incoming.ends = existing.ends.take();
+        }
+        if incoming.licenses.is_empty() {
+            incoming.licenses = std::mem::take(&mut existing.licenses);
+        }
+        if incoming.keys.is_empty() {
+            incoming.keys = std::mem::take(&mut existing.keys);
+        }
+        if incoming.notified_at.is_none() {
+            incoming.notified_at = existing.notified_at;
+        }
+        incoming.first_seen = incoming.first_seen.max(existing.first_seen);
+        *existing = incoming;
+    } else {
+        if existing.claim_url.is_none() {
+            existing.claim_url = incoming.claim_url;
+        }
+        if existing.ends.is_none() {
+            existing.ends = incoming.ends;
+        }
+        if existing.licenses.is_empty() {
+            existing.licenses = incoming.licenses;
+        }
+        if existing.keys.is_empty() {
+            existing.keys = incoming.keys;
+        }
+        existing.first_seen = existing.first_seen.max(incoming.first_seen);
+        if inc_prio == cur_prio
+            && (existing.detail.is_empty() || existing.detail.contains("API 403"))
+            && !incoming.detail.is_empty()
+            && !incoming.detail.contains("API 403")
+        {
+            existing.detail = incoming.detail;
+        }
+    }
+}
+
+fn upsert_offer(offers: &mut Vec<Offer>, incoming: Offer) {
+    let inc_keys = dedup_keys(&incoming.title, &incoming.url, incoming.claim_url.as_deref(), &incoming.licenses);
+    if !inc_keys.is_empty()
+        && let Some(idx) = offers.iter().position(|cur| {
+            let cur_keys = dedup_keys(&cur.title, &cur.url, cur.claim_url.as_deref(), &cur.licenses);
+            offers_share_key(&cur_keys, &inc_keys)
+        })
+    {
+        merge_offer_pair(&mut offers[idx], incoming);
+        return;
+    }
+    offers.push(incoming);
+}
+
+fn deduplicate_offers(offers: &mut Vec<Offer>) {
+    let prev = std::mem::take(offers);
+    for offer in prev {
+        upsert_offer(offers, offer);
+    }
+}
+
 // ------------------------------------------------------------------ sources
 
 #[derive(Deserialize, Clone)]
@@ -201,6 +384,8 @@ fn gamerpower(
     http: &reqwest::blocking::Client,
     list: &[GamerPower],
     known: &HashSet<String>,
+    routes: &mut HashMap<String, CachedRoute>,
+    now_unix: u64,
 ) -> Vec<Found> {
     let mut out = Vec::new();
     for g in list {
@@ -208,18 +393,15 @@ fn gamerpower(
         if known.contains(&id) || !g.status.eq_ignore_ascii_case("active") {
             continue;
         }
-        // The open link redirects to the page that hands the game out; only a Steam store page can be
-        // claimed directly here.
-        let landing = http
-            .get(&g.open_giveaway_url)
-            .send()
-            .map(|r| r.url().to_string())
-            .unwrap_or_default();
-        let url = if landing.is_empty() {
-            g.open_giveaway_url.clone()
-        } else {
-            landing
-        };
+        // The open link redirects to the page that hands the game out; cache resolved landing URLs
+        // for 14 days so repeated runs avoid hitting GamerPower's redirector unnecessarily.
+        let url = resolve_gamerpower_route(routes, &g.open_giveaway_url, now_unix, |u| {
+            http.get(u)
+                .send()
+                .ok()
+                .map(|r| r.url().to_string())
+                .filter(|s| !s.is_empty())
+        });
         let licenses = if url.contains("store.steampowered.com/") {
             licenses_in(&url)
         } else {
@@ -787,13 +969,41 @@ fn main() -> Result<()> {
 
     let mut owned = asf.owned_apps()?;
     let mut cache = sites::SteamCache::default();
+    let run_now = now();
+    prune_route_cache(&mut state.gamerpower_routes, run_now);
     let known: HashSet<String> = state.offers.iter().map(|o| o.id.clone()).collect();
     let mut errors = Vec::new();
     let mut found = Vec::new();
 
     let gp_list = match fetch_gamerpower_list(&http) {
         Ok(list) => {
-            found.extend(gamerpower(&http, &list, &known));
+            for g in &list {
+                if !g.status.eq_ignore_ascii_case("active")
+                    || state.gamerpower_routes.contains_key(&g.open_giveaway_url)
+                {
+                    continue;
+                }
+                let gp_id = format!("gamerpower:{}", g.id);
+                if let Some(existing) = state.offers.iter().find(|o| o.id == gp_id)
+                    && !existing.url.is_empty()
+                    && !existing.url.contains("gamerpower.com/open/")
+                {
+                    state.gamerpower_routes.insert(
+                        g.open_giveaway_url.clone(),
+                        CachedRoute {
+                            url: existing.url.clone(),
+                            checked_at: run_now,
+                        },
+                    );
+                }
+            }
+            found.extend(gamerpower(
+                &http,
+                &list,
+                &known,
+                &mut state.gamerpower_routes,
+                run_now,
+            ));
             list
         }
         Err(e) => {
@@ -913,12 +1123,11 @@ fn main() -> Result<()> {
 
     let (mut licenses_left, mut keys_left) = (MAX_LICENSES_PER_RUN, MAX_KEYS_PER_RUN);
     let mut key_rate_limited = false;
-    let run_now = now();
+    let mut incomplete = false;
 
     // One-time schema v1 backfill: re-evaluate older NeedsYou/NotFree offers with the new
     // classifiers, KR region-lock checks, and F2P DLC base-game claiming.
-    if state.schema_version < CURRENT_SCHEMA_VERSION {
-        let mut incomplete = false;
+    if state.schema_version < 1 {
         let mut pending_redemptions: Vec<(usize, String)> = Vec::new();
         for idx in 0..state.offers.len() {
             let status = state.offers[idx].status;
@@ -1066,9 +1275,34 @@ fn main() -> Result<()> {
                 }
             }
         }
-        if !incomplete && !args.dry_run {
-            state.schema_version = CURRENT_SCHEMA_VERSION;
+        if state.schema_version < 1 {
+            // migrated above; version bumped below after v2 migration
         }
+    }
+
+    // Schema v2 migration: retry transient Fanatical API failures and collapse cross-source duplicates.
+    if state.schema_version < 2 {
+        for idx in 0..state.offers.len() {
+            if state.offers[idx].status == Status::NeedsYou
+                && state.offers[idx].detail.contains("Fanatical API ")
+            {
+                let target = state.offers[idx]
+                    .claim_url
+                    .clone()
+                    .unwrap_or_else(|| state.offers[idx].url.clone());
+                let class = sites::inspect_fanatical(&http, &target, &owned, run_now);
+                state.offers[idx].status = class.status;
+                state.offers[idx].detail = class.detail;
+                if class.claim_url.is_some() {
+                    state.offers[idx].claim_url = class.claim_url;
+                }
+            }
+        }
+        deduplicate_offers(&mut state.offers);
+    }
+
+    if state.schema_version < CURRENT_SCHEMA_VERSION && !incomplete && !args.dry_run {
+        state.schema_version = CURRENT_SCHEMA_VERSION;
     }
 
     for mut f in found {
@@ -1079,6 +1313,45 @@ fn main() -> Result<()> {
         {
             state.seen_threads.insert(thread.clone());
             continue;
+        }
+
+        // Cross-source pre-claim dedup: avoid redundant ASF/API work when the same game or external
+        // giveaway URL is already tracked from another feed or board.
+        let f_keys = dedup_keys(&f.title, &f.url, f.claim_url.as_deref(), &f.licenses);
+        if !f_keys.is_empty()
+            && let Some(match_idx) = state.offers.iter().position(|o| {
+                let o_keys = dedup_keys(&o.title, &o.url, o.claim_url.as_deref(), &o.licenses);
+                offers_share_key(&o_keys, &f_keys)
+            })
+        {
+            let cur_status = state.offers[match_idx].status;
+            if matches!(
+                cur_status,
+                Status::Claimed | Status::Owned | Status::RegionLocked | Status::NotSteam
+            ) {
+                if let Origin::Thread(thread) | Origin::Post(thread) = &f.origin {
+                    state.seen_threads.insert(thread.clone());
+                }
+                println!(
+                    "{}: duplicate of {} ({:?}), skipping",
+                    f.id, state.offers[match_idx].id, cur_status
+                );
+                continue;
+            }
+            if matches!(cur_status, Status::Notified | Status::NeedsYou)
+                && f.licenses.is_empty()
+                && f.keys.is_empty()
+                && !f.dungeonloot_claim
+                && !state.offers[match_idx].detail.contains("API 403")
+            {
+                if state.offers[match_idx].claim_url.is_none() && f.claim_url.is_some() {
+                    state.offers[match_idx].claim_url = f.claim_url.clone();
+                }
+                if let Origin::Thread(thread) | Origin::Post(thread) = &f.origin {
+                    state.seen_threads.insert(thread.clone());
+                }
+                continue;
+            }
         }
 
         let mut offer = Offer {
@@ -1103,7 +1376,7 @@ fn main() -> Result<()> {
                 state.seen_threads.insert(thread.clone());
             }
             println!("{}: {:?} {}", offer.id, offer.status, offer.title);
-            state.offers.push(offer);
+            upsert_offer(&mut state.offers, offer);
             continue;
         }
 
@@ -1122,21 +1395,21 @@ fn main() -> Result<()> {
                     offer.status = Status::NotFree;
                     offer.detail = "DungeonLoot 재고 소진 (0%)".into();
                     println!("{}: {:?} {}", offer.id, offer.status, offer.title);
-                    state.offers.push(offer);
+                    upsert_offer(&mut state.offers, offer);
                     continue;
                 }
                 Ok(sites::DungeonLootClaim::NeedsHuman(reason)) => {
                     offer.status = Status::NeedsYou;
                     offer.detail = reason;
                     println!("{}: {:?} {}", offer.id, offer.status, offer.title);
-                    state.offers.push(offer);
+                    upsert_offer(&mut state.offers, offer);
                     continue;
                 }
                 Err(e) => {
                     errors.push(format!("DungeonLoot({}): {e:#}", f.id));
                     offer.status = Status::NeedsYou;
                     offer.detail = format!("DungeonLoot 자동 수령 실패 · 직접 확인 필요 ({e})");
-                    state.offers.push(offer);
+                    upsert_offer(&mut state.offers, offer);
                     continue;
                 }
             }
@@ -1234,7 +1507,58 @@ fn main() -> Result<()> {
             state.seen_threads.insert(thread.clone());
         }
         println!("{}: {:?} {}", offer.id, offer.status, offer.title);
-        state.offers.push(offer);
+        upsert_offer(&mut state.offers, offer);
+    }
+
+    // Retry DungeonLoot waiting offers once accounts.json is configured (bounded by MAX_KEYS_PER_RUN).
+    if accounts.dungeonloot.is_some() && !args.dry_run {
+        for idx in 0..state.offers.len() {
+            if keys_left == 0 || key_rate_limited {
+                break;
+            }
+            if !state.offers[idx].id.starts_with("dungeonloot:")
+                || state.offers[idx].status != Status::NeedsYou
+                || !state.offers[idx].detail.contains("accounts.json")
+            {
+                continue;
+            }
+            let url = state.offers[idx].url.clone();
+            match sites::claim_dungeonloot_key(&accounts, &url) {
+                Ok(sites::DungeonLootClaim::Key(key)) => {
+                    if !state.tried_keys.contains(&key_id(&key)) {
+                        let (granted, owned_any, retry, details) = redeem_keys(
+                            &asf,
+                            &mut state,
+                            std::slice::from_ref(&key),
+                            &mut keys_left,
+                            &mut key_rate_limited,
+                            args.dry_run,
+                        )?;
+                        if !retry {
+                            state.offers[idx].keys = vec![mask(&key)];
+                            state.offers[idx].status = if granted {
+                                Status::Claimed
+                            } else if owned_any {
+                                Status::Owned
+                            } else {
+                                Status::NotFree
+                            };
+                            state.offers[idx].detail = details.join("\n");
+                        }
+                    }
+                }
+                Ok(sites::DungeonLootClaim::OutOfStock) => {
+                    state.offers[idx].status = Status::NotFree;
+                    state.offers[idx].detail = "DungeonLoot 재고 소진 (0%)".into();
+                }
+                Ok(sites::DungeonLootClaim::NeedsHuman(reason)) => {
+                    state.offers[idx].detail = reason;
+                }
+                Err(e) => {
+                    errors.push(format!("DungeonLoot({}): {e:#}", state.offers[idx].id));
+                }
+            }
+        }
     }
 
     // Batch-notify only when explicitly enabled via --notify-discord.
@@ -1459,5 +1783,148 @@ mod tests {
             1_700_000_000,
         );
         assert_eq!(ingame.status, Status::NotSteam);
+    }
+
+    #[test]
+    fn gamerpower_route_cache_hits_within_14_days_and_expires_after() {
+        let mut routes = HashMap::new();
+        let open = "https://www.gamerpower.com/open/example";
+        let t0 = 1_700_000_000;
+
+        // Failed lookup is not cached.
+        let miss = resolve_gamerpower_route(&mut routes, open, t0, |_| None);
+        assert_eq!(miss, open);
+        assert!(routes.is_empty());
+
+        // Successful lookup is cached.
+        let resolved = resolve_gamerpower_route(&mut routes, open, t0, |_| {
+            Some("https://store.steampowered.com/app/12345/".into())
+        });
+        assert_eq!(resolved, "https://store.steampowered.com/app/12345/");
+        assert_eq!(routes.len(), 1);
+
+        // Within 14 days: closure must not be called.
+        let cached = resolve_gamerpower_route(&mut routes, open, t0 + ROUTE_CACHE_TTL_SECS - 1, |_| {
+            panic!("cache hit should not call fetch")
+        });
+        assert_eq!(cached, "https://store.steampowered.com/app/12345/");
+
+        // At 14 days: expired and re-fetched.
+        let refreshed = resolve_gamerpower_route(&mut routes, open, t0 + ROUTE_CACHE_TTL_SECS, |_| {
+            Some("https://www.fanatical.com/en/game/example".into())
+        });
+        assert_eq!(refreshed, "https://www.fanatical.com/en/game/example");
+
+        // Prune drops expired entries only.
+        routes.insert(
+            "https://www.gamerpower.com/open/stale".into(),
+            CachedRoute {
+                url: "https://example.com".into(),
+                checked_at: t0,
+            },
+        );
+        prune_route_cache(&mut routes, t0 + ROUTE_CACHE_TTL_SECS + 10);
+        assert_eq!(routes.len(), 1);
+        assert!(routes.contains_key(open));
+    }
+
+    #[test]
+    fn cross_source_dedup_collapses_fanatical_igb_keylol_and_preserves_distinct_dlcs() {
+        let igb_offer = Offer {
+            id: "igb:vertical-drop-heroes-hd-is-free-on-fanatical".into(),
+            source: "IndieGameBundles".into(),
+            title: "Vertical Drop Heroes HD is free on Fanatical".into(),
+            url: "https://www.indiegamebundles.com/vertical-drop-heroes-hd-is-free-on-fanatical/".into(),
+            claim_url: Some("https://www.fanatical.com/en/game/vertical-drop-heroes-hd".into()),
+            ends: None,
+            licenses: Vec::new(),
+            keys: Vec::new(),
+            status: Status::NeedsYou,
+            detail: "Fanatical API 403 · 직접 확인 필요".into(),
+            first_seen: 100,
+            notified_at: None,
+        };
+        let gp_offer = Offer {
+            id: "gamerpower:3859".into(),
+            source: "GamerPower".into(),
+            title: "Vertical Drop Heroes HD Giveaway".into(),
+            url: "https://www.fanatical.com/en/game/vertical-drop-heroes-hd".into(),
+            claim_url: Some("https://www.fanatical.com/en/game/vertical-drop-heroes-hd".into()),
+            ends: None,
+            licenses: Vec::new(),
+            keys: Vec::new(),
+            status: Status::RegionLocked,
+            detail: "Fanatical 한국(KR) 활성화 제한".into(),
+            first_seen: 90,
+            notified_at: None,
+        };
+        let keylol_offer = Offer {
+            id: "keylol:t999".into(),
+            source: "Keylol".into(),
+            title: "【Fanatical】地區限定限量免費領取《Vertical Drop Heroes HD》".into(),
+            url: "https://keylol.com/t999-1-1".into(),
+            claim_url: None,
+            ends: None,
+            licenses: Vec::new(),
+            keys: Vec::new(),
+            status: Status::NeedsYou,
+            detail: "Fanatical 로그인·Turnstile 확인 필요".into(),
+            first_seen: 80,
+            notified_at: None,
+        };
+        let mut offers = vec![igb_offer, gp_offer, keylol_offer];
+        deduplicate_offers(&mut offers);
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].status, Status::RegionLocked);
+        assert_eq!(offers[0].id, "gamerpower:3859");
+        assert_eq!(offers[0].first_seen, 100);
+
+        // Distinct DLCs must NOT collapse into one offer.
+        let dlc_a = Offer {
+            id: "gamerpower:10".into(),
+            source: "GamerPower".into(),
+            title: "World of Warships — Starter Pack".into(),
+            url: "https://store.steampowered.com/app/100001/".into(),
+            claim_url: None,
+            ends: None,
+            licenses: vec!["a/100001".into()],
+            keys: Vec::new(),
+            status: Status::Claimed,
+            detail: "ok".into(),
+            first_seen: 100,
+            notified_at: None,
+        };
+        let dlc_b = Offer {
+            id: "gamerpower:11".into(),
+            source: "GamerPower".into(),
+            title: "World of Warships — Holiday Pack".into(),
+            url: "https://store.steampowered.com/app/100002/".into(),
+            claim_url: None,
+            ends: None,
+            licenses: vec!["a/100002".into()],
+            keys: Vec::new(),
+            status: Status::Claimed,
+            detail: "ok".into(),
+            first_seen: 101,
+            notified_at: None,
+        };
+        let same_steam = Offer {
+            id: "igb:starter".into(),
+            source: "IndieGameBundles".into(),
+            title: "Starter Pack Free".into(),
+            url: "https://www.indiegamebundles.com/starter/".into(),
+            claim_url: None,
+            ends: None,
+            licenses: vec!["a/100001".into()],
+            keys: Vec::new(),
+            status: Status::Owned,
+            detail: "owned".into(),
+            first_seen: 102,
+            notified_at: None,
+        };
+        let mut dlc_offers = vec![dlc_a, dlc_b, same_steam];
+        deduplicate_offers(&mut dlc_offers);
+        assert_eq!(dlc_offers.len(), 2);
+        assert_eq!(dlc_offers[0].status, Status::Claimed);
     }
 }
