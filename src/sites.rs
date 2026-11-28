@@ -2,7 +2,7 @@ use crate::{Status, keys_in, licenses_in, plain};
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -831,6 +831,162 @@ pub fn fetch_steam_specials(
     Ok(out)
 }
 
+// ------------------------------------------------------------------ IndieGameBundles RSS
+
+static RSS_ITEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<item>(.*?)</item>").unwrap());
+static RSS_TITLE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>").unwrap());
+static RSS_LINK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<link>(?:<!\[CDATA\[)?\s*(https?://[^\s<]+?)\s*(?:\]\]>)?</link>").unwrap());
+static IGB_NON_STEAM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bon\s+gog\b|\bepic\s+games\b|\bprime\s+gaming\b|\bubisoft\b|\bea\s+app\b|\bxbox\b|\bplaystation\b|\bitch\.io\b|\bandroid\b|\bios\b").unwrap()
+});
+static IGB_OTHER_SITE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:fanatical|indiegala|gleam|alienware|humble)\b").unwrap()
+});
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndieBundleItem {
+    pub id: String,
+    pub thread: String,
+    pub title: String,
+    pub url: String,
+    pub licenses: Vec<String>,
+    pub keys: Vec<String>,
+    pub claim_url: Option<String>,
+}
+
+pub fn parse_indiegamebundles_rss(xml: &str) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    for c in RSS_ITEM.captures_iter(xml) {
+        let block = &c[1];
+        let Some(t) = RSS_TITLE.captures(block) else { continue };
+        let Some(l) = RSS_LINK.captures(block) else { continue };
+        let title = plain(&t[1]).replace("&#038;", "&").replace("&#8217;", "'");
+        let link = l[1].trim().to_string();
+        let slug = link.trim_end_matches('/').rsplit('/').next().unwrap_or_default().to_string();
+        if !slug.is_empty() && !title.is_empty() {
+            out.push((slug, title, link));
+        }
+    }
+    out
+}
+
+pub fn parse_indiegamebundles_article(title: &str, html: &str) -> (Vec<String>, Vec<String>, Option<String>) {
+    let mut body = crate::between(html, "td-post-content", "td_block_related_posts");
+    if body.is_empty() {
+        body = crate::between(html, "tdb_single_content", "</article>");
+    }
+    if body.is_empty() {
+        body = html;
+    }
+    let licenses = if IGB_OTHER_SITE.is_match(title) {
+        Vec::new()
+    } else {
+        licenses_in(body)
+    };
+    let keys = keys_in(body);
+    let claim_url = extract_external_claim_url(body);
+    (licenses, keys, claim_url)
+}
+
+pub fn scan_indiegamebundles(
+    http: &reqwest::blocking::Client,
+    seen: &BTreeSet<String>,
+) -> Result<Vec<IndieBundleItem>> {
+    let xml = http
+        .get("https://www.indiegamebundles.com/category/free/feed/")
+        .send()?
+        .error_for_status()?
+        .text()?;
+    let mut out = Vec::new();
+    for (slug, title, url) in parse_indiegamebundles_rss(&xml) {
+        let thread = format!("igb:{slug}");
+        if seen.contains(&thread) || IGB_NON_STEAM.is_match(&title) {
+            continue;
+        }
+        if out.len() >= crate::MAX_THREADS_PER_RUN {
+            break;
+        }
+        let Ok(resp) = http.get(&url).send() else { continue };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(html) = resp.text() else { continue };
+        let (licenses, keys, claim_url) = parse_indiegamebundles_article(&title, &html);
+        out.push(IndieBundleItem {
+            id: thread.clone(),
+            thread,
+            title,
+            url,
+            licenses,
+            keys,
+            claim_url,
+        });
+    }
+    Ok(out)
+}
+
+// ------------------------------------------------------------------ CheapShark Free Steam Deals
+
+pub fn parse_cheapshark_deals(
+    doc: &serde_json::Value,
+    known: &HashSet<String>,
+    owned: &HashSet<u64>,
+) -> Vec<(u64, String)> {
+    let Some(items) = doc.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let price = item
+            .get("salePrice")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(1.0);
+        if price > 0.0 {
+            continue;
+        }
+        let Some(appid) = item
+            .get("steamAppID")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let id = format!("cheapshark:{appid}");
+        if known.contains(&id) || owned.contains(&appid) || out.iter().any(|(a, _)| *a == appid) {
+            continue;
+        }
+        let title = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !title.is_empty() {
+            out.push((appid, title));
+        }
+    }
+    out
+}
+
+pub fn fetch_cheapshark_free(
+    known: &HashSet<String>,
+    owned: &HashSet<u64>,
+) -> Result<Vec<(u64, String)>> {
+    let client = reqwest::blocking::Client::builder()
+        .user_agent("freegames-hunter/0.2")
+        .timeout(Duration::from_secs(20))
+        .build()?;
+    let doc: serde_json::Value = client
+        .get("https://www.cheapshark.com/api/1.0/deals?storeID=1&upperPrice=0&pageSize=20")
+        .send()?
+        .error_for_status()?
+        .json()?;
+    Ok(parse_cheapshark_deals(&doc, known, owned))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -964,5 +1120,43 @@ mod tests {
     fn parses_steam_specials_rows() {
         let html = r#"<a data-ds-appid="12345" href="https://store.steampowered.com/app/12345/"><span class="title">Free Game</span></a>"#;
         assert_eq!(parse_steam_specials_html(html), vec![(12345, "Free Game".into())]);
+    }
+
+    #[test]
+    fn parses_indiegamebundles_rss_and_article() {
+        let rss = r#"<rss><channel>
+            <item><title>Demon Sighting is free on Steam</title><link>https://www.indiegamebundles.com/demon-sighting-is-free-on-steam/</link></item>
+            <item><title>Vertical Drop Heroes HD is free on Fanatical</title><link>https://www.indiegamebundles.com/vertical-drop-fanatical/</link></item>
+        </channel></rss>"#;
+        let rows = parse_indiegamebundles_rss(rss);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "demon-sighting-is-free-on-steam");
+
+        let html = r#"<div class="td-post-content"><a href="https://store.steampowered.com/app/1697310/Demon_Sighting/">Get</a></div><div class="td_block_related_posts"></div>"#;
+        let (lics, keys, ext) = parse_indiegamebundles_article("Demon Sighting is free on Steam", html);
+        assert_eq!(lics, vec!["a/1697310".to_string()]);
+        assert!(keys.is_empty());
+        assert!(ext.is_none());
+
+        let fan_html = r#"<div class="td-post-content"><a href="https://store.steampowered.com/app/311480/">Info</a><a href="https://www.fanatical.com/en/game/vertical-drop-heroes-hd">Claim</a></div><div class="td_block_related_posts"></div>"#;
+        let (lics2, _, ext2) = parse_indiegamebundles_article("Vertical Drop Heroes HD is free on Fanatical", fan_html);
+        assert!(lics2.is_empty());
+        assert_eq!(ext2.as_deref(), Some("https://www.fanatical.com/en/game/vertical-drop-heroes-hd"));
+    }
+
+    #[test]
+    fn parses_cheapshark_free_deals() {
+        let doc: serde_json::Value = serde_json::from_str(
+            r#"[
+              {"title":"Free Game","steamAppID":"1111","salePrice":"0.00"},
+              {"title":"Paid Game","steamAppID":"2222","salePrice":"1.99"},
+              {"title":"Owned Game","steamAppID":"3333","salePrice":"0.00"}
+            ]"#,
+        )
+        .unwrap();
+        let known = HashSet::new();
+        let mut owned = HashSet::new();
+        owned.insert(3333);
+        assert_eq!(parse_cheapshark_deals(&doc, &known, &owned), vec![(1111, "Free Game".into())]);
     }
 }

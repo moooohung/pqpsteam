@@ -109,17 +109,40 @@ fn now() -> u64 {
 }
 
 static STORE_LINK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"store\.steampowered\.com/(app|sub)/(\d{1,10})").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)(?:store\.steampowered\.com|steamdb\.info)/(app|sub)/(\d{1,10})").unwrap());
+static COMMUNITY_LINK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:steamcommunity\.com/app/|steam://(?:install|launch|run)/)(\d{1,10})").unwrap());
+static FREE_LIC_CALL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)AddFreeLicense\s*\(\s*(\d{1,10})").unwrap());
+static ADDLIC_CMD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)!?addlicense\s+\S+\s+((?:(?:app|sub|a|s)/\d{1,10}[\s,]*)+)").unwrap());
+static ADDLIC_TOKEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(app|sub|a|s)/(\d{1,10})").unwrap());
 static STEAM_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b[A-Z0-9]{5}-[A-Z0-9]{5}-[A-Z0-9]{5}(?:-[A-Z0-9]{5}-[A-Z0-9]{5})?\b").unwrap()
 });
 
 pub(crate) fn licenses_in(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for c in STORE_LINK.captures_iter(text) {
-        let l = format!("{}/{}", if &c[1] == "app" { "a" } else { "s" }, &c[2]);
+    let mut push = |l: String| {
         if !out.contains(&l) {
             out.push(l);
+        }
+    };
+    for c in STORE_LINK.captures_iter(text) {
+        let prefix = if c[1].eq_ignore_ascii_case("app") { "a" } else { "s" };
+        push(format!("{prefix}/{}", &c[2]));
+    }
+    for c in COMMUNITY_LINK.captures_iter(text) {
+        push(format!("a/{}", &c[1]));
+    }
+    for c in FREE_LIC_CALL.captures_iter(text) {
+        push(format!("s/{}", &c[1]));
+    }
+    for c in ADDLIC_CMD.captures_iter(text) {
+        for tok in ADDLIC_TOKEN.captures_iter(&c[1]) {
+            let prefix = if tok[1].to_ascii_lowercase().starts_with('a') { "a" } else { "s" };
+            push(format!("{prefix}/{}", &tok[2]));
         }
     }
     out
@@ -368,6 +391,17 @@ static BOARDS: LazyLock<Vec<Board>> = LazyLock::new(|| {
             wanted: vec![re(FREE_WORD)],
             body: (r#"<div class="article-body""#, r#"<div class="vote-area""#),
             via_pc: true,
+        },
+        Board {
+            key: "clien",
+            source: "클리앙 알뜰구매",
+            tag: "clien",
+            list: "https://www.clien.net/service/board/jirum",
+            post: "https://www.clien.net/service/board/jirum/{}",
+            row: re(r#"(?s)<a[^>]*href="/service/board/jirum/(\d+)[^"]*"[^>]*data-role="list-title-text"[^>]*>(.*?)</a>"#),
+            wanted: vec![re(STEAM_WORD), re(FREE_WORD)],
+            body: (r#"class="post_content"#, r#"id="comment-head""#),
+            via_pc: false,
         },
     ]
 });
@@ -677,10 +711,15 @@ struct Args {
     bot: String,
     discord_webhook_file: Option<PathBuf>,
     accounts_file: Option<PathBuf>,
+    notify_discord: bool,
     dry_run: bool,
 }
 
-fn parse_args() -> Result<Args> {
+fn parse_args_from<I, S>(iter: I) -> Result<Args>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
     let mut args = Args {
         state: PathBuf::from("/var/lib/freegames/state.json"),
         asf_config: PathBuf::from("/opt/asf/config/ASF.json"),
@@ -688,9 +727,10 @@ fn parse_args() -> Result<Args> {
         bot: "main".into(),
         discord_webhook_file: None,
         accounts_file: None,
+        notify_discord: false,
         dry_run: false,
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = iter.into_iter().map(Into::into);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--state" => args.state = it.next().context("--state needs a path")?.into(),
@@ -703,11 +743,16 @@ fn parse_args() -> Result<Args> {
             "--accounts-file" => {
                 args.accounts_file = Some(it.next().context("--accounts-file needs a path")?.into())
             }
+            "--notify-discord" => args.notify_discord = true,
             "--dry-run" => args.dry_run = true,
             other => bail!("unknown argument {other}"),
         }
     }
     Ok(args)
+}
+
+fn parse_args() -> Result<Args> {
+    parse_args_from(std::env::args().skip(1))
 }
 
 fn load_state(path: &Path) -> Result<State> {
@@ -818,6 +863,52 @@ fn main() -> Result<()> {
             }
         }
         Err(e) => errors.push(format!("Steam Store: {e:#}")),
+    }
+    match sites::scan_indiegamebundles(&http, &state.seen_threads) {
+        Ok(list) => {
+            for item in list {
+                found.push(Found {
+                    id: item.id,
+                    source: "IndieGameBundles",
+                    title: item.title,
+                    url: item.url,
+                    claim_url: item.claim_url,
+                    ends: None,
+                    licenses: item.licenses,
+                    keys: item.keys,
+                    offer_type: String::new(),
+                    description: String::new(),
+                    instructions: String::new(),
+                    pre_status: None,
+                    dungeonloot_claim: false,
+                    origin: Origin::Post(item.thread),
+                });
+            }
+        }
+        Err(e) => errors.push(format!("IndieGameBundles: {e:#}")),
+    }
+    match sites::fetch_cheapshark_free(&known, &owned) {
+        Ok(list) => {
+            for (appid, title) in list {
+                found.push(Found {
+                    id: format!("cheapshark:{appid}"),
+                    source: "CheapShark",
+                    title,
+                    url: format!("https://store.steampowered.com/app/{appid}/"),
+                    claim_url: None,
+                    ends: None,
+                    licenses: vec![format!("a/{appid}")],
+                    keys: Vec::new(),
+                    offer_type: String::new(),
+                    description: String::new(),
+                    instructions: String::new(),
+                    pre_status: None,
+                    dungeonloot_claim: false,
+                    origin: Origin::Listing,
+                });
+            }
+        }
+        Err(e) => errors.push(format!("CheapShark: {e:#}")),
     }
 
     let (mut licenses_left, mut keys_left) = (MAX_LICENSES_PER_RUN, MAX_KEYS_PER_RUN);
@@ -1141,7 +1232,7 @@ fn main() -> Result<()> {
         state.offers.push(offer);
     }
 
-    // Batch-notify the phone via Discord for every unnotified NeedsYou offer.
+    // Batch-notify only when explicitly enabled via --notify-discord.
     let pending_indices: Vec<usize> = state
         .offers
         .iter()
@@ -1149,7 +1240,7 @@ fn main() -> Result<()> {
         .filter(|(_, o)| o.status == Status::NeedsYou && o.notified_at.is_none())
         .map(|(i, _)| i)
         .collect();
-    if !pending_indices.is_empty() {
+    if args.notify_discord && !pending_indices.is_empty() {
         let notify_items: Vec<notify::NotifyItem> = pending_indices
             .iter()
             .map(|&i| {
@@ -1220,8 +1311,34 @@ mod tests {
 
     #[test]
     fn store_links_become_asf_licenses() {
-        let text = r#"<a href="https://store.steampowered.com/app/4622110/x/">x</a> store.steampowered.com/sub/303386 store.steampowered.com/app/4622110"#;
-        assert_eq!(licenses_in(text), vec!["a/4622110".to_string(), "s/303386".to_string()]);
+        let text = r#"<a href="https://store.steampowered.com/app/4622110/x/">x</a> store.steampowered.com/sub/303386 store.steampowered.com/app/4622110 https://steamdb.info/sub/98765/ steam://install/777 AddFreeLicense(555) !addlicense asf a/888,sub/999"#;
+        assert_eq!(
+            licenses_in(text),
+            vec![
+                "a/4622110".to_string(),
+                "s/303386".to_string(),
+                "s/98765".to_string(),
+                "a/777".to_string(),
+                "s/555".to_string(),
+                "a/888".to_string(),
+                "s/999".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn clien_rows_and_default_no_discord() {
+        let cl = r#"<a class="list_subject" href="/service/board/jirum/19299738?od=T31" data-role="list-title-text"> [스팀] 테스트 게임 무료 배포 </a>
+            <a class="list_subject" href="/service/board/jirum/19299739?od=T31" data-role="list-title-text"> [스팀] 50% 할인 세일 </a>"#;
+        assert_eq!(
+            board("clien").rows(cl),
+            vec![("19299738".to_string(), "[스팀] 테스트 게임 무료 배포".to_string())]
+        );
+        let parsed = parse_args_from(["--dry-run"]).unwrap();
+        assert!(!parsed.notify_discord);
+        assert!(parsed.dry_run);
+        let parsed_on = parse_args_from(["--notify-discord"]).unwrap();
+        assert!(parsed_on.notify_discord);
     }
 
     fn board(key: &str) -> &'static Board {
