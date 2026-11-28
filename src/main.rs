@@ -1,18 +1,22 @@
 //! Finds free Steam games and keys announced outside Steam's own free-package feed and claims what
-//! needs no person: Steam store promotions (ASF `addlicense`) and keys posted as plain text (ASF
-//! `redeem`). Offers that need a site login or a human check are listed for the owner with a link.
-//! The avr dashboard reads the state file this writes.
+//! needs no person: Steam store promotions (ASF `addlicense`, including F2P base games for free
+//! DLCs), DungeonLoot keys when configured, and keys posted as plain text (ASF `redeem`). Offers
+//! that need a login or CAPTCHA are classified (including KR region-lock detection) and batched into
+//! a Discord notification; avr.pqp.me reads the state file this writes.
+
+mod notify;
+mod sites;
 
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const UA: &str = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36";
+pub(crate) const UA: &str = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36";
 // Steam grants at most about 50 free licenses an hour and FreePackages already spends up to 25 of
 // them every 90 minutes; at two runs an hour these caps leave it room.
 const MAX_LICENSES_PER_RUN: usize = 10;
@@ -20,15 +24,19 @@ const MAX_LICENSES_PER_RUN: usize = 10;
 const MAX_KEYS_PER_RUN: usize = 3;
 const MAX_THREADS_PER_RUN: usize = 12;
 const KEEP_OFFERS: usize = 200;
+const CURRENT_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
-enum Status {
+pub(crate) enum Status {
     Claimed,
     Owned,
     NotFree,
+    RegionLocked,
+    NotSteam,
     Failed,
     NeedsYou,
+    Notified,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -37,6 +45,8 @@ struct Offer {
     source: String,
     title: String,
     url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claim_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ends: Option<String>,
     #[serde(default)]
@@ -47,10 +57,14 @@ struct Offer {
     status: Status,
     detail: String,
     first_seen: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notified_at: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
 struct State {
+    #[serde(default)]
+    schema_version: u32,
     offers: Vec<Offer>,
     #[serde(default)]
     seen_threads: BTreeSet<String>,
@@ -68,7 +82,7 @@ enum Origin {
     Listing,
     /// A forum thread about one offer: listed for the owner either way, read once.
     Thread(String),
-    /// A board post: dropped as chatter unless it carries a store link or key, read once.
+    /// A board post: dropped as chatter unless it carries a store link, key, or giveaway URL, read once.
     Post(String),
 }
 
@@ -78,9 +92,15 @@ struct Found {
     source: &'static str,
     title: String,
     url: String,
+    claim_url: Option<String>,
     ends: Option<String>,
     licenses: Vec<String>,
     keys: Vec<String>,
+    offer_type: String,
+    description: String,
+    instructions: String,
+    pre_status: Option<(Status, String)>,
+    dungeonloot_claim: bool,
     origin: Origin,
 }
 
@@ -94,7 +114,7 @@ static STEAM_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b[A-Z0-9]{5}-[A-Z0-9]{5}-[A-Z0-9]{5}(?:-[A-Z0-9]{5}-[A-Z0-9]{5})?\b").unwrap()
 });
 
-fn licenses_in(text: &str) -> Vec<String> {
+pub(crate) fn licenses_in(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for c in STORE_LINK.captures_iter(text) {
         let l = format!("{}/{}", if &c[1] == "app" { "a" } else { "s" }, &c[2]);
@@ -105,7 +125,7 @@ fn licenses_in(text: &str) -> Vec<String> {
     out
 }
 
-fn keys_in(text: &str) -> Vec<String> {
+pub(crate) fn keys_in(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for m in STEAM_KEY.find_iter(text) {
         // Placeholders such as AAAAA-BBBBB-CCCCC or XXXXX-XXXXX-XXXXX are examples, not keys.
@@ -128,10 +148,16 @@ fn key_id(key: &str) -> String {
 
 // ------------------------------------------------------------------ sources
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct GamerPower {
     id: u64,
     title: String,
+    #[serde(default, rename = "type")]
+    offer_type: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    instructions: String,
     #[serde(default)]
     end_date: String,
     #[serde(default)]
@@ -139,12 +165,20 @@ struct GamerPower {
     open_giveaway_url: String,
 }
 
-fn gamerpower(http: &reqwest::blocking::Client, known: &HashSet<String>) -> Result<Vec<Found>> {
+fn fetch_gamerpower_list(http: &reqwest::blocking::Client) -> Result<Vec<GamerPower>> {
     let list: Vec<GamerPower> = http
         .get("https://www.gamerpower.com/api/giveaways?platform=steam")
         .send()?
         .error_for_status()?
         .json()?;
+    Ok(list)
+}
+
+fn gamerpower(
+    http: &reqwest::blocking::Client,
+    list: &[GamerPower],
+    known: &HashSet<String>,
+) -> Vec<Found> {
     let mut out = Vec::new();
     for g in list {
         let id = format!("gamerpower:{}", g.id);
@@ -152,21 +186,41 @@ fn gamerpower(http: &reqwest::blocking::Client, known: &HashSet<String>) -> Resu
             continue;
         }
         // The open link redirects to the page that hands the game out; only a Steam store page can be
-        // claimed here.
-        let landing = http.get(&g.open_giveaway_url).send().map(|r| r.url().to_string()).unwrap_or_default();
-        let licenses = if landing.contains("store.steampowered.com/") { licenses_in(&landing) } else { Vec::new() };
+        // claimed directly here.
+        let landing = http
+            .get(&g.open_giveaway_url)
+            .send()
+            .map(|r| r.url().to_string())
+            .unwrap_or_default();
+        let url = if landing.is_empty() {
+            g.open_giveaway_url.clone()
+        } else {
+            landing
+        };
+        let licenses = if url.contains("store.steampowered.com/") {
+            licenses_in(&url)
+        } else {
+            Vec::new()
+        };
+        let claim_url = sites::extract_external_claim_url(&url);
         out.push(Found {
             id,
             source: "GamerPower",
-            title: g.title,
-            url: if landing.is_empty() { g.open_giveaway_url } else { landing },
-            ends: (!g.end_date.is_empty() && g.end_date != "N/A").then_some(g.end_date),
+            title: g.title.clone(),
+            url,
+            claim_url,
+            ends: (!g.end_date.is_empty() && g.end_date != "N/A").then_some(g.end_date.clone()),
             licenses,
             keys: Vec::new(),
+            offer_type: g.offer_type.clone(),
+            description: g.description.clone(),
+            instructions: g.instructions.clone(),
+            pre_status: None,
+            dungeonloot_claim: false,
             origin: Origin::Listing,
         });
     }
-    Ok(out)
+    out
 }
 
 static KEYLOL_THREAD: LazyLock<Regex> =
@@ -181,6 +235,30 @@ static KEYLOL_OTHER_SITE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^【[^】]*(?:fanatical|indiegala|humble|alienware|awa|gamesplanet|gmg|green man|gleam|freeanywhere)|freeanywhere|完成任务").unwrap()
 });
 
+fn is_keylol_permission_denied(html: &str) -> bool {
+    html.contains("阅读权限高于") || html.contains("抱歉，本帖要求阅读权限")
+}
+
+fn parse_keylol_thread_body(title: &str, body: &str) -> (Vec<String>, Vec<String>, Option<String>, Option<(Status, String)>) {
+    if is_keylol_permission_denied(body) {
+        return (
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some((Status::NotFree, "Keylol 열람 권한(20+) 필요 글".into())),
+        );
+    }
+    let post = KEYLOL_FIRST_POST
+        .captures(body)
+        .map(|p| p[1].to_string())
+        .unwrap_or_default();
+    let on_steam = !KEYLOL_OTHER_SITE.is_match(title);
+    let licenses = if on_steam { licenses_in(&post) } else { Vec::new() };
+    let keys = keys_in(&post);
+    let claim_url = sites::extract_external_claim_url(&post);
+    (licenses, keys, claim_url, None)
+}
+
 fn keylol(http: &reqwest::blocking::Client, seen: &BTreeSet<String>) -> Result<Vec<Found>> {
     let page = http.get("https://keylol.com/f319-1").send()?.error_for_status()?.text()?;
     let mut out = Vec::new();
@@ -194,17 +272,21 @@ fn keylol(http: &reqwest::blocking::Client, seen: &BTreeSet<String>) -> Result<V
         }
         let url = format!("https://keylol.com/{tid}-1-1");
         let body = http.get(&url).send()?.error_for_status()?.text()?;
-        let post = KEYLOL_FIRST_POST.captures(&body).map(|p| p[1].to_string()).unwrap_or_default();
-        // Titles often name only the game; a thread that names no other site points at the Steam store.
-        let on_steam = !KEYLOL_OTHER_SITE.is_match(&title);
+        let (licenses, keys, claim_url, pre_status) = parse_keylol_thread_body(&title, &body);
         out.push(Found {
             id: format!("keylol:{tid}"),
             source: "Keylol",
             title,
             url,
+            claim_url,
             ends: None,
-            licenses: if on_steam { licenses_in(&post) } else { Vec::new() },
-            keys: keys_in(&post),
+            licenses,
+            keys,
+            offer_type: String::new(),
+            description: String::new(),
+            instructions: String::new(),
+            pre_status,
+            dungeonloot_claim: false,
             origin: Origin::Thread(tid),
         });
     }
@@ -292,12 +374,12 @@ static BOARDS: LazyLock<Vec<Board>> = LazyLock::new(|| {
 
 static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]*>").unwrap());
 
-fn plain(html: &str) -> String {
+pub(crate) fn plain(html: &str) -> String {
     let text = TAG.replace_all(html, " ").replace("&nbsp;", " ").replace("&amp;", "&");
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn between<'a>(page: &'a str, start: &str, end: &str) -> &'a str {
+pub(crate) fn between<'a>(page: &'a str, start: &str, end: &str) -> &'a str {
     let Some(from) = page.find(start) else { return "" };
     let rest = &page[from..];
     &rest[..rest.find(end).unwrap_or(rest.len())]
@@ -344,9 +426,15 @@ impl Board {
                 source: self.source,
                 title,
                 url,
+                claim_url: sites::extract_external_claim_url(post),
                 ends: None,
                 licenses: licenses_in(post),
                 keys: keys_in(post),
+                offer_type: String::new(),
+                description: String::new(),
+                instructions: String::new(),
+                pre_status: None,
+                dungeonloot_claim: false,
                 origin: Origin::Post(thread),
             });
         }
@@ -418,7 +506,7 @@ static LICENSE_LINE: LazyLock<Regex> =
 static KEY_STATUS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Status: (\w+)").unwrap());
 
 /// What `addlicense` said about one license.
-#[derive(PartialEq, Eq, Clone, Copy)]
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
 enum Grant {
     Granted,
     NotGranted,
@@ -441,6 +529,145 @@ fn parse_addlicense(output: &str) -> Vec<(String, Grant, String)> {
         .collect()
 }
 
+struct LicenseClaimOutcome {
+    granted: bool,
+    retry: bool,
+    owned_any: bool,
+    details: Vec<String>,
+}
+
+/// Claims Steam licenses through ASF, automatically acquiring any Free-to-Play base game required
+/// for a free DLC and skipping DLCs whose paid base game is unowned.
+fn claim_licenses_smart(
+    http: &reqwest::blocking::Client,
+    cache: &mut sites::SteamCache,
+    asf: &Asf,
+    owned: &mut HashSet<u64>,
+    wanted: &[String],
+    licenses_left: &mut usize,
+    dry_run: bool,
+) -> Result<LicenseClaimOutcome> {
+    let mut out = LicenseClaimOutcome {
+        granted: false,
+        retry: false,
+        owned_any: false,
+        details: Vec::new(),
+    };
+    for lic in wanted {
+        if *licenses_left == 0 {
+            out.retry = true;
+            break;
+        }
+        if let Some(appid_str) = lic.strip_prefix("a/")
+            && let Ok(appid) = appid_str.parse::<u64>()
+            && let Some(info) = cache.fetch_app_info(http, appid)
+            && info.app_type == "dlc"
+            && let Some(base_id) = info.fullgame_appid
+            && !owned.contains(&base_id)
+        {
+            if let Some(base_info) = cache.fetch_app_info(http, base_id) {
+                if !base_info.is_free {
+                    out.details.push(format!(
+                        "유료 본편({} app/{base_id}) 미보유 DLC",
+                        base_info.name
+                    ));
+                    continue;
+                }
+                // Free-to-Play base game + free DLC: reserve 2 slots and claim base first.
+                if *licenses_left < 2 {
+                    out.retry = true;
+                    break;
+                }
+                let base_lic = format!("a/{base_id}");
+                *licenses_left -= 1;
+                if dry_run {
+                    out.details.push(format!("dry run: addlicense {} {base_lic}", asf.bot));
+                    out.retry = true;
+                } else {
+                    let base_res = asf.command(&format!("addlicense {} {base_lic}", asf.bot))?;
+                    for (_, grant, line) in parse_addlicense(&base_res) {
+                        out.granted |= grant == Grant::Granted;
+                        out.retry |= grant == Grant::Retry;
+                        if grant == Grant::Granted {
+                            owned.insert(base_id);
+                        }
+                        out.details.push(line);
+                    }
+                }
+            }
+        }
+
+        if *licenses_left == 0 {
+            out.retry = true;
+            break;
+        }
+        *licenses_left -= 1;
+        let cmd = format!("addlicense {} {lic}", asf.bot);
+        if dry_run {
+            out.details.push(format!("dry run: {cmd}"));
+            out.retry = true;
+        } else {
+            let res = asf.command(&cmd)?;
+            for (_, grant, line) in parse_addlicense(&res) {
+                out.granted |= grant == Grant::Granted;
+                out.retry |= grant == Grant::Retry;
+                if grant == Grant::Granted
+                    && let Some(id_str) = lic.strip_prefix("a/")
+                    && let Ok(id) = id_str.parse::<u64>()
+                {
+                    owned.insert(id);
+                }
+                out.details.push(line);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn redeem_keys(
+    asf: &Asf,
+    state: &mut State,
+    fresh_keys: &[String],
+    keys_left: &mut usize,
+    key_rate_limited: &mut bool,
+    dry_run: bool,
+) -> Result<(bool, bool, bool, Vec<String>)> {
+    let mut granted = false;
+    let mut owned_any = false;
+    let mut retry = false;
+    let mut details = Vec::new();
+    for key in fresh_keys {
+        if *keys_left == 0 || *key_rate_limited {
+            retry = true;
+            break;
+        }
+        *keys_left -= 1;
+        if dry_run {
+            details.push(format!("dry run: redeem {}", mask(key)));
+            retry = true;
+            continue;
+        }
+        let out = asf
+            .command(&format!("redeem {} {}", asf.bot, key))?
+            .replace(key.as_str(), &mask(key));
+        let status = KEY_STATUS.captures(&out).map(|c| c[1].to_string()).unwrap_or_default();
+        match status.as_str() {
+            "OK" => granted = true,
+            "AlreadyPurchased" => owned_any = true,
+            "RateLimited" => {
+                *key_rate_limited = true;
+                retry = true;
+            }
+            _ => {}
+        }
+        if status != "RateLimited" {
+            state.tried_keys.insert(key_id(key));
+        }
+        details.push(out);
+    }
+    Ok((granted, owned_any, retry, details))
+}
+
 // ------------------------------------------------------------------ run
 
 struct Args {
@@ -448,6 +675,8 @@ struct Args {
     asf_config: PathBuf,
     ipc: String,
     bot: String,
+    discord_webhook_file: Option<PathBuf>,
+    accounts_file: Option<PathBuf>,
     dry_run: bool,
 }
 
@@ -457,6 +686,8 @@ fn parse_args() -> Result<Args> {
         asf_config: PathBuf::from("/opt/asf/config/ASF.json"),
         ipc: "http://127.0.0.1:1242".into(),
         bot: "main".into(),
+        discord_webhook_file: None,
+        accounts_file: None,
         dry_run: false,
     };
     let mut it = std::env::args().skip(1);
@@ -466,6 +697,12 @@ fn parse_args() -> Result<Args> {
             "--asf-config" => args.asf_config = it.next().context("--asf-config needs a path")?.into(),
             "--ipc" => args.ipc = it.next().context("--ipc needs a URL")?,
             "--bot" => args.bot = it.next().context("--bot needs a name")?,
+            "--discord-webhook-file" => {
+                args.discord_webhook_file = Some(it.next().context("--discord-webhook-file needs a path")?.into())
+            }
+            "--accounts-file" => {
+                args.accounts_file = Some(it.next().context("--accounts-file needs a path")?.into())
+            }
             "--dry-run" => args.dry_run = true,
             other => bail!("unknown argument {other}"),
         }
@@ -491,6 +728,7 @@ fn save_state(path: &Path, state: &State) -> Result<()> {
 fn main() -> Result<()> {
     let args = parse_args()?;
     let mut state = load_state(&args.state)?;
+    let accounts = sites::load_accounts(args.accounts_file.as_deref())?;
     let asf = Asf::from_config(&args.asf_config, args.ipc.clone(), args.bot.clone())?;
     let http = reqwest::blocking::Client::builder()
         .user_agent(UA)
@@ -502,13 +740,27 @@ fn main() -> Result<()> {
         })
         .build()?;
 
+    let mut owned = asf.owned_apps()?;
+    let mut cache = sites::SteamCache::default();
     let known: HashSet<String> = state.offers.iter().map(|o| o.id.clone()).collect();
     let mut errors = Vec::new();
     let mut found = Vec::new();
-    match gamerpower(&http, &known) {
-        Ok(f) => found.extend(f),
-        Err(e) => errors.push(format!("GamerPower: {e:#}")),
-    }
+
+    let gp_list = match fetch_gamerpower_list(&http) {
+        Ok(list) => {
+            found.extend(gamerpower(&http, &list, &known));
+            list
+        }
+        Err(e) => {
+            errors.push(format!("GamerPower: {e:#}"));
+            Vec::new()
+        }
+    };
+    let gp_by_id: HashMap<String, &GamerPower> = gp_list
+        .iter()
+        .map(|g| (format!("gamerpower:{}", g.id), g))
+        .collect();
+
     match keylol(&http, &state.seen_threads) {
         Ok(f) => found.extend(f),
         Err(e) => errors.push(format!("Keylol: {e:#}")),
@@ -519,102 +771,420 @@ fn main() -> Result<()> {
             Err(e) => errors.push(format!("{}: {e:#}", board.source)),
         }
     }
+    match sites::scan_dungeonloot(&http, &known) {
+        Ok(list) => {
+            for d in list {
+                let pre_status = (d.stock_pct == 0)
+                    .then(|| (Status::NotFree, "DungeonLoot 재고 소진 (0%)".to_string()));
+                found.push(Found {
+                    id: d.id,
+                    source: "DungeonLoot",
+                    title: d.title,
+                    url: d.url,
+                    claim_url: None,
+                    ends: None,
+                    licenses: Vec::new(),
+                    keys: Vec::new(),
+                    offer_type: String::new(),
+                    description: String::new(),
+                    instructions: String::new(),
+                    pre_status,
+                    dungeonloot_claim: d.stock_pct > 0,
+                    origin: Origin::Listing,
+                });
+            }
+        }
+        Err(e) => errors.push(format!("DungeonLoot: {e:#}")),
+    }
+    match sites::fetch_steam_specials(&http, &known, &owned) {
+        Ok(list) => {
+            for (appid, title) in list {
+                found.push(Found {
+                    id: format!("steam_specials:{appid}"),
+                    source: "Steam Store",
+                    title,
+                    url: format!("https://store.steampowered.com/app/{appid}/"),
+                    claim_url: None,
+                    ends: None,
+                    licenses: vec![format!("a/{appid}")],
+                    keys: Vec::new(),
+                    offer_type: String::new(),
+                    description: String::new(),
+                    instructions: String::new(),
+                    pre_status: None,
+                    dungeonloot_claim: false,
+                    origin: Origin::Listing,
+                });
+            }
+        }
+        Err(e) => errors.push(format!("Steam Store: {e:#}")),
+    }
 
-    let owned = asf.owned_apps()?;
     let (mut licenses_left, mut keys_left) = (MAX_LICENSES_PER_RUN, MAX_KEYS_PER_RUN);
     let mut key_rate_limited = false;
-    for f in found {
+    let run_now = now();
+
+    // One-time schema v1 backfill: re-evaluate older NeedsYou/NotFree offers with the new
+    // classifiers, KR region-lock checks, and F2P DLC base-game claiming.
+    if state.schema_version < CURRENT_SCHEMA_VERSION {
+        let mut incomplete = false;
+        let mut pending_redemptions: Vec<(usize, String)> = Vec::new();
+        for idx in 0..state.offers.len() {
+            let status = state.offers[idx].status;
+            if status != Status::NeedsYou && status != Status::NotFree {
+                continue;
+            }
+            if status == Status::NotFree {
+                let lics = state.offers[idx].licenses.clone();
+                if lics.is_empty() {
+                    continue;
+                }
+                let wanted: Vec<String> = lics
+                    .iter()
+                    .filter(|l| !(l.starts_with("a/") && l[2..].parse::<u64>().is_ok_and(|id| owned.contains(&id))))
+                    .cloned()
+                    .collect();
+                if wanted.is_empty() {
+                    state.offers[idx].status = Status::Owned;
+                    continue;
+                }
+                // Check if any license is a free DLC whose F2P base game can now be claimed.
+                let mut has_f2p_dlc = false;
+                for l in &wanted {
+                    if let Some(aid) = l.strip_prefix("a/").and_then(|s| s.parse::<u64>().ok())
+                        && let Some(info) = cache.fetch_app_info(&http, aid)
+                        && info.app_type == "dlc"
+                        && let Some(base_id) = info.fullgame_appid
+                        && let Some(base_info) = cache.fetch_app_info(&http, base_id)
+                    {
+                        if base_info.is_free {
+                            has_f2p_dlc = true;
+                        } else {
+                            state.offers[idx].detail = format!(
+                                "유료 본편({} app/{base_id}) 미보유 DLC",
+                                base_info.name
+                            );
+                        }
+                    }
+                }
+                if has_f2p_dlc {
+                    let res = claim_licenses_smart(
+                        &http,
+                        &mut cache,
+                        &asf,
+                        &mut owned,
+                        &wanted,
+                        &mut licenses_left,
+                        args.dry_run,
+                    )?;
+                    if res.retry {
+                        incomplete = true;
+                        continue;
+                    }
+                    if res.granted {
+                        state.offers[idx].status = Status::Claimed;
+                        state.offers[idx].detail = res.details.join("\n");
+                        println!("{}: Claimed (F2P+DLC) {}", state.offers[idx].id, state.offers[idx].title);
+                    }
+                }
+                continue;
+            }
+
+            // status == Status::NeedsYou
+            let id = state.offers[idx].id.clone();
+            let title = state.offers[idx].title.clone();
+            let url = state.offers[idx].url.clone();
+            let mut claim_url = state.offers[idx].claim_url.clone();
+
+            if id.starts_with("keylol:")
+                && let Ok(resp) = http.get(&url).send()
+                && let Ok(body) = resp.text()
+            {
+                let (lics, keys, ext, pre) = parse_keylol_thread_body(&title, &body);
+                if let Some((st, det)) = pre {
+                    state.offers[idx].status = st;
+                    state.offers[idx].detail = det;
+                    continue;
+                }
+                if !lics.is_empty() && state.offers[idx].licenses.is_empty() {
+                    state.offers[idx].licenses = lics;
+                }
+                if let Some(ext_url) = ext {
+                    claim_url = Some(ext_url);
+                    state.offers[idx].claim_url = claim_url.clone();
+                }
+                if !keys.is_empty() {
+                    pending_redemptions.push((idx, keys[0].clone()));
+                }
+                if state.offers[idx].licenses.is_empty()
+                    && keys.is_empty()
+                    && claim_url.is_none()
+                    && !KEYLOL_OTHER_SITE.is_match(&title)
+                {
+                    state.offers[idx].status = Status::NotFree;
+                    state.offers[idx].detail = "정보/목록 글 (직접 받을 링크·키 없음)".into();
+                    continue;
+                }
+            }
+
+            let (offer_type, desc, inst) = gp_by_id
+                .get(&id)
+                .map(|g| (g.offer_type.as_str(), g.description.as_str(), g.instructions.as_str()))
+                .unwrap_or(("", "", ""));
+
+            let class = sites::classify_external_offer(
+                &http,
+                &mut cache,
+                &owned,
+                &title,
+                &url,
+                claim_url.as_deref(),
+                desc,
+                inst,
+                offer_type,
+                run_now,
+            );
+            state.offers[idx].status = class.status;
+            state.offers[idx].detail = class.detail;
+            if class.claim_url.is_some() {
+                state.offers[idx].claim_url = class.claim_url;
+            }
+        }
+        for (idx, key) in pending_redemptions {
+            if !state.tried_keys.contains(&key_id(&key)) {
+                let (granted, owned_any, retry, details) = redeem_keys(
+                    &asf,
+                    &mut state,
+                    &[key.clone()],
+                    &mut keys_left,
+                    &mut key_rate_limited,
+                    args.dry_run,
+                )?;
+                if retry {
+                    incomplete = true;
+                } else {
+                    state.offers[idx].keys = vec![mask(&key)];
+                    state.offers[idx].status = if granted {
+                        Status::Claimed
+                    } else if owned_any {
+                        Status::Owned
+                    } else {
+                        Status::NotFree
+                    };
+                    state.offers[idx].detail = details.join("\n");
+                }
+            }
+        }
+        if !incomplete && !args.dry_run {
+            state.schema_version = CURRENT_SCHEMA_VERSION;
+        }
+    }
+
+    for mut f in found {
         if let Origin::Post(thread) = &f.origin
             && f.licenses.is_empty()
             && f.keys.is_empty()
+            && f.claim_url.is_none()
         {
             state.seen_threads.insert(thread.clone());
             continue;
         }
+
+        let mut offer = Offer {
+            id: f.id.clone(),
+            source: f.source.into(),
+            title: f.title.clone(),
+            url: f.url.clone(),
+            claim_url: f.claim_url.clone(),
+            ends: f.ends.clone(),
+            licenses: f.licenses.clone(),
+            keys: f.keys.iter().map(|k| mask(k)).collect(),
+            status: Status::NeedsYou,
+            detail: String::new(),
+            first_seen: run_now,
+            notified_at: None,
+        };
+
+        if let Some((st, det)) = f.pre_status.take() {
+            offer.status = st;
+            offer.detail = det;
+            if let Origin::Thread(thread) | Origin::Post(thread) = &f.origin {
+                state.seen_threads.insert(thread.clone());
+            }
+            println!("{}: {:?} {}", offer.id, offer.status, offer.title);
+            state.offers.push(offer);
+            continue;
+        }
+
+        if f.dungeonloot_claim {
+            match sites::claim_dungeonloot_key(&accounts, &f.url) {
+                Ok(sites::DungeonLootClaim::Key(key)) => {
+                    f.keys.push(key);
+                    offer.keys = f.keys.iter().map(|k| mask(k)).collect();
+                }
+                Ok(sites::DungeonLootClaim::OutOfStock) => {
+                    offer.status = Status::NotFree;
+                    offer.detail = "DungeonLoot 재고 소진 (0%)".into();
+                    println!("{}: {:?} {}", offer.id, offer.status, offer.title);
+                    state.offers.push(offer);
+                    continue;
+                }
+                Ok(sites::DungeonLootClaim::NeedsHuman(reason)) => {
+                    offer.status = Status::NeedsYou;
+                    offer.detail = reason;
+                    println!("{}: {:?} {}", offer.id, offer.status, offer.title);
+                    state.offers.push(offer);
+                    continue;
+                }
+                Err(e) => {
+                    errors.push(format!("DungeonLoot({}): {e:#}", f.id));
+                    offer.status = Status::NeedsYou;
+                    offer.detail = format!("DungeonLoot 자동 수령 실패 · 직접 확인 필요 ({e})");
+                    state.offers.push(offer);
+                    continue;
+                }
+            }
+        }
+
         let wanted: Vec<String> = f
             .licenses
             .iter()
             .filter(|l| !(l.starts_with("a/") && l[2..].parse::<u64>().is_ok_and(|id| owned.contains(&id))))
             .cloned()
             .collect();
-        let fresh_keys: Vec<String> = f.keys.iter().filter(|k| !state.tried_keys.contains(&key_id(k))).cloned().collect();
+        let fresh_keys: Vec<String> = f
+            .keys
+            .iter()
+            .filter(|k| !state.tried_keys.contains(&key_id(k)))
+            .cloned()
+            .collect();
+
         // An offer the caps cannot finish this run is left unrecorded, so the next run picks it up again.
-        if wanted.len() > licenses_left || (fresh_keys.len() > keys_left) || (!fresh_keys.is_empty() && key_rate_limited) {
+        if wanted.len() > licenses_left || fresh_keys.len() > keys_left || (!fresh_keys.is_empty() && key_rate_limited) {
             continue;
         }
-        let mut offer = Offer {
-            id: f.id.clone(),
-            source: f.source.into(),
-            title: f.title,
-            url: f.url,
-            ends: f.ends,
-            licenses: f.licenses.clone(),
-            keys: f.keys.iter().map(|k| mask(k)).collect(),
-            status: Status::NeedsYou,
-            detail: String::new(),
-            first_seen: now(),
-        };
+
         let mut retry = false;
         let mut details = Vec::new();
         let mut granted = false;
         let mut owned_any = !f.licenses.is_empty() && wanted.is_empty();
+
         if !wanted.is_empty() {
-            licenses_left -= wanted.len();
-            let cmd = format!("addlicense {} {}", asf.bot, wanted.join(","));
-            if args.dry_run {
-                details.push(format!("dry run: {cmd}"));
-                retry = true;
-            } else {
-                let out = asf.command(&cmd)?;
-                for (_, grant, line) in parse_addlicense(&out) {
-                    granted |= grant == Grant::Granted;
-                    retry |= grant == Grant::Retry;
-                    details.push(line);
-                }
-            }
+            let res = claim_licenses_smart(
+                &http,
+                &mut cache,
+                &asf,
+                &mut owned,
+                &wanted,
+                &mut licenses_left,
+                args.dry_run,
+            )?;
+            granted |= res.granted;
+            retry |= res.retry;
+            owned_any |= res.owned_any;
+            details.extend(res.details);
         }
-        for key in &fresh_keys {
-            keys_left -= 1;
-            if args.dry_run {
-                details.push(format!("dry run: redeem {}", mask(key)));
-                retry = true;
-                continue;
-            }
-            let out = asf.command(&format!("redeem {} {}", asf.bot, key))?.replace(key.as_str(), &mask(key));
-            let status = KEY_STATUS.captures(&out).map(|c| c[1].to_string()).unwrap_or_default();
-            match status.as_str() {
-                "OK" => granted = true,
-                "AlreadyPurchased" => owned_any = true,
-                "RateLimited" => {
-                    key_rate_limited = true;
-                    retry = true;
-                }
-                _ => {}
-            }
-            if status != "RateLimited" {
-                state.tried_keys.insert(key_id(key));
-            }
-            details.push(out);
+
+        if !fresh_keys.is_empty() {
+            let (k_granted, k_owned, k_retry, k_details) = redeem_keys(
+                &asf,
+                &mut state,
+                &fresh_keys,
+                &mut keys_left,
+                &mut key_rate_limited,
+                args.dry_run,
+            )?;
+            granted |= k_granted;
+            owned_any |= k_owned;
+            retry |= k_retry;
+            details.extend(k_details);
         }
+
         if retry {
             println!("{}: {} (retry next run)", offer.id, details.join(" / "));
             continue;
         }
-        offer.status = if granted {
-            Status::Claimed
+
+        if granted {
+            offer.status = Status::Claimed;
+            offer.detail = details.join("\n");
         } else if owned_any {
-            Status::Owned
+            offer.status = Status::Owned;
+            offer.detail = details.join("\n");
         } else if !f.licenses.is_empty() || !f.keys.is_empty() {
-            Status::NotFree
+            offer.status = Status::NotFree;
+            offer.detail = details.join("\n");
         } else {
-            Status::NeedsYou
-        };
-        offer.detail = details.join("\n");
+            let class = sites::classify_external_offer(
+                &http,
+                &mut cache,
+                &owned,
+                &f.title,
+                &f.url,
+                f.claim_url.as_deref(),
+                &f.description,
+                &f.instructions,
+                &f.offer_type,
+                run_now,
+            );
+            offer.status = class.status;
+            offer.detail = class.detail;
+            if class.claim_url.is_some() {
+                offer.claim_url = class.claim_url;
+            }
+        }
+
         if let Origin::Thread(thread) | Origin::Post(thread) = &f.origin {
             state.seen_threads.insert(thread.clone());
         }
         println!("{}: {:?} {}", offer.id, offer.status, offer.title);
         state.offers.push(offer);
+    }
+
+    // Batch-notify the phone via Discord for every unnotified NeedsYou offer.
+    let pending_indices: Vec<usize> = state
+        .offers
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| o.status == Status::NeedsYou && o.notified_at.is_none())
+        .map(|(i, _)| i)
+        .collect();
+    if !pending_indices.is_empty() {
+        let notify_items: Vec<notify::NotifyItem> = pending_indices
+            .iter()
+            .map(|&i| {
+                let o = &state.offers[i];
+                notify::NotifyItem {
+                    title: o.title.clone(),
+                    source: o.source.clone(),
+                    reason: if o.detail.is_empty() {
+                        "로그인 또는 사람 확인 필요".into()
+                    } else {
+                        o.detail.clone()
+                    },
+                    url: o.claim_url.clone().unwrap_or_else(|| o.url.clone()),
+                }
+            })
+            .collect();
+        if args.dry_run {
+            println!("dry run: would notify {} items via Discord", notify_items.len());
+        } else if let Some(webhook) = notify::load_discord_webhook(args.discord_webhook_file.as_deref()) {
+            match notify::send_human_needed_batch(&http, &webhook, &notify_items) {
+                Ok(()) => {
+                    let ts = now();
+                    for &i in &pending_indices {
+                        state.offers[i].status = Status::Notified;
+                        state.offers[i].notified_at = Some(ts);
+                    }
+                    println!("Discord notification sent for {} offer(s)", pending_indices.len());
+                }
+                Err(e) => {
+                    errors.push(format!("Discord 알림 실패: {e:#}"));
+                }
+            }
+        } else {
+            errors.push("Discord webhook 미설정 (LOAD_CREDENTIAL discord-webhook 확인 필요)".into());
+        }
     }
 
     state.offers.sort_by(|a, b| b.first_seen.cmp(&a.first_seen));
@@ -693,5 +1263,79 @@ mod tests {
         assert!(KEYLOL_OTHER_SITE.is_match("【AWA外星人】跨月社区挑战"));
         assert!(!KEYLOL_OTHER_SITE.is_match("【Steam】限时免费领取《X》"));
         assert!(!KEYLOL_OTHER_SITE.is_match("《Ruins To Fortress》将转付费，现在还能直接免费入库"));
+    }
+
+    #[test]
+    fn keylol_extracts_gleam_and_detects_permission_denied() {
+        let gleam_html = r#"<td class="t_f" id="postmessage_1"><a href="https://gleam.io/jV2xh/free-steam-keys-of-dungeon-forge">link</a></td>"#;
+        let (lics, keys, ext, pre) = parse_keylol_thread_body("【gleam.io】完成任务免费领取《Dungeon Forge》", gleam_html);
+        assert!(lics.is_empty());
+        assert!(keys.is_empty());
+        assert_eq!(ext.as_deref(), Some("https://gleam.io/jV2xh/free-steam-keys-of-dungeon-forge"));
+        assert!(pre.is_none());
+
+        let denied = r#"<div id="messagetext">抱歉，本帖要求阅读权限高于 20 才能浏览</div>"#;
+        let (_, _, _, pre2) = parse_keylol_thread_body("【freeanywhere】#222", denied);
+        assert_eq!(pre2.unwrap().0, Status::NotFree);
+    }
+
+    #[test]
+    fn old_state_json_deserializes_cleanly_with_defaults() {
+        let old = r#"{
+          "offers": [{
+            "id": "gamerpower:1",
+            "source": "GamerPower",
+            "title": "Test",
+            "url": "https://example.com",
+            "status": "needs_you",
+            "detail": "",
+            "first_seen": 100
+          }],
+          "seen_threads": [],
+          "tried_keys": [],
+          "last_run": 100,
+          "last_errors": []
+        }"#;
+        let st: State = serde_json::from_str(old).unwrap();
+        assert_eq!(st.schema_version, 0);
+        assert_eq!(st.offers.len(), 1);
+        assert_eq!(st.offers[0].status, Status::NeedsYou);
+        assert!(st.offers[0].claim_url.is_none());
+        assert!(st.offers[0].notified_at.is_none());
+    }
+
+    #[test]
+    fn non_steam_offers_are_classified_as_not_steam() {
+        let http = reqwest::blocking::Client::new();
+        let mut cache = sites::SteamCache::default();
+        let owned = HashSet::new();
+
+        let bungie = sites::classify_external_offer(
+            &http, &mut cache, &owned,
+            "Destiny 2: Be True Emblem Code",
+            "https://www.bungie.net/7/en/codes/redeem",
+            None, "", "", "DLC", 1_700_000_000,
+        );
+        assert_eq!(bungie.status, Status::NotSteam);
+
+        let ig_freebie = sites::classify_external_offer(
+            &http, &mut cache, &owned,
+            "My Darkest Witch",
+            "https://freebies.indiegala.com/my-darkest-witch",
+            None, "", "", "Game", 1_700_000_000,
+        );
+        assert_eq!(ig_freebie.status, Status::NotSteam);
+
+        let ingame = sites::classify_external_offer(
+            &http, &mut cache, &owned,
+            "Overstep Skin Key Giveaway",
+            "https://www.alienwarearena.com/ucf/show/2100863/x",
+            None,
+            "Please note you must redeem this key in-game.",
+            "Follow instructions (Not a Steam key)",
+            "DLC",
+            1_700_000_000,
+        );
+        assert_eq!(ingame.status, Status::NotSteam);
     }
 }
