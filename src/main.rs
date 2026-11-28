@@ -1108,6 +1108,11 @@ fn main() -> Result<()> {
         }
 
         if f.dungeonloot_claim {
+            // Taking a DungeonLoot key spends it; take one only when this run can still redeem it.
+            // Left unrecorded, the offer comes back next run.
+            if keys_left == 0 || key_rate_limited {
+                continue;
+            }
             match sites::claim_dungeonloot_key(&accounts, &f.url) {
                 Ok(sites::DungeonLootClaim::Key(key)) => {
                     f.keys.push(key);
