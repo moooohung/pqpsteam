@@ -62,6 +62,16 @@ struct State {
     last_errors: Vec<String>,
 }
 
+/// Where an announcement came from, which decides what happens when it has nothing to claim.
+enum Origin {
+    /// A giveaway list entry: listed for the owner either way.
+    Listing,
+    /// A forum thread about one offer: listed for the owner either way, read once.
+    Thread(String),
+    /// A board post: dropped as chatter unless it carries a store link or key, read once.
+    Post(String),
+}
+
 /// One announcement before anything is done about it.
 struct Found {
     id: String,
@@ -71,6 +81,7 @@ struct Found {
     ends: Option<String>,
     licenses: Vec<String>,
     keys: Vec<String>,
+    origin: Origin,
 }
 
 fn now() -> u64 {
@@ -152,6 +163,7 @@ fn gamerpower(http: &reqwest::blocking::Client, known: &HashSet<String>) -> Resu
             ends: (!g.end_date.is_empty() && g.end_date != "N/A").then_some(g.end_date),
             licenses,
             keys: Vec::new(),
+            origin: Origin::Listing,
         });
     }
     Ok(out)
@@ -193,37 +205,153 @@ fn keylol(http: &reqwest::blocking::Client, seen: &BTreeSet<String>) -> Result<V
             ends: None,
             licenses: if on_steam { licenses_in(&post) } else { Vec::new() },
             keys: keys_in(&post),
+            origin: Origin::Thread(tid),
         });
     }
     Ok(out)
 }
 
-static DC_POST: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"href="/mgallery/board/view/\?id=steam&no=(\d+)[^"]*"[^>]*>\s*(?:<em[^>]*></em>)?([^<]{1,120})</a>"#).unwrap()
-});
-static DC_GIVEAWAY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"나눔|키|무료|선착순|뿌|공짜|배포|증정|free").unwrap());
-static DC_BODY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?s)<div class="write_div"[^>]*>(.*?)<div class="btn_recommend_box"#).unwrap());
+/// The PC side of the hunter (catbox-proxy --fetch, reached through a reverse SSH tunnel): boards
+/// that refuse the Oracle address, or show its TLS client a bot check, serve the PC's curl.
+const PC_FETCH: &str = "http://127.0.0.1:18090/fetch?";
 
-/// Steam minor gallery on DC Inside: people post keys and store links in giveaway threads.
-fn dcinside(http: &reqwest::blocking::Client, seen: &BTreeSet<String>) -> Result<Vec<Found>> {
-    let page = http.get("https://gall.dcinside.com/mgallery/board/lists/?id=steam").send()?.error_for_status()?.text()?;
-    let mut out = Vec::new();
-    for c in DC_POST.captures_iter(&page) {
-        let (no, title) = (format!("dc{}", &c[1]), c[2].trim().to_string());
-        if seen.contains(&no) || !DC_GIVEAWAY.is_match(&title) || out.iter().any(|f: &Found| f.id.ends_with(&no)) {
-            continue;
-        }
-        if out.len() >= MAX_THREADS_PER_RUN {
-            break;
-        }
-        let url = format!("https://gall.dcinside.com/mgallery/board/view/?id=steam&no={}", &c[1]);
-        let body = http.get(&url).header(reqwest::header::REFERER, "https://gall.dcinside.com/").send()?.error_for_status()?.text()?;
-        let post = DC_BODY.captures(&body).map(|p| p[1].to_string()).unwrap_or_default();
-        out.push(Found { id: format!("dcinside:{no}"), source: "디시 스팀 갤러리", title, url, ends: None, licenses: licenses_in(&post), keys: keys_in(&post) });
+/// A community board where people post free-game news. A post is claimed from its text: Steam
+/// store links and posted keys between the two body markers.
+struct Board {
+    key: &'static str,
+    source: &'static str,
+    /// Prefix of the post number in `seen_threads`.
+    tag: &'static str,
+    list: &'static str,
+    /// Post address; `{}` is the post number.
+    post: &'static str,
+    /// One list row: the post number, then the title markup.
+    row: Regex,
+    /// A title is opened only when every pattern matches it.
+    wanted: Vec<Regex>,
+    body: (&'static str, &'static str),
+    via_pc: bool,
+}
+
+const STEAM_WORD: &str = r"(?i)스팀|steam";
+// "0원" but not the tail of a price such as 6,900원.
+const FREE_WORD: &str = r"(?i)무료|공짜|free|100\s*%|(?:^|[^\d,.])0\s*원";
+
+static BOARDS: LazyLock<Vec<Board>> = LazyLock::new(|| {
+    let re = |s: &str| Regex::new(s).unwrap();
+    vec![
+        Board {
+            key: "dcinside",
+            source: "디시 스팀 갤러리",
+            tag: "dc",
+            list: "https://gall.dcinside.com/mgallery/board/lists/?id=steam",
+            post: "https://gall.dcinside.com/mgallery/board/view/?id=steam&no={}",
+            row: re(r#"href="/mgallery/board/view/\?id=steam&no=(\d+)[^"]*"[^>]*>\s*(?:<em[^>]*></em>)?([^<]{1,120})</a>"#),
+            wanted: vec![re(r"나눔|키|무료|선착순|뿌|공짜|배포|증정|free")],
+            body: (r#"<div class="write_div""#, "btn_recommend_box"),
+            via_pc: false,
+        },
+        Board {
+            key: "ruliweb",
+            source: "루리웹 핫딜",
+            tag: "ruli",
+            // The game software category of the hot-deal board.
+            list: "https://bbs.ruliweb.com/market/board/1020?cate=2",
+            post: "https://bbs.ruliweb.com/market/board/1020/read/{}",
+            row: re(r#"(?s)class="subject_link[^"]*" href="https://bbs\.ruliweb\.com/market/board/1020/read/(\d+)[^"]*"[^>]*>(.*?)</a>"#),
+            wanted: vec![re(FREE_WORD)],
+            body: (r#"<div class="board_main_view"#, "notice_read_bottom"),
+            via_pc: true,
+        },
+        Board {
+            key: "quasarzone",
+            source: "퀘이사존 핫딜",
+            tag: "qz",
+            list: "https://quasarzone.com/bbs/qb_saleinfo",
+            post: "https://quasarzone.com/bbs/qb_saleinfo/views/{}",
+            row: re(r#"(?s)href="/bbs/qb_saleinfo/views/(\d+)" class="subject-link[^"]*">(.*?)</a>"#),
+            wanted: vec![re(STEAM_WORD), re(FREE_WORD)],
+            // From the title, past the deal link, to the end of the post.
+            body: ("<h1", "v2-view-author"),
+            via_pc: true,
+        },
+        Board {
+            key: "arca",
+            source: "아카라이브 핫딜",
+            tag: "arca",
+            list: "https://arca.live/b/hotdeal?category=sw",
+            post: "https://arca.live/b/hotdeal/{}",
+            // The title and the price after it; the delivery fee, often 무료, is left out.
+            row: re(r#"(?s)class="title hybrid-title" href="/b/hotdeal/(\d+)[^"]*">(.*?)<span class="deal-delivery"#),
+            wanted: vec![re(FREE_WORD)],
+            body: (r#"<div class="article-body""#, r#"<div class="vote-area""#),
+            via_pc: true,
+        },
+    ]
+});
+
+static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]*>").unwrap());
+
+fn plain(html: &str) -> String {
+    let text = TAG.replace_all(html, " ").replace("&nbsp;", " ").replace("&amp;", "&");
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn between<'a>(page: &'a str, start: &str, end: &str) -> &'a str {
+    let Some(from) = page.find(start) else { return "" };
+    let rest = &page[from..];
+    &rest[..rest.find(end).unwrap_or(rest.len())]
+}
+
+impl Board {
+    fn get(&self, http: &reqwest::blocking::Client, url: &str) -> Result<String> {
+        let request = if self.via_pc {
+            http.get(format!("{PC_FETCH}{url}"))
+        } else {
+            http.get(url).header(reqwest::header::REFERER, self.list)
+        };
+        Ok(request.send()?.error_for_status()?.text()?)
     }
-    Ok(out)
+
+    /// Post numbers and titles on a list page worth opening, each once.
+    fn rows(&self, page: &str) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        for c in self.row.captures_iter(page) {
+            let title = plain(&c[2]);
+            if self.wanted.iter().all(|w| w.is_match(&title)) && !out.iter().any(|(no, _)| no == &c[1]) {
+                out.push((c[1].to_string(), title));
+            }
+        }
+        out
+    }
+
+    fn scan(&self, http: &reqwest::blocking::Client, seen: &BTreeSet<String>) -> Result<Vec<Found>> {
+        let page = self.get(http, self.list)?;
+        let mut out = Vec::new();
+        for (no, title) in self.rows(&page) {
+            let thread = format!("{}{no}", self.tag);
+            if seen.contains(&thread) {
+                continue;
+            }
+            if out.len() >= MAX_THREADS_PER_RUN {
+                break;
+            }
+            let url = self.post.replace("{}", &no);
+            let body = self.get(http, &url)?;
+            let post = between(&body, self.body.0, self.body.1);
+            out.push(Found {
+                id: format!("{}:{thread}", self.key),
+                source: self.source,
+                title,
+                url,
+                ends: None,
+                licenses: licenses_in(post),
+                keys: keys_in(post),
+                origin: Origin::Post(thread),
+            });
+        }
+        Ok(out)
+    }
 }
 
 // ------------------------------------------------------------------ ASF
@@ -385,21 +513,23 @@ fn main() -> Result<()> {
         Ok(f) => found.extend(f),
         Err(e) => errors.push(format!("Keylol: {e:#}")),
     }
-    match dcinside(&http, &state.seen_threads) {
-        Ok(f) => found.extend(f),
-        Err(e) => errors.push(format!("DC Inside: {e:#}")),
+    for board in BOARDS.iter() {
+        match board.scan(&http, &state.seen_threads) {
+            Ok(f) => found.extend(f),
+            Err(e) => errors.push(format!("{}: {e:#}", board.source)),
+        }
     }
 
     let owned = asf.owned_apps()?;
     let (mut licenses_left, mut keys_left) = (MAX_LICENSES_PER_RUN, MAX_KEYS_PER_RUN);
     let mut key_rate_limited = false;
     for f in found {
-        // A board post with nothing to claim is chatter, not an offer worth listing.
-        if let Some(no) = f.id.strip_prefix("dcinside:") {
-            if f.licenses.is_empty() && f.keys.is_empty() {
-                state.seen_threads.insert(no.to_string());
-                continue;
-            }
+        if let Origin::Post(thread) = &f.origin
+            && f.licenses.is_empty()
+            && f.keys.is_empty()
+        {
+            state.seen_threads.insert(thread.clone());
+            continue;
         }
         let wanted: Vec<String> = f
             .licenses
@@ -480,8 +610,8 @@ fn main() -> Result<()> {
             Status::NeedsYou
         };
         offer.detail = details.join("\n");
-        if let Some(thread) = f.id.strip_prefix("keylol:").or_else(|| f.id.strip_prefix("dcinside:")) {
-            state.seen_threads.insert(thread.to_string());
+        if let Origin::Thread(thread) | Origin::Post(thread) = &f.origin {
+            state.seen_threads.insert(thread.clone());
         }
         println!("{}: {:?} {}", offer.id, offer.status, offer.title);
         state.offers.push(offer);
@@ -522,6 +652,38 @@ mod tests {
     fn store_links_become_asf_licenses() {
         let text = r#"<a href="https://store.steampowered.com/app/4622110/x/">x</a> store.steampowered.com/sub/303386 store.steampowered.com/app/4622110"#;
         assert_eq!(licenses_in(text), vec!["a/4622110".to_string(), "s/303386".to_string()]);
+    }
+
+    fn board(key: &str) -> &'static Board {
+        BOARDS.iter().find(|b| b.key == key).unwrap()
+    }
+
+    #[test]
+    fn boards_open_only_free_titles() {
+        let ruli = r#"<a class="subject_link deco" href="https://bbs.ruliweb.com/market/board/1020/read/109439?"> [스팀] Dead Age 2 (무료) <i class="icon-picture"></i> <span class="num_reply"> (7)</span> </a>
+            <a class="subject_link deco" href="https://bbs.ruliweb.com/market/board/1020/read/109446?"> [공홈,스팀] 길드워2 확장팩 세일 / ~35% </a>"#;
+        assert_eq!(board("ruliweb").rows(ruli), vec![("109439".to_string(), "[스팀] Dead Age 2 (무료) (7)".to_string())]);
+
+        let qz = r#"<a href="/bbs/qb_saleinfo/views/2005200" class="subject-link "> [11번가] 송병장 대용량 핫팩 30개 (12,780원 / 무배) </a>
+            <a href="/bbs/qb_saleinfo/views/2005300" class="subject-link "> [스팀] Foo (0원 / 무료) </a>
+            <a href="/bbs/qb_saleinfo/views/2005301" class="subject-link "> [GOG] Bar (무료) </a>"#;
+        assert_eq!(board("quasarzone").rows(qz), vec![("2005300".to_string(), "[스팀] Foo (0원 / 무료)".to_string())]);
+
+        let arca = r#"<a class="title hybrid-title" href="/b/hotdeal/1?p=1"> 노티카 양말 <span class="info">[6]</span> </a> <a class="title hybrid-bottom"> <span class="deal-price">6,900원 </span> <span class="deal-delivery">무료 </span>
+            <a class="title hybrid-title" href="/b/hotdeal/2?p=1"> 스팀 게임 배포 </a> <a class="title hybrid-bottom"> <span class="deal-price">0원 </span> <span class="deal-delivery">무료 </span>"#;
+        assert_eq!(board("arca").rows(arca), vec![("2".to_string(), "스팀 게임 배포 0원".to_string())]);
+    }
+
+    #[test]
+    fn a_post_is_claimed_from_its_body_and_deal_link_only() {
+        let page = r#"<aside><a href="https://store.steampowered.com/app/10/">popular</a></aside>
+            <div class="article-body"><table><a href="https://unsafelink.com/https://store.steampowered.com/app/4622110/x/">링크</a></table>
+            <div class="fr-view article-content">키 Q7RZK-4M2PX-9WBTD</div></div><div class="vote-area"></div>
+            <a href="https://store.steampowered.com/app/20/">next post</a>"#;
+        let arca = board("arca");
+        let post = between(page, arca.body.0, arca.body.1);
+        assert_eq!(licenses_in(post), vec!["a/4622110".to_string()]);
+        assert_eq!(keys_in(post), vec!["Q7RZK-4M2PX-9WBTD".to_string()]);
     }
 
     #[test]
