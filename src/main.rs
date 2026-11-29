@@ -36,7 +36,7 @@ const MAX_LICENSES_PER_RUN: usize = 10;
 const MAX_KEYS_PER_RUN: usize = 3;
 const MAX_THREADS_PER_RUN: usize = 12;
 const KEEP_OFFERS: usize = 200;
-const CURRENT_SCHEMA_VERSION: u32 = 3;
+const CURRENT_SCHEMA_VERSION: u32 = 4;
 // Store giveaways change at most daily; a store pass every half hour would only add sign-ins.
 const STORE_INTERVAL: u64 = 6 * 3600;
 const ROUTE_CACHE_TTL_SECS: u64 = 14 * 86_400;
@@ -1873,6 +1873,66 @@ fn listed(g: giveaways::Giveaway, title: String) -> Found {
     }
 }
 
+/// Schema v4: classifies every waiting Alienware Arena giveaway again, since they were listed as
+/// blocked from Oracle behind a reCAPTCHA. A notified one stays notified while it still waits.
+fn reclassify_awa_giveaways(
+    state: &mut State,
+    http: &reqwest::blocking::Client,
+    cache: &mut sites::SteamCache,
+    owned: &HashSet<u64>,
+    gp_by_id: &HashMap<String, &GamerPower>,
+    now: u64,
+) {
+    for o in state.offers.iter_mut().filter(|o| {
+        matches!(o.status, Status::NeedsYou | Status::Notified)
+            && sites::is_awa_giveaway(o.claim_url.as_deref().unwrap_or(&o.url))
+    }) {
+        let (offer_type, desc, inst) = gp_by_id.get(&o.id).map_or(("", "", ""), |g| {
+            (
+                g.offer_type.as_str(),
+                g.description.as_str(),
+                g.instructions.as_str(),
+            )
+        });
+        let class = sites::classify_external_offer(
+            http,
+            cache,
+            owned,
+            &o.title,
+            &o.url,
+            o.claim_url.as_deref(),
+            desc,
+            inst,
+            offer_type,
+            now,
+        );
+        if !(class.status == Status::NeedsYou && o.status == Status::Notified) {
+            o.status = class.status;
+        }
+        o.detail = class.detail;
+        if class.claim_url.is_some() {
+            o.claim_url = class.claim_url;
+        }
+    }
+}
+
+/// Schema v4: a waiting offer on a page no runner can finish gets the refusal `queue_runner_pages`
+/// now records for it, so it leaves the runner's queue and the to-do list.
+fn settle_unfinishable_runner_pages(state: &mut State) {
+    for o in state
+        .offers
+        .iter_mut()
+        .filter(|o| matches!(o.status, Status::NeedsYou | Status::Notified))
+    {
+        if let Some((status, why)) = giveaways::page_of(o.claim_url.as_deref().unwrap_or(&o.url))
+            .and_then(|page| giveaways::unfinishable(&page))
+        {
+            o.status = status;
+            o.detail = why.into();
+        }
+    }
+}
+
 /// The one way into the browser runner. An announcement whose link is a runner page goes on as
 /// needs_you only when `giveaways::for_runner` takes it, and only once: a page already recorded,
 /// or announced earlier in this run, is dropped and its announcement remembered as read. A refused
@@ -2520,6 +2580,11 @@ fn main() -> Result<()> {
             }
         }
         state.offers.retain(|o| !left.contains(&o.id));
+    }
+
+    if state.schema_version < 4 {
+        reclassify_awa_giveaways(&mut state, &http, &mut cache, &owned, &gp_by_id, run_now);
+        settle_unfinishable_runner_pages(&mut state);
     }
 
     if state.schema_version < CURRENT_SCHEMA_VERSION && !incomplete && !args.dry_run {
@@ -4415,6 +4480,126 @@ mod tests {
             .unwrap();
         assert_eq!(fanatical_offer.status, Status::NeedsYou);
         assert_eq!(commands.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_waiting_alienware_giveaway_is_an_hcaptcha_for_the_screen_not_an_oracle_block() {
+        let offer = |id: &str, url: &str, status: Status| {
+            let mut o = Offer::new(
+                id.into(),
+                "GamerPower",
+                format!("{id} Key Giveaway"),
+                "https://www.gamerpower.com/x".into(),
+                status,
+                "Alienware 오라클 IP 차단·reCAPTCHA 확인 필요".into(),
+            );
+            o.claim_url = Some(url.into());
+            o
+        };
+        let mut state = State {
+            offers: vec![
+                offer(
+                    "gamerpower:3819",
+                    "https://www.alienwarearena.com/ucf/show/2176395/boards/x/fathom-reach-playtest-key-giveaway",
+                    Status::Notified,
+                ),
+                offer(
+                    "gamerpower:3803",
+                    "https://na.alienwarearena.com/ucf/show/2176307/boards/x/everwind-key-giveaway",
+                    Status::NeedsYou,
+                ),
+                offer(
+                    "gamerpower:2817",
+                    "https://www.alienwarearena.com/ucf/show/2170863/x",
+                    Status::Claimed,
+                ),
+                offer(
+                    "gamerpower:1",
+                    "https://example.com/giveaway",
+                    Status::NeedsYou,
+                ),
+            ],
+            ..State::default()
+        };
+        reclassify_awa_giveaways(
+            &mut state,
+            &reqwest::blocking::Client::new(),
+            &mut sites::SteamCache::default(),
+            &HashSet::new(),
+            &HashMap::new(),
+            1_700_000_000,
+        );
+        let got: Vec<(Status, bool)> = state
+            .offers
+            .iter()
+            .map(|o| (o.status, o.detail.starts_with("hCaptcha")))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (Status::Notified, true),
+                (Status::NeedsYou, true),
+                (Status::Claimed, false),
+                (Status::NeedsYou, false),
+            ]
+        );
+        assert!(
+            state.offers[..2]
+                .iter()
+                .all(|o| !o.detail.contains("reCAPTCHA") && !o.detail.contains("오라클"))
+        );
+    }
+
+    #[test]
+    fn waiting_gamesforfarm_giveaways_leave_the_runner_queue() {
+        let offer = |id: &str, url: &str, status: Status| {
+            let mut o = Offer::new(
+                id.into(),
+                "GamesForFarm",
+                id.into(),
+                url.into(),
+                status,
+                "브라우저 러너: auto-task does not run on give.gamesforfarm.com".into(),
+            );
+            o.claim_url = Some(url.into());
+            o
+        };
+        let mut state = State {
+            offers: vec![
+                offer(
+                    "gamesforfarm:168",
+                    "https://give.gamesforfarm.com/game?n=168",
+                    Status::NeedsYou,
+                ),
+                offer(
+                    "gamesforfarm:200",
+                    "https://give.gamesforfarm.com/game?n=200",
+                    Status::Notified,
+                ),
+                offer(
+                    "gamesforfarm:100",
+                    "https://give.gamesforfarm.com/game?n=100",
+                    Status::Claimed,
+                ),
+                offer(
+                    "keyhub:128",
+                    "https://key-hub.eu/giveaway/128",
+                    Status::NeedsYou,
+                ),
+            ],
+            ..State::default()
+        };
+        settle_unfinishable_runner_pages(&mut state);
+        let statuses: Vec<Status> = state.offers.iter().map(|o| o.status).collect();
+        assert_eq!(
+            statuses,
+            [
+                Status::Failed,
+                Status::Failed,
+                Status::Claimed,
+                Status::NeedsYou
+            ]
+        );
     }
 
     #[test]

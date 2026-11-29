@@ -107,16 +107,28 @@ pub fn is_runner_page(url: &str) -> bool {
 }
 
 const HUMBLE_STORE: &str = "https://www.humblebundle.com/store/";
+const GAMESFORFARM: &str = "https://give.gamesforfarm.com/game?n=";
+
+/// The runner pages no runner can finish, with the status and the reason to record. On GamesForFarm
+/// auto-task does not run, and the site's own extension only checks tasks a person did (tried on a
+/// copy of the runner profile, 2026-11-30).
+pub fn unfinishable(page: &str) -> Option<(Status, &'static str)> {
+    page.starts_with(GAMESFORFARM).then_some((
+        Status::Failed,
+        "GamesForFarm: the browser runner cannot finish its giveaways; auto-task does not run there and the GamesForFarm extension only checks tasks a person did",
+    ))
+}
+
 static STEAM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)steam|스팀").unwrap());
 static FREE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)free|giveaway|免费|限免|喜加一|무료|공짜|나눔|100\s*%").unwrap()
 });
 
-/// Whether runner page `page` may go to the runner: only a free Steam game or DLC key does. Its
-/// announcement (`title` and `text`) names Steam and says nothing of another platform, it is no
-/// GamerPower "Other" giveaway (`kind`), and a Humble store page, which sells as much as it gives,
-/// is announced as free in `title` or comes from a giveaway list. A refusal is the status and the
-/// reason to record.
+/// Whether runner page `page` may go to the runner: only a free Steam game or DLC key on a page a
+/// runner can finish does. Its announcement (`title` and `text`) names Steam and says nothing of
+/// another platform, it is no GamerPower "Other" giveaway (`kind`), and a Humble store page, which
+/// sells as much as it gives, is announced as free in `title` or comes from a giveaway list. A
+/// refusal is the status and the reason to record.
 pub fn for_runner(
     page: &str,
     title: &str,
@@ -124,6 +136,9 @@ pub fn for_runner(
     kind: &str,
     from_giveaway_list: bool,
 ) -> std::result::Result<(), (Status, &'static str)> {
+    if let Some(refusal) = unfinishable(page) {
+        return Err(refusal);
+    }
     let steam = (STEAM.is_match(title) || STEAM.is_match(text))
         && !crate::sites::says_not_steam(title)
         && !crate::sites::says_not_steam(text);
@@ -225,17 +240,6 @@ static LISTS: LazyLock<Vec<List>> = LazyLock::new(|| {
             wanted: Some(re(
                 r"(?s)Required Rank</div>\s*<div[^>]*>\s*New\s*</div>.*?Available Keys</div>\s*<div[^>]*>\s*[1-9][\d,]*\s+of",
             )),
-        },
-        List {
-            key: "gamesforfarm",
-            source: "GamesForFarm",
-            url: "https://give.gamesforfarm.com/giveaways",
-            running: ("Active giveaways", "Completed giveaways"),
-            card: "razdachi__card-image",
-            id: re(r#"href="/game\?n=(\d+)""#),
-            page: "https://give.gamesforfarm.com/game?n={}",
-            title: Some(re(r#"class="card-content__title">([^<]+)<"#)),
-            wanted: Some(re(r#"alt="steam""#)),
         },
         List {
             key: "freeru",
@@ -524,15 +528,6 @@ mod tests {
         );
         assert_eq!(ids(&parse(list("opquests"), &opquests)), ["opquests:411"]);
 
-        let gamesforfarm = r#"<h2>Active giveaways</h2>
-            <div class="razdachi__card "><div class="razdachi__card-image "><img src="https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/4961830/x/header.jpg"></div>
-            <a href="/game?n=209" class="card-content__title">Puzzles Raccoons</a><img src="/assets/images/icons-2/steam.png" alt="steam"></div>
-            <h2>Completed giveaways</h2>
-            <div class="razdachi__card "><div class="razdachi__card-image "></div><a href="/game?n=100" class="card-content__title">Old</a><img alt="steam"></div>"#;
-        let got = parse(list("gamesforfarm"), gamesforfarm);
-        assert_eq!(ids(&got), ["gamesforfarm:209"]);
-        assert_eq!(got[0].url, "https://give.gamesforfarm.com/game?n=209");
-
         let freeru = r#"<div class="giveaway-card"><span class="giveaway-card__badge badge badge-blue" data-v-1>Active</span>
             <h5 class="giveaway-card__title" data-v-1>Random Steam Key Giveaway</h5><a href="/en/games/giveaways/games/bigrandomsteam">Go over</a></div>
             <div class="giveaway-card"><span class="giveaway-card__badge badge badge-red" data-v-1>Ended</span>
@@ -642,6 +637,18 @@ mod tests {
         assert_eq!(
             refusal(for_runner(humble, "X", "PC, Steam", "Game", true)),
             None
+        );
+        // No runner finishes a GamesForFarm giveaway, however Steam it is.
+        let gamesforfarm = page(r#"<a href="https://give.gamesforfarm.com/game?n=209">"#).unwrap();
+        assert_eq!(
+            refusal(for_runner(
+                &gamesforfarm,
+                "Puzzles Raccoons",
+                steam_post,
+                "Game",
+                true
+            )),
+            Some(Status::Failed)
         );
     }
 

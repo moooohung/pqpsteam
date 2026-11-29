@@ -742,6 +742,15 @@ pub fn says_not_steam(text: &str) -> bool {
     NOT_STEAM.is_match(text)
 }
 
+/// An Alienware Arena key giveaway: it answers on the home route, and its GET KEY shows an hCaptcha,
+/// so it waits for the owner on the runner's screen.
+const AWA_GIVEAWAY_DETAIL: &str = "hCaptcha at GET KEY on Alienware Arena: open the screen; the server browser presses GET KEY and waits for you";
+
+/// Whether `url` is an Alienware Arena key giveaway page.
+pub fn is_awa_giveaway(url: &str) -> bool {
+    CANON_AWA.is_match(url)
+}
+
 static AWA_COMMUNITY_EVENT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^https://(?:(?:www|na|eu)\.)?alienwarearena\.com/(?:ajax/user/steam/community-event/start|steam/community-event)/[a-z0-9-]+/?$").unwrap()
 });
@@ -950,7 +959,7 @@ pub fn classify_external_offer(
         }
         return SiteClassification {
             status: Status::NeedsYou,
-            detail: "Alienware 오라클 IP 차단·reCAPTCHA 확인 필요".into(),
+            detail: AWA_GIVEAWAY_DETAIL.into(),
             claim_url: Some(target.to_string()),
         };
     }
