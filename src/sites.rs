@@ -599,7 +599,7 @@ pub fn claim_dungeonloot_key(
         ));
     };
 
-    let client = reqwest::blocking::Client::builder()
+    let client = crate::net::home()
         .cookie_store(true)
         .user_agent(crate::UA)
         .timeout(Duration::from_secs(30))
@@ -1172,7 +1172,7 @@ pub fn fetch_cheapshark_free(
     known: &HashSet<String>,
     owned: &HashSet<u64>,
 ) -> Result<Vec<(u64, String)>> {
-    let client = reqwest::blocking::Client::builder()
+    let client = crate::net::home()
         .user_agent("pqpsteam/0.2")
         .timeout(Duration::from_secs(20))
         .build()?;

@@ -4,7 +4,6 @@
 //! is found and checked against the account here, while its checkout is left to a browser. Every
 //! call goes out through the home address the sessions were made on.
 
-use crate::epic::HOME_PROXY;
 use crate::{Offer, Status, StoreRun, plain};
 use anyhow::{Context, Result, bail};
 use md5::{Digest, Md5};
@@ -74,9 +73,8 @@ impl Session {
                 &format!("https://{host}{}", c.path).parse()?,
             );
         }
-        let http = reqwest::blocking::Client::builder()
+        let http = crate::net::home()
             .cookie_provider(jar.clone())
-            .proxy(reqwest::Proxy::all(HOME_PROXY)?)
             .user_agent(BROWSER_UA)
             .timeout(Duration::from_secs(30))
             .build()?;

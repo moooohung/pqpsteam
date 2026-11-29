@@ -2,9 +2,9 @@
 //! pages and lists each as a needs_you offer; the runner opens the page, does its tasks and
 //! reports the key back through results.json.
 
+use crate::net::Browser;
 use crate::sites::{RSS_ITEM, RSS_LINK, RSS_TITLE, parse_iso_utc};
 use crate::{Status, plain};
-use anyhow::Result;
 use regex::Regex;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::LazyLock;
@@ -298,8 +298,7 @@ pub fn is_listed_site_page(url: &str) -> bool {
 }
 
 const INDIEDB_RSS: &str = "https://rss.indiedb.com/giveaways/feed/rss.xml";
-/// IndieDB's list answers Oracle with Cloudflare, but its feed does not. A feed item carries the
-/// giveaway's start; the giveaway ends the next day, so it is open until two days after its start.
+/// A feed item carries the giveaway's start; the giveaway ends the next day, so it is open until two days after its start.
 /// IndieDB also gives away itch.io keys, so an item counts only when its text names Steam.
 const INDIEDB_OPEN: u64 = 2 * 86400;
 static RSS_DESCRIPTION: LazyLock<Regex> =
@@ -399,25 +398,21 @@ fn pick(
         .take(PER_SITE)
 }
 
-fn get(http: &reqwest::blocking::Client, url: &str) -> Result<String> {
-    Ok(http.get(url).send()?.error_for_status()?.text()?)
-}
-
 /// Reads each site's list once.
 pub fn scan(
-    http: &reqwest::blocking::Client,
+    browser: &Browser,
     seen: &BTreeSet<String>,
     owned: &HashSet<u64>,
     now: u64,
 ) -> (Vec<Giveaway>, Vec<String>) {
     let (mut out, mut errors) = (Vec::new(), Vec::new());
     for list in LISTS.iter() {
-        match get(http, list.url) {
+        match browser.get(list.url, None) {
             Ok(page) => out.extend(pick(parse(list, &page), seen, owned)),
             Err(e) => errors.push(format!("{}: {e:#}", list.source)),
         }
     }
-    match get(http, INDIEDB_RSS) {
+    match browser.get(INDIEDB_RSS, None) {
         Ok(xml) => out.extend(pick(parse_indiedb(&xml, now), seen, owned)),
         Err(e) => errors.push(format!("IndieDB: {e:#}")),
     }

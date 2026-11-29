@@ -14,6 +14,11 @@ serde_json = "1.0.154"
 sha2 = "0.11.2"
 hex = "0.4.3"
 md-5 = "0.11.0"
+# wreq has had no stable release since 6.0 began; its release candidates are the maintained line
+# and the only Rust client that carries current browser TLS and HTTP/2 fingerprints.
+wreq = { version = "=6.0.0-rc.31", features = ["gzip", "brotli", "zstd", "deflate", "charset"] }
+wreq-util = { version = "=3.0.0-rc.14", features = ["emulation-compression"] }
+tokio = { version = "1.54.1", features = ["rt"] }
 
 [profile.release]
 strip = true

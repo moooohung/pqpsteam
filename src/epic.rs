@@ -1,6 +1,7 @@
 //! Epic Games account access without a browser: the owner approves a device code once, and the
 //! device auth it yields signs every later run in. All Epic calls go out through the home address.
 
+use crate::net::Browser;
 use crate::{Offer, Status, StoreRun};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -40,8 +41,6 @@ const ANDROID_CLIENT: (&str, &str) = (
     "3f69e56c7649492c8cc29f1af08a8a12",
     "b51ee9cb12234f50a69efa67ef53812e",
 );
-/// tinyproxy bound to the home tunnel address; it passes only allow-listed hosts.
-pub const HOME_PROXY: &str = "http://127.0.0.1:18091";
 pub const DEVICE_AUTH_FILE: &str = "epic-device-auth.json";
 
 #[derive(Serialize, Deserialize)]
@@ -357,6 +356,8 @@ struct EpicError {
 
 pub struct Epic {
     http: reqwest::blocking::Client,
+    /// The mobile listings answer 403 to clients that do not look like a browser.
+    browser: Browser,
     account: String,
 }
 
@@ -396,10 +397,10 @@ pub fn mask_name(name: &str) -> String {
 impl Epic {
     pub fn new() -> Result<Self> {
         Ok(Self {
-            http: reqwest::blocking::Client::builder()
-                .proxy(reqwest::Proxy::all(HOME_PROXY)?)
+            http: crate::net::home()
                 .timeout(Duration::from_secs(30))
                 .build()?,
+            browser: Browser::new()?,
             account: ACCOUNT.into(),
         })
     }
@@ -523,9 +524,13 @@ impl Epic {
     }
 
     fn mobile_listing(&self, country: &str, platform: &str) -> Result<Value> {
-        self.get_json(&format!(
-            "{MOBILE}?count=10&country={country}&locale=en&platform={platform}&start=0&store=EGS"
-        ))
+        let page = self.browser.get(
+            &format!(
+                "{MOBILE}?count=10&country={country}&locale=en&platform={platform}&start=0&store=EGS"
+            ),
+            None,
+        )?;
+        Ok(serde_json::from_str(&page)?)
     }
 
     fn catalog_offer(
@@ -861,6 +866,7 @@ mod tests {
                 .timeout(Duration::from_secs(10))
                 .build()
                 .unwrap(),
+            browser: Browser::new().unwrap(),
             account: fake_epic(),
         };
         let path =
@@ -881,6 +887,7 @@ mod tests {
                 .proxy(reqwest::Proxy::all(&proxy).unwrap())
                 .build()
                 .unwrap(),
+            browser: Browser::new().unwrap(),
             account: proxy.clone(),
         };
         let session = Token {

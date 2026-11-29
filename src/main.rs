@@ -13,6 +13,7 @@
 mod epic;
 mod fgc;
 mod giveaways;
+mod net;
 mod notify;
 mod sites;
 mod stores;
@@ -796,12 +797,9 @@ fn keylol(http: &reqwest::blocking::Client, seen: &BTreeSet<String>) -> Result<V
     Ok(out)
 }
 
-/// The PC side of the hunter (catbox-proxy --fetch, reached through a reverse SSH tunnel): boards
-/// that refuse the Oracle address, or show its TLS client a bot check, serve the PC's curl.
-const PC_FETCH: &str = "http://127.0.0.1:18090/fetch?";
-
-/// A community board where people post free-game news. A post is claimed from its text: Steam
-/// store links and posted keys between the two body markers.
+/// A community board where people post free-game news, read as a browser reads it: Quasarzone
+/// refuses other TLS clients. A post is claimed from its text: Steam store links and posted keys
+/// between the two body markers.
 struct Board {
     key: &'static str,
     source: &'static str,
@@ -815,7 +813,6 @@ struct Board {
     /// A title is opened only when every pattern matches it.
     wanted: Vec<Regex>,
     body: (&'static str, &'static str),
-    via_pc: bool,
 }
 
 const STEAM_WORD: &str = r"(?i)스팀|steam";
@@ -836,7 +833,6 @@ static BOARDS: LazyLock<Vec<Board>> = LazyLock::new(|| {
             ),
             wanted: vec![re(r"나눔|키|무료|선착순|뿌|공짜|배포|증정|free")],
             body: (r#"<div class="write_div""#, "btn_recommend_box"),
-            via_pc: false,
         },
         Board {
             key: "ruliweb",
@@ -850,7 +846,6 @@ static BOARDS: LazyLock<Vec<Board>> = LazyLock::new(|| {
             ),
             wanted: vec![re(FREE_WORD)],
             body: (r#"<div class="board_main_view"#, "notice_read_bottom"),
-            via_pc: true,
         },
         Board {
             key: "quasarzone",
@@ -864,7 +859,6 @@ static BOARDS: LazyLock<Vec<Board>> = LazyLock::new(|| {
             wanted: vec![re(STEAM_WORD), re(FREE_WORD)],
             // From the title, past the deal link, to the end of the post.
             body: ("<h1", "v2-view-author"),
-            via_pc: true,
         },
         Board {
             key: "arca",
@@ -878,7 +872,6 @@ static BOARDS: LazyLock<Vec<Board>> = LazyLock::new(|| {
             ),
             wanted: vec![re(FREE_WORD)],
             body: (r#"<div class="article-body""#, r#"<div class="vote-area""#),
-            via_pc: true,
         },
         Board {
             key: "clien",
@@ -891,7 +884,6 @@ static BOARDS: LazyLock<Vec<Board>> = LazyLock::new(|| {
             ),
             wanted: vec![re(STEAM_WORD), re(FREE_WORD)],
             body: (r#"class="post_content"#, r#"id="comment-head""#),
-            via_pc: false,
         },
     ]
 });
@@ -915,15 +907,6 @@ pub(crate) fn between<'a>(page: &'a str, start: &str, end: &str) -> &'a str {
 }
 
 impl Board {
-    fn get(&self, http: &reqwest::blocking::Client, url: &str) -> Result<String> {
-        let request = if self.via_pc {
-            http.get(format!("{PC_FETCH}{url}"))
-        } else {
-            http.get(url).header(reqwest::header::REFERER, self.list)
-        };
-        Ok(request.send()?.error_for_status()?.text()?)
-    }
-
     /// Post numbers and titles on a list page worth opening, each once.
     fn rows(&self, page: &str) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = Vec::new();
@@ -938,12 +921,8 @@ impl Board {
         out
     }
 
-    fn scan(
-        &self,
-        http: &reqwest::blocking::Client,
-        seen: &BTreeSet<String>,
-    ) -> Result<Vec<Found>> {
-        let page = self.get(http, self.list)?;
+    fn scan(&self, browser: &net::Browser, seen: &BTreeSet<String>) -> Result<Vec<Found>> {
+        let page = browser.get(self.list, Some(self.list))?;
         let mut out = Vec::new();
         for (no, title) in self.rows(&page) {
             let thread = format!("{}{no}", self.tag);
@@ -954,7 +933,7 @@ impl Board {
                 break;
             }
             let url = self.post.replace("{}", &no);
-            let body = self.get(http, &url)?;
+            let body = browser.get(&url, Some(self.list))?;
             let post = between(&body, self.body.0, self.body.1);
             out.push(Found {
                 id: format!("{}:{thread}", self.key),
@@ -2103,7 +2082,7 @@ fn main() -> Result<()> {
     let mut vault = KeyVault::load(&state_dir.join(REVEALED_KEYS_FILE))?;
     let accounts = sites::load_accounts(args.accounts_file.as_deref())?;
     let asf = Asf::from_config(&args.asf_config, args.ipc.clone(), args.bot.clone())?;
-    let http = reqwest::blocking::Client::builder()
+    let http = net::home()
         .user_agent(UA)
         .timeout(Duration::from_secs(30))
         .default_headers({
@@ -2115,11 +2094,12 @@ fn main() -> Result<()> {
             h
         })
         .build()?;
-    let gamerpower_http = reqwest::blocking::Client::builder()
+    let gamerpower_http = net::home()
         .user_agent(UA)
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
+    let browser = net::Browser::new()?;
 
     let mut owned = asf.owned_apps()?;
     let mut cache = sites::SteamCache::default();
@@ -2191,7 +2171,7 @@ fn main() -> Result<()> {
         Err(e) => errors.push(format!("Keylol: {e:#}")),
     }
     for board in BOARDS.iter() {
-        match board.scan(&http, &state.seen_threads) {
+        match board.scan(&browser, &state.seen_threads) {
             Ok(f) => found.extend(f),
             Err(e) => errors.push(format!("{}: {e:#}", board.source)),
         }
@@ -2302,7 +2282,7 @@ fn main() -> Result<()> {
     let mut incomplete = false;
 
     if run_now.saturating_sub(state.lists_checked) >= giveaways::PASS_INTERVAL {
-        let (list, list_errors) = giveaways::scan(&http, &state.seen_threads, &owned, run_now);
+        let (list, list_errors) = giveaways::scan(&browser, &state.seen_threads, &owned, run_now);
         errors.extend(list_errors);
         for g in list {
             let title = if g.title.is_empty() {
