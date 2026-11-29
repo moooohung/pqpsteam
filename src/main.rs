@@ -35,7 +35,7 @@ const MAX_LICENSES_PER_RUN: usize = 10;
 const MAX_KEYS_PER_RUN: usize = 3;
 const MAX_THREADS_PER_RUN: usize = 12;
 const KEEP_OFFERS: usize = 200;
-const CURRENT_SCHEMA_VERSION: u32 = 2;
+const CURRENT_SCHEMA_VERSION: u32 = 3;
 // Store giveaways change at most daily; a store pass every half hour would only add sign-ins.
 const STORE_INTERVAL: u64 = 6 * 3600;
 const ROUTE_CACHE_TTL_SECS: u64 = 14 * 86_400;
@@ -159,6 +159,17 @@ fn aliexpress_waits(state: &State, cookies: &Path) -> bool {
         o.id == ALIEXPRESS_CHECK
             && matches!(o.status, Status::NeedsYou | Status::Notified)
             && !stores::jar_pushed_after(cookies, "aliexpress", o.first_seen)
+    })
+}
+
+/// A store whose sign-in was made again (on a handoff's screen or by cookie-push) after its waiting
+/// sign-in item appeared; its pass runs now rather than at the next interval.
+fn signed_in_again(state: &State, cookies: &Path) -> bool {
+    state.offers.iter().any(|o| {
+        matches!(o.status, Status::NeedsYou | Status::Notified)
+            && o.id
+                .strip_prefix("signin:")
+                .is_some_and(|store| stores::jar_pushed_after(cookies, store, o.first_seen))
     })
 }
 
@@ -704,6 +715,45 @@ fn parse_keylol_thread_body(title: &str, body: &str) -> KeylolPost {
         text: post,
         pre_status: None,
     }
+}
+
+static HREF: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)href="(https?://[^"]+)""#).unwrap());
+/// Hosts of the game card Keylol puts in a post about a Steam game (store, SteamDB, AStats, Barter,
+/// SCE) and of Keylol's own pages; they name the prize, not where it is given away.
+const KEYLOL_CARD_HOSTS: [&str; 6] = [
+    "keylol.com",
+    "store.steampowered.com",
+    "steamdb.info",
+    "astats.astats.nl",
+    "barter.vg",
+    "www.steamcardexchange.net",
+];
+
+/// An announcement with nothing of its own to claim, all of whose links lead where others do the
+/// work: AWA Steam community events, which AWA-Helper joins, and the list pages of runner sites
+/// whose lists bring in their giveaways. A post with any other link stays for the owner.
+fn left_to_others(
+    licenses: &[String],
+    keys: &[String],
+    claim_url: Option<&str>,
+    text: &str,
+) -> bool {
+    let links: Vec<&str> = HREF
+        .captures_iter(text)
+        .map(|c| c.get(1).unwrap().as_str())
+        .filter(|l| {
+            !reqwest::Url::parse(l)
+                .is_ok_and(|u| u.host_str().is_some_and(|h| KEYLOL_CARD_HOSTS.contains(&h)))
+        })
+        .collect();
+    licenses.is_empty()
+        && keys.is_empty()
+        && claim_url.is_none()
+        && !links.is_empty()
+        && links
+            .iter()
+            .all(|l| sites::is_awa_community_event(l) || giveaways::is_listed_site_page(l))
 }
 
 fn keylol(http: &reqwest::blocking::Client, seen: &BTreeSet<String>) -> Result<Vec<Found>> {
@@ -2457,6 +2507,41 @@ fn main() -> Result<()> {
         deduplicate_offers(&mut state.offers);
     }
 
+    // Schema v3 migration: waiting Keylol threads that `left_to_others` now passes over leave the state.
+    if state.schema_version < 3 {
+        let mut left = HashSet::new();
+        for o in state.offers.iter().filter(|o| {
+            o.id.starts_with("keylol:") && matches!(o.status, Status::NeedsYou | Status::Notified)
+        }) {
+            match http
+                .get(&o.url)
+                .send()
+                .and_then(|r| r.error_for_status())
+                .and_then(|r| r.text())
+            {
+                Ok(body) => {
+                    let post = parse_keylol_thread_body(&o.title, &body);
+                    if post.pre_status.is_none()
+                        && left_to_others(
+                            &post.licenses,
+                            &post.keys,
+                            post.claim_url.as_deref(),
+                            &post.text,
+                        )
+                    {
+                        println!("{}: left to AWA-Helper or a runner site's list", o.id);
+                        left.insert(o.id.clone());
+                    }
+                }
+                Err(e) => {
+                    errors.push(format!("Keylol: {e:#}"));
+                    incomplete = true;
+                }
+            }
+        }
+        state.offers.retain(|o| !left.contains(&o.id));
+    }
+
     if state.schema_version < CURRENT_SCHEMA_VERSION && !incomplete && !args.dry_run {
         state.schema_version = CURRENT_SCHEMA_VERSION;
     }
@@ -2468,6 +2553,14 @@ fn main() -> Result<()> {
             && f.claim_url.is_none()
         {
             state.seen_threads.insert(thread.clone());
+            continue;
+        }
+        if left_to_others(&f.licenses, &f.keys, f.claim_url.as_deref(), &f.text) {
+            println!("{}: left to AWA-Helper or a runner site's list", f.id);
+            state.seen_threads.insert(match f.origin {
+                Origin::Thread(read) | Origin::Post(read) => read,
+                Origin::Listing => f.id,
+            });
             continue;
         }
 
@@ -2775,7 +2868,9 @@ fn main() -> Result<()> {
             Ok(Err(signin)) => record(&mut state, signin),
             Err(e) => errors.push(format!("Alienware Arena: {e:#}")),
         }
-    } else if run_now.saturating_sub(state.stores_checked) >= STORE_INTERVAL {
+    } else if run_now.saturating_sub(state.stores_checked) >= STORE_INTERVAL
+        || signed_in_again(&state, &args.cookies)
+    {
         let ali_waits = aliexpress_waits(&state, &args.cookies);
         state
             .offers
@@ -3705,6 +3800,128 @@ mod tests {
             Some("https://opquests.com/quests/866")
         );
         assert!(post.pre_status.is_none());
+    }
+
+    #[test]
+    fn keylol_posts_left_to_awa_helper_or_a_runner_sites_list_are_no_items() {
+        let post = |title: &str, links: &[&str]| {
+            let body: String = links
+                .iter()
+                .map(|l| format!(r#"<a href="{l}">{l}</a> "#))
+                .collect();
+            let post = parse_keylol_thread_body(
+                title,
+                &format!(r#"<td class="t_f" id="postmessage_1">{body}</td>"#),
+            );
+            assert!(post.pre_status.is_none());
+            left_to_others(
+                &post.licenses,
+                &post.keys,
+                post.claim_url.as_deref(),
+                &post.text,
+            )
+        };
+        // Keylol's game card, as in both live threads.
+        let card = |app: &str| {
+            [
+                format!("https://astats.astats.nl/astats/Steam_Game_Info.php?AppID={app}"),
+                format!("https://barter.vg/steam/app/{app}/"),
+                "https://keylol.com/hello/1602000".to_string(),
+                format!("https://keylol.com/plugin.php?id=keylol_tags:redirect&appid={app}"),
+                format!("https://steamdb.info/app/{app}/"),
+                format!("https://store.steampowered.com/app/{app}/"),
+                format!("https://www.steamcardexchange.net/index.php?gamepage-appid-{app}"),
+            ]
+        };
+        let with_card = |app: &str, links: &[&str]| -> Vec<String> {
+            card(app)
+                .into_iter()
+                .chain(links.iter().map(|l| l.to_string()))
+                .collect()
+        };
+        let hellward = "indiedb完成任务抽取100份Hellward Pilgrimage";
+        let nikki = "【AWA外星人】跨月社区挑战《无限暖暖/Infinity Nikki》现已开启 / 免费游戏 (完成度：2 / 10）";
+        let event = [
+            "https://na.alienwarearena.com/ajax/user/steam/community-event/start/infinity-nikki-community-event-1",
+            "https://na.alienwarearena.com/steam/community-event/infinity-nikki-community-event-1",
+        ];
+        fn refs(v: &[String]) -> Vec<&str> {
+            v.iter().map(String::as_str).collect()
+        }
+
+        // keylol.com/t1056690 as it read on 2026-11-29: IndieDB's list and prizes, not the giveaway.
+        let indiedb_list = with_card(
+            "5624580",
+            &[
+                "https://www.indiedb.com/giveaways",
+                "https://www.indiedb.com/giveaways/prizes",
+            ],
+        );
+        assert!(post(hellward, &refs(&indiedb_list)));
+        // keylol.com/t1056420: an AWA Steam community event AWA-Helper had joined.
+        assert!(post(nikki, &refs(&with_card("3164330", &event))));
+
+        // Any other link keeps the item.
+        for other in [
+            "https://www.indiedb.com/games/hellward-pilgrimage",
+            "https://www.opiumpulses.com/giveaways",
+            "https://www.alienwarearena.com/ucf/show/2138165/boards/x",
+            "https://evilindiedb.com/giveaways",
+            "https://discord.gg/abc",
+        ] {
+            let mut links = indiedb_list.clone();
+            links.push(other.into());
+            assert!(!post(hellward, &refs(&links)), "{other}");
+            assert!(
+                !post(nikki, &refs(&with_card("3164330", &[event[0], other]))),
+                "{other}"
+            );
+        }
+        // A post with only the card, and a giveaway's own page, are not left to others.
+        assert!(!post(hellward, &refs(&card("5624580"))));
+        assert!(!post(
+            hellward,
+            &["https://www.indiedb.com/giveaways/hellward-pilgrimage-100-steam-keys"]
+        ));
+    }
+
+    #[test]
+    fn a_store_signed_in_again_since_its_sign_in_item_runs_its_pass_now() {
+        let dir = std::env::temp_dir().join(format!("pqpsteam-signed-in-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("gog.json"), "[]").unwrap();
+        let state = |id: &str, status: Status, first_seen: u64| State {
+            offers: vec![Offer {
+                first_seen,
+                ..Offer::new(
+                    id.into(),
+                    "GOG",
+                    "GOG".into(),
+                    "u".into(),
+                    status,
+                    String::new(),
+                )
+            }],
+            ..State::default()
+        };
+        let t = now();
+        assert!(signed_in_again(
+            &state("signin:gog", Status::NeedsYou, t - 600),
+            &dir
+        ));
+        assert!(!signed_in_again(
+            &state("signin:gog", Status::NeedsYou, t + 600),
+            &dir
+        ));
+        assert!(!signed_in_again(
+            &state("signin:gog", Status::Claimed, t - 600),
+            &dir
+        ));
+        assert!(!signed_in_again(
+            &state("signin:epic", Status::NeedsYou, t - 600),
+            &dir
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn classify_runner_page(page: &str, description: &str, offer_type: &str) -> Status {

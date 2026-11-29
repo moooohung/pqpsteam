@@ -108,7 +108,7 @@ fn signin(store: &str, source: &str, url: &str) -> Offer {
         format!("{source} 로그인 필요"),
         url.into(),
         Status::NeedsYou,
-        "PC 브라우저에서 로그인한 뒤 쿠키를 서버로 다시 내보내 주세요".into(),
+        format!("‘화면 열기’로 {source}에 로그인해 주시면 저장해 두고 이어서 진행할게요."),
     )
 }
 
@@ -563,7 +563,7 @@ fn coin_check(reason: &str) -> Offer {
     let mut offer = signin("aliexpress", "AliExpress", COIN_PAGE);
     offer.title = "AliExpress 확인 필요".into();
     offer.detail = format!(
-        "AliExpress 응답 '{reason}' · PC 브라우저에서 코인 페이지를 열어 로그인이나 사람 확인을 마친 뒤 쿠키를 서버로 다시 내보내 주세요"
+        "AliExpress 응답 '{reason}' · ‘화면 열기’로 로그인이나 확인을 마쳐 주시면 이어서 진행할게요."
     );
     offer
 }

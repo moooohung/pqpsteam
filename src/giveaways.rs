@@ -263,6 +263,40 @@ static LISTS: LazyLock<Vec<List>> = LazyLock::new(|| {
     ]
 });
 
+/// A link without its scheme, `www.`, query, fragment and trailing slash, lowercased.
+fn bare(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let rest = rest.split(['?', '#']).next().unwrap_or_default();
+    rest.trim_start_matches("www.")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+/// The list pages `scan` reads (IndieDB's list stands for its feed), and the pages such a site keeps
+/// beside its giveaways (IndieDB's prizes).
+static LISTED_PAGES: LazyLock<HashSet<String>> = LazyLock::new(|| {
+    let lists: HashSet<String> = LISTS
+        .iter()
+        .map(|l| bare(l.url))
+        .chain([bare("https://www.indiedb.com/giveaways")])
+        .collect();
+    let beside = PAGES.iter().flat_map(|(_, page, site_pages)| {
+        let list = bare(page);
+        let listed = lists.contains(&list);
+        site_pages
+            .iter()
+            .filter(move |_| listed)
+            .map(move |p| format!("{list}/{p}"))
+    });
+    lists.clone().into_iter().chain(beside).collect()
+});
+
+/// Whether `url` is a runner site's list page `scan` reads, or a page of that site beside its
+/// giveaways; neither is a giveaway, and the list brings in the site's giveaways by itself.
+pub fn is_listed_site_page(url: &str) -> bool {
+    LISTED_PAGES.contains(&bare(url))
+}
+
 const INDIEDB_RSS: &str = "https://rss.indiedb.com/giveaways/feed/rss.xml";
 /// IndieDB's list answers Oracle with Cloudflare, but its feed does not. A feed item carries the
 /// giveaway's start; the giveaway ends the next day, so it is open until two days after its start.

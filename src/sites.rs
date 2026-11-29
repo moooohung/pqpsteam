@@ -742,6 +742,16 @@ pub fn says_not_steam(text: &str) -> bool {
     NOT_STEAM.is_match(text)
 }
 
+static AWA_COMMUNITY_EVENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^https://(?:(?:www|na|eu)\.)?alienwarearena\.com/(?:ajax/user/steam/community-event/start|steam/community-event)/[a-z0-9-]+/?$").unwrap()
+});
+
+/// Whether `url` is an Alienware Arena Steam community event, or the link that joins one, which
+/// AWA-Helper joins and plays on its own.
+pub fn is_awa_community_event(url: &str) -> bool {
+    AWA_COMMUNITY_EVENT.is_match(url)
+}
+
 /// The first claim link in `text`, a runner giveaway page as much as any other.
 pub fn extract_external_claim_url(text: &str) -> Option<String> {
     let other = EXTERNAL_CLAIM_URL.find(text).map(|m| {
