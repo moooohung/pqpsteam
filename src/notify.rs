@@ -38,9 +38,11 @@ pub fn validate_discord_webhook(url: &str) -> Option<&str> {
 /// Formats one concise Korean Discord notification message, safely bounded under Discord's 2000-char limit.
 pub fn format_human_needed_message(items: &[NotifyItem]) -> String {
     let footer = "\n👉 https://avr.pqp.me/#asf";
-    let header = format!("🎮 **사람 확인이 필요한 무료 Steam 배포 ({}건)**\n", items.len());
+    let header = format!(
+        "🎮 **사람 확인이 필요한 무료 Steam 배포 ({}건)**\n",
+        items.len()
+    );
     let mut out = header;
-    let mut included = 0usize;
 
     for (idx, item) in items.iter().enumerate() {
         let entry = format!(
@@ -49,9 +51,12 @@ pub fn format_human_needed_message(items: &[NotifyItem]) -> String {
         );
         let remaining = items.len().saturating_sub(idx);
         let overflow_note = format!("\n\n… 외 {remaining}건{footer}");
-        if out.chars().count() + entry.chars().count() + overflow_note.chars().count() > MAX_DISCORD_CHARS {
-            if included == 0 {
-                let budget = MAX_DISCORD_CHARS.saturating_sub(out.chars().count() + footer.chars().count() + 4);
+        if out.chars().count() + entry.chars().count() + overflow_note.chars().count()
+            > MAX_DISCORD_CHARS
+        {
+            if idx == 0 {
+                let budget = MAX_DISCORD_CHARS
+                    .saturating_sub(out.chars().count() + footer.chars().count() + 4);
                 let clipped: String = entry.chars().take(budget).collect();
                 out.push_str(&clipped);
                 out.push('…');
@@ -62,7 +67,6 @@ pub fn format_human_needed_message(items: &[NotifyItem]) -> String {
             return out;
         }
         out.push_str(&entry);
-        included += 1;
     }
 
     out.push('\n');
@@ -97,9 +101,16 @@ mod tests {
 
     #[test]
     fn validates_discord_webhook_urls() {
-        assert!(validate_discord_webhook("https://discord.com/api/webhooks/12345/abcdef").is_some());
-        assert!(validate_discord_webhook("https://discord.com/api/webhooks/12345/abcdef?wait=true").is_none());
-        assert!(validate_discord_webhook("https://example.com/api/webhooks/12345/abcdef").is_none());
+        assert!(
+            validate_discord_webhook("https://discord.com/api/webhooks/12345/abcdef").is_some()
+        );
+        assert!(
+            validate_discord_webhook("https://discord.com/api/webhooks/12345/abcdef?wait=true")
+                .is_none()
+        );
+        assert!(
+            validate_discord_webhook("https://example.com/api/webhooks/12345/abcdef").is_none()
+        );
         assert!(validate_discord_webhook("https://discord.com/api/webhooks/12345").is_none());
     }
 

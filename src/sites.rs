@@ -63,11 +63,16 @@ pub struct SteamCache {
 }
 
 impl SteamCache {
-    pub fn fetch_app_info(&mut self, http: &reqwest::blocking::Client, appid: u64) -> Option<SteamAppInfo> {
+    pub fn fetch_app_info(
+        &mut self,
+        http: &reqwest::blocking::Client,
+        appid: u64,
+    ) -> Option<SteamAppInfo> {
         if let Some(cached) = self.apps.get(&appid) {
             return cached.clone();
         }
-        let url = format!("https://store.steampowered.com/api/appdetails?appids={appid}&cc=kr&l=english");
+        let url =
+            format!("https://store.steampowered.com/api/appdetails?appids={appid}&cc=kr&l=english");
         let parsed = http
             .get(url)
             .send()
@@ -79,7 +84,11 @@ impl SteamCache {
         parsed
     }
 
-    pub fn search_base_game_appid(&mut self, http: &reqwest::blocking::Client, term: &str) -> Option<u64> {
+    pub fn search_base_game_appid(
+        &mut self,
+        http: &reqwest::blocking::Client,
+        term: &str,
+    ) -> Option<u64> {
         let key = normalize_name(term);
         if key.len() < 3 {
             return None;
@@ -88,7 +97,9 @@ impl SteamCache {
             return *cached;
         }
         let encoded: String = url_encode(term);
-        let url = format!("https://store.steampowered.com/api/storesearch/?term={encoded}&cc=kr&l=english");
+        let url = format!(
+            "https://store.steampowered.com/api/storesearch/?term={encoded}&cc=kr&l=english"
+        );
         let found = http
             .get(url)
             .send()
@@ -103,13 +114,28 @@ impl SteamCache {
 
 pub fn parse_steam_appdetails(doc: &serde_json::Value, appid: u64) -> Option<SteamAppInfo> {
     let entry = doc.get(appid.to_string())?;
-    if !entry.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+    if !entry
+        .get("success")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
         return None;
     }
     let data = entry.get("data")?;
-    let name = data.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let app_type = data.get("type").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
-    let is_free = data.get("is_free").and_then(|v| v.as_bool()).unwrap_or(false);
+    let name = data
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let app_type = data
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let is_free = data
+        .get("is_free")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let fullgame = data.get("fullgame");
     let fullgame_appid = fullgame.and_then(|fg| {
         fg.get("appid").and_then(|v| {
@@ -128,7 +154,9 @@ pub fn parse_steam_appdetails(doc: &serde_json::Value, appid: u64) -> Option<Ste
 fn url_encode(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
             b' ' => "+".to_string(),
             _ => format!("%{b:02X}"),
         })
@@ -193,7 +221,16 @@ pub fn guess_base_game_name(title: &str) -> Option<String> {
         let lw = w.to_lowercase();
         if matches!(
             lw.as_str(),
-            "decal" | "dlc" | "pack" | "bundle" | "skin" | "skins" | "weapons" | "welcome" | "special" | "untold"
+            "decal"
+                | "dlc"
+                | "pack"
+                | "bundle"
+                | "skin"
+                | "skins"
+                | "weapons"
+                | "welcome"
+                | "special"
+                | "untold"
         ) && i >= 1
         {
             return Some(words[..i].join(" "));
@@ -204,8 +241,9 @@ pub fn guess_base_game_name(title: &str) -> Option<String> {
 
 // ------------------------------------------------------------------ Fanatical
 
-static FANATICAL_SLUG: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)fanatical\.com/(?:[a-z]{2}/)?(?:game|bundle|dlc)/([a-z0-9-]+)").unwrap());
+static FANATICAL_SLUG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)fanatical\.com/(?:[a-z]{2}/)?(?:game|bundle|dlc)/([a-z0-9-]+)").unwrap()
+});
 
 pub fn extract_fanatical_slug(url: &str) -> Option<String> {
     FANATICAL_SLUG.captures(url).map(|c| c[1].to_lowercase())
@@ -214,7 +252,13 @@ pub fn extract_fanatical_slug(url: &str) -> Option<String> {
 /// Parses an ISO-8601 UTC prefix (`YYYY-MM-DDTHH:MM:SS`) into Unix epoch seconds.
 pub fn parse_iso_utc(ts: &str) -> Option<u64> {
     let b = ts.as_bytes();
-    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') || b[13] != b':' || b[16] != b':' {
+    if b.len() < 19
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || (b[10] != b'T' && b[10] != b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
         return None;
     }
     let y: i64 = ts[0..4].parse().ok()?;
@@ -253,7 +297,12 @@ pub fn parse_fanatical_product(
     now_unix: u64,
     claim_url: String,
 ) -> SiteClassification {
-    if doc.get("drm").and_then(|d| d.get("steam")).and_then(|v| v.as_bool()) == Some(false) {
+    if doc
+        .get("drm")
+        .and_then(|d| d.get("steam"))
+        .and_then(|v| v.as_bool())
+        == Some(false)
+    {
         return SiteClassification {
             status: Status::NotSteam,
             detail: "Fanatical 비-Steam 배포".into(),
@@ -261,7 +310,10 @@ pub fn parse_fanatical_product(
         };
     }
 
-    if let Some(app_id) = doc.get("steam").and_then(|s| s.get("id")).and_then(|v| v.as_u64())
+    if let Some(app_id) = doc
+        .get("steam")
+        .and_then(|s| s.get("id"))
+        .and_then(|v| v.as_u64())
         && owned.contains(&app_id)
     {
         return SiteClassification {
@@ -346,7 +398,6 @@ pub fn inspect_fanatical(
         };
     };
     let api_url = format!("https://www.fanatical.com/api/products-group/{slug}/en");
-    let referer = format!("https://www.fanatical.com/en/game/{slug}");
     let mut last_status: Option<u16> = None;
     let mut resp_ok = None;
 
@@ -354,10 +405,11 @@ pub fn inspect_fanatical(
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(800));
         }
+        // Fanatical's bot wall answers 403 to an API call that carries no product page as referer.
         match http
             .get(&api_url)
             .header(reqwest::header::ACCEPT, "application/json, text/plain, */*")
-            .header(reqwest::header::REFERER, &referer)
+            .header(reqwest::header::REFERER, url)
             .send()
         {
             Ok(resp) if resp.status().is_success() => {
@@ -500,13 +552,18 @@ pub fn scan_dungeonloot(
         .error_for_status()?
         .text()?;
     let mut out = Vec::new();
-    for url in parse_dungeonloot_giveaway_links(&list_html).into_iter().take(12) {
+    for url in parse_dungeonloot_giveaway_links(&list_html)
+        .into_iter()
+        .take(12)
+    {
         let slug = url.rsplit('/').next().unwrap_or_default();
         let id = format!("dungeonloot:{slug}");
         if known.contains(&id) {
             continue;
         }
-        let Ok(resp) = http.get(&url).send() else { continue };
+        let Ok(resp) = http.get(&url).send() else {
+            continue;
+        };
         if !resp.status().is_success() {
             continue;
         }
@@ -531,10 +588,14 @@ pub enum DungeonLootClaim {
     OutOfStock,
 }
 
-pub fn claim_dungeonloot_key(accounts: &AccountsConfig, giveaway_url: &str) -> Result<DungeonLootClaim> {
+pub fn claim_dungeonloot_key(
+    accounts: &AccountsConfig,
+    giveaway_url: &str,
+) -> Result<DungeonLootClaim> {
     let Some(creds) = &accounts.dungeonloot else {
         return Ok(DungeonLootClaim::NeedsHuman(
-            "DungeonLoot 재고 있음 · 별도 계정(/etc/freegames/accounts.json) 설정 시 자동 수령".into(),
+            "DungeonLoot 재고 있음 · 별도 계정(/etc/pqpsteam/accounts.json) 설정 시 자동 수령"
+                .into(),
         ));
     };
 
@@ -567,7 +628,10 @@ pub fn claim_dungeonloot_key(accounts: &AccountsConfig, giveaway_url: &str) -> R
     ]);
     let post_resp = client
         .post("https://www.dungeonloot.com/login")
-        .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
         .body(login_body)
         .send()?
         .error_for_status()?;
@@ -577,7 +641,11 @@ pub fn claim_dungeonloot_key(accounts: &AccountsConfig, giveaway_url: &str) -> R
         bail!("DungeonLoot login rejected for configured account");
     }
 
-    let page_html = client.get(giveaway_url).send()?.error_for_status()?.text()?;
+    let page_html = client
+        .get(giveaway_url)
+        .send()?
+        .error_for_status()?
+        .text()?;
     let parsed = parse_dungeonloot_page(&page_html);
     if parsed.has_captcha {
         return Ok(DungeonLootClaim::NeedsHuman(
@@ -596,7 +664,10 @@ pub fn claim_dungeonloot_key(accounts: &AccountsConfig, giveaway_url: &str) -> R
         let claim_body = encode_form(&[("_DFORMTOKEN", claim_token.as_str())]);
         let claim_resp = client
             .post(giveaway_url)
-            .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
             .body(claim_body)
             .send()?
             .error_for_status()?
@@ -643,7 +714,10 @@ pub fn canonical_external_target(url: &str) -> Option<String> {
     }
     if let Some(c) = CANON_DUNGEONLOOT.captures(url) {
         let slug = c[1].to_ascii_lowercase();
-        if !matches!(slug.as_str(), "giveaways" | "terms-of-use" | "privacy-policy") {
+        if !matches!(
+            slug.as_str(),
+            "giveaways" | "terms-of-use" | "privacy-policy"
+        ) {
             return Some(format!("dungeonloot:{slug}"));
         }
     }
@@ -659,12 +733,33 @@ pub fn canonical_external_target(url: &str) -> Option<String> {
     None
 }
 
-pub fn extract_external_claim_url(text: &str) -> Option<String> {
-    EXTERNAL_CLAIM_URL
-        .find(text)
-        .map(|m| m.as_str().trim_end_matches(&['.', ',', ')', '"', '\''][..]).to_string())
+static NOT_STEAM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)not\s+(?:a\s+|via\s+)steam|redeem (?:your|this) key in-game|in-game shop|非\s*steam|drm[-\s]?free|itch\.io").unwrap()
+});
+
+/// Whether an announcement says its key is for something other than Steam.
+pub fn says_not_steam(text: &str) -> bool {
+    NOT_STEAM.is_match(text)
 }
 
+/// The first claim link in `text`, a runner giveaway page as much as any other.
+pub fn extract_external_claim_url(text: &str) -> Option<String> {
+    let other = EXTERNAL_CLAIM_URL.find(text).map(|m| {
+        (
+            m.start(),
+            m.as_str()
+                .trim_end_matches(&['.', ',', ')', '"', '\''][..])
+                .to_string(),
+        )
+    });
+    [crate::giveaways::runner_page(text), other]
+        .into_iter()
+        .flatten()
+        .min_by_key(|(at, _)| *at)
+        .map(|(_, url)| url)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn classify_external_offer(
     http: &reqwest::blocking::Client,
     cache: &mut SteamCache,
@@ -689,15 +784,10 @@ pub fn classify_external_offer(
             claim_url: Some(target.to_string()),
         };
     }
-    if combined_l.contains("(not a steam key)")
-        || combined_l.contains("not via steam")
-        || combined_l.contains("redeem your key in-game")
-        || combined_l.contains("redeem this key in-game")
-        || combined_l.contains("in-game shop")
-    {
+    if says_not_steam(&combined_l) {
         return SiteClassification {
             status: Status::NotSteam,
-            detail: "Steam 키가 아닌 게임 내 코드".into(),
+            detail: "Steam 키가 아닌 배포 (게임 내 코드·DRM-Free 등)".into(),
             claim_url: Some(target.to_string()),
         };
     }
@@ -713,6 +803,16 @@ pub fn classify_external_offer(
             status: Status::NotSteam,
             detail: "DungeonLoot 사이트 안내 글 (개별 배포는 직접 수집)".into(),
             claim_url: Some("https://www.dungeonloot.com/giveaways".into()),
+        };
+    }
+
+    // A giveaway page the browser runner claims; `queue_runner_pages` let only free Steam keys
+    // through.
+    if crate::giveaways::is_runner_page(target) {
+        return SiteClassification {
+            status: Status::NeedsYou,
+            detail: "브라우저 러너가 처리할 배포".into(),
+            claim_url: Some(target.to_string()),
         };
     }
 
@@ -768,7 +868,9 @@ pub fn classify_external_offer(
         }
         if let Some(appid) = base_appid
             && !owned.contains(&appid)
-            && cache.fetch_app_info(http, appid).is_some_and(|info| !info.is_free)
+            && cache
+                .fetch_app_info(http, appid)
+                .is_some_and(|info| !info.is_free)
         {
             return SiteClassification {
                 status: Status::NotFree,
@@ -792,7 +894,9 @@ pub fn classify_external_offer(
         };
         if let Some(appid) = base_appid
             && !owned.contains(&appid)
-            && cache.fetch_app_info(http, appid).is_some_and(|info| !info.is_free)
+            && cache
+                .fetch_app_info(http, appid)
+                .is_some_and(|info| !info.is_free)
         {
             return SiteClassification {
                 status: Status::NotFree,
@@ -818,7 +922,9 @@ pub fn classify_external_offer(
 
     // 8. Alienware Arena
     if target_l.contains("alienwarearena.com") {
-        let is_dlc = offer_type.eq_ignore_ascii_case("dlc") || combined_l.contains("base game is required") || combined_l.contains("base game") && combined_l.contains("required");
+        let is_dlc = offer_type.eq_ignore_ascii_case("dlc")
+            || combined_l.contains("base game is required")
+            || combined_l.contains("base game") && combined_l.contains("required");
         if is_dlc
             && let Some(base_name) = guess_base_game_name(title)
             && let Some(base_appid) = cache.search_base_game_appid(http, &base_name)
@@ -894,11 +1000,13 @@ pub fn fetch_steam_specials(
 
 // ------------------------------------------------------------------ IndieGameBundles RSS
 
-static RSS_ITEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<item>(.*?)</item>").unwrap());
-static RSS_TITLE: LazyLock<Regex> =
+pub(crate) static RSS_ITEM: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<item>(.*?)</item>").unwrap());
+pub(crate) static RSS_TITLE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>").unwrap());
-static RSS_LINK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?is)<link>(?:<!\[CDATA\[)?\s*(https?://[^\s<]+?)\s*(?:\]\]>)?</link>").unwrap());
+pub(crate) static RSS_LINK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)<link>(?:<!\[CDATA\[)?\s*(https?://[^\s<]+?)\s*(?:\]\]>)?</link>").unwrap()
+});
 static IGB_NON_STEAM: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\bon\s+gog\b|\bepic\s+games\b|\bprime\s+gaming\b|\bubisoft\b|\bea\s+app\b|\bxbox\b|\bplaystation\b|\bitch\.io\b|\bandroid\b|\bios\b").unwrap()
 });
@@ -915,17 +1023,28 @@ pub struct IndieBundleItem {
     pub licenses: Vec<String>,
     pub keys: Vec<String>,
     pub claim_url: Option<String>,
+    /// The article's body, which `giveaways::for_runner` reads.
+    pub text: String,
 }
 
 pub fn parse_indiegamebundles_rss(xml: &str) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
     for c in RSS_ITEM.captures_iter(xml) {
         let block = &c[1];
-        let Some(t) = RSS_TITLE.captures(block) else { continue };
-        let Some(l) = RSS_LINK.captures(block) else { continue };
+        let Some(t) = RSS_TITLE.captures(block) else {
+            continue;
+        };
+        let Some(l) = RSS_LINK.captures(block) else {
+            continue;
+        };
         let title = plain(&t[1]).replace("&#038;", "&").replace("&#8217;", "'");
         let link = l[1].trim().to_string();
-        let slug = link.trim_end_matches('/').rsplit('/').next().unwrap_or_default().to_string();
+        let slug = link
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_string();
         if !slug.is_empty() && !title.is_empty() {
             out.push((slug, title, link));
         }
@@ -933,7 +1052,11 @@ pub fn parse_indiegamebundles_rss(xml: &str) -> Vec<(String, String, String)> {
     out
 }
 
-pub fn parse_indiegamebundles_article(title: &str, html: &str) -> (Vec<String>, Vec<String>, Option<String>) {
+/// The article's licenses, keys, claim link and body.
+pub fn parse_indiegamebundles_article(
+    title: &str,
+    html: &str,
+) -> (Vec<String>, Vec<String>, Option<String>, String) {
     let mut body = crate::between(html, "td-post-content", "td_block_related_posts");
     if body.is_empty() {
         body = crate::between(html, "tdb_single_content", "</article>");
@@ -948,7 +1071,7 @@ pub fn parse_indiegamebundles_article(title: &str, html: &str) -> (Vec<String>, 
     };
     let keys = keys_in(body);
     let claim_url = extract_external_claim_url(body);
-    (licenses, keys, claim_url)
+    (licenses, keys, claim_url, body.to_string())
 }
 
 pub fn scan_indiegamebundles(
@@ -969,12 +1092,14 @@ pub fn scan_indiegamebundles(
         if out.len() >= crate::MAX_THREADS_PER_RUN {
             break;
         }
-        let Ok(resp) = http.get(&url).send() else { continue };
+        let Ok(resp) = http.get(&url).send() else {
+            continue;
+        };
         if !resp.status().is_success() {
             continue;
         }
         let Ok(html) = resp.text() else { continue };
-        let (licenses, keys, claim_url) = parse_indiegamebundles_article(&title, &html);
+        let (licenses, keys, claim_url, text) = parse_indiegamebundles_article(&title, &html);
         out.push(IndieBundleItem {
             id: thread.clone(),
             thread,
@@ -983,6 +1108,7 @@ pub fn scan_indiegamebundles(
             licenses,
             keys,
             claim_url,
+            text,
         });
     }
     Ok(out)
@@ -1037,7 +1163,7 @@ pub fn fetch_cheapshark_free(
     owned: &HashSet<u64>,
 ) -> Result<Vec<(u64, String)>> {
     let client = reqwest::blocking::Client::builder()
-        .user_agent("freegames-hunter/0.2")
+        .user_agent("pqpsteam/0.2")
         .timeout(Duration::from_secs(20))
         .build()?;
     let doc: serde_json::Value = client
@@ -1067,7 +1193,12 @@ mod tests {
         )
         .unwrap();
         let owned = HashSet::new();
-        let res = parse_fanatical_product(&excluded, &owned, 1_700_000_000, "https://www.fanatical.com/en/game/x".into());
+        let res = parse_fanatical_product(
+            &excluded,
+            &owned,
+            1_700_000_000,
+            "https://www.fanatical.com/en/game/x".into(),
+        );
         assert_eq!(res.status, Status::RegionLocked);
 
         let included_no_kr: serde_json::Value = serde_json::from_str(
@@ -1080,7 +1211,12 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let res2 = parse_fanatical_product(&included_no_kr, &owned, 1_700_000_000, "https://www.fanatical.com/en/game/x".into());
+        let res2 = parse_fanatical_product(
+            &included_no_kr,
+            &owned,
+            1_700_000_000,
+            "https://www.fanatical.com/en/game/x".into(),
+        );
         assert_eq!(res2.status, Status::RegionLocked);
 
         let allowed: serde_json::Value = serde_json::from_str(
@@ -1094,12 +1230,22 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let res3 = parse_fanatical_product(&allowed, &owned, 1_700_000_000, "https://www.fanatical.com/en/game/x".into());
+        let res3 = parse_fanatical_product(
+            &allowed,
+            &owned,
+            1_700_000_000,
+            "https://www.fanatical.com/en/game/x".into(),
+        );
         assert_eq!(res3.status, Status::NeedsYou);
 
         let mut owned_yes = HashSet::new();
         owned_yes.insert(999);
-        let res4 = parse_fanatical_product(&allowed, &owned_yes, 1_700_000_000, "https://www.fanatical.com/en/game/x".into());
+        let res4 = parse_fanatical_product(
+            &allowed,
+            &owned_yes,
+            1_700_000_000,
+            "https://www.fanatical.com/en/game/x".into(),
+        );
         assert_eq!(res4.status, Status::Owned);
 
         let expired: serde_json::Value = serde_json::from_str(
@@ -1113,7 +1259,12 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let res5 = parse_fanatical_product(&expired, &owned, 1_700_000_000, "https://www.fanatical.com/en/game/x".into());
+        let res5 = parse_fanatical_product(
+            &expired,
+            &owned,
+            1_700_000_000,
+            "https://www.fanatical.com/en/game/x".into(),
+        );
         assert_eq!(res5.status, Status::NotFree);
     }
 
@@ -1180,7 +1331,10 @@ mod tests {
     #[test]
     fn parses_steam_specials_rows() {
         let html = r#"<a data-ds-appid="12345" href="https://store.steampowered.com/app/12345/"><span class="title">Free Game</span></a>"#;
-        assert_eq!(parse_steam_specials_html(html), vec![(12345, "Free Game".into())]);
+        assert_eq!(
+            parse_steam_specials_html(html),
+            vec![(12345, "Free Game".into())]
+        );
     }
 
     #[test]
@@ -1194,15 +1348,22 @@ mod tests {
         assert_eq!(rows[0].0, "demon-sighting-is-free-on-steam");
 
         let html = r#"<div class="td-post-content"><a href="https://store.steampowered.com/app/1697310/Demon_Sighting/">Get</a></div><div class="td_block_related_posts"></div>"#;
-        let (lics, keys, ext) = parse_indiegamebundles_article("Demon Sighting is free on Steam", html);
+        let (lics, keys, ext, _) =
+            parse_indiegamebundles_article("Demon Sighting is free on Steam", html);
         assert_eq!(lics, vec!["a/1697310".to_string()]);
         assert!(keys.is_empty());
         assert!(ext.is_none());
 
         let fan_html = r#"<div class="td-post-content"><a href="https://store.steampowered.com/app/311480/">Info</a><a href="https://www.fanatical.com/en/game/vertical-drop-heroes-hd">Claim</a></div><div class="td_block_related_posts"></div>"#;
-        let (lics2, _, ext2) = parse_indiegamebundles_article("Vertical Drop Heroes HD is free on Fanatical", fan_html);
+        let (lics2, _, ext2, _) = parse_indiegamebundles_article(
+            "Vertical Drop Heroes HD is free on Fanatical",
+            fan_html,
+        );
         assert!(lics2.is_empty());
-        assert_eq!(ext2.as_deref(), Some("https://www.fanatical.com/en/game/vertical-drop-heroes-hd"));
+        assert_eq!(
+            ext2.as_deref(),
+            Some("https://www.fanatical.com/en/game/vertical-drop-heroes-hd")
+        );
     }
 
     #[test]
@@ -1218,6 +1379,9 @@ mod tests {
         let known = HashSet::new();
         let mut owned = HashSet::new();
         owned.insert(3333);
-        assert_eq!(parse_cheapshark_deals(&doc, &known, &owned), vec![(1111, "Free Game".into())]);
+        assert_eq!(
+            parse_cheapshark_deals(&doc, &known, &owned),
+            vec![(1111, "Free Game".into())]
+        );
     }
 }

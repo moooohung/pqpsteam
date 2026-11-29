@@ -1,0 +1,676 @@
+//! Giveaway sites the taskbot browser runner claims on. pqpsteam only finds their running giveaway
+//! pages and lists each as a needs_you offer; the runner opens the page, does its tasks and
+//! reports the key back through results.json.
+
+use crate::sites::{RSS_ITEM, RSS_LINK, RSS_TITLE, parse_iso_utc};
+use crate::{Status, plain};
+use anyhow::Result;
+use regex::Regex;
+use std::collections::{BTreeSet, HashSet};
+use std::sync::LazyLock;
+
+/// Each site's own list is read at most four times a day.
+pub const PASS_INTERVAL: u64 = 6 * 3600;
+/// The runner opens every link in a full browser, and the site sees each of those visits. A few new
+/// giveaways per site and pass keep both loads low while a long list still drains within days.
+const PER_SITE: usize = 3;
+
+/// A giveaway page on a runner site, the address it is listed under, and the site's own pages that
+/// share its form. The runner matches hosts exactly, so `indiedb.com` becomes `www.indiedb.com`,
+/// and each page gets one form.
+static PAGES: LazyLock<Vec<(Regex, &'static str, &'static [&'static str])>> = LazyLock::new(|| {
+    [
+        (
+            r"https?://(?:www\.)?indiedb\.com/giveaways/([a-z0-9-]+)",
+            "https://www.indiedb.com/giveaways/",
+            &["prizes", "developers", "feed"][..],
+        ),
+        (
+            r"https?://(?:www\.)?key-hub\.eu/giveaway/(\d+)",
+            "https://key-hub.eu/giveaway/",
+            &[],
+        ),
+        (
+            r"https?://(?:www\.)?giveaway\.su/giveaway/view/(\d+)",
+            "https://giveaway.su/giveaway/view/",
+            &[],
+        ),
+        (
+            r"https?://(?:www\.)?givee\.club/(?:[a-z]{2}/)?event/(\d+)",
+            "https://givee.club/en/event/",
+            &[],
+        ),
+        (
+            r"https?://(?:www\.)?opiumpulses\.com/giveaways/([a-z0-9]{5}(?:/[a-z0-9-]+)?)\b",
+            "https://www.opiumpulses.com/giveaways/",
+            &[],
+        ),
+        (
+            r"https?://(?:www\.)?opquests\.com/quests/(\d+)",
+            "https://opquests.com/quests/",
+            &[],
+        ),
+        (
+            r"https?://(?:www\.)?freeru\.cc/(?:[a-z]{2}/)?games/giveaways/games/([a-z0-9-]+)",
+            "https://freeru.cc/en/games/giveaways/games/",
+            &[],
+        ),
+        // The taskbot bridge runs only on `view/`; `c/` and the directory's `giveaways/` name the
+        // same giveaway.
+        (
+            r"https?://(?:www\.)?sweepwidget\.com/(?:c|view|giveaways)/(\d+-[a-z0-9]+)",
+            "https://sweepwidget.com/view/",
+            &[],
+        ),
+        (
+            r"https?://(?:www\.)?giveawayhopper\.com/c/([a-z0-9_-]+)",
+            "https://giveawayhopper.com/c/",
+            &[],
+        ),
+        (
+            r"https?://give\.gamesforfarm\.com/game\?n=(\d+)",
+            "https://give.gamesforfarm.com/game?n=",
+            &[],
+        ),
+        (
+            r"https?://(?:www\.)?humblebundle\.com/store/([a-z0-9_-]+)",
+            "https://www.humblebundle.com/store/",
+            &["search", "api"],
+        ),
+    ]
+    .into_iter()
+    .map(|(re, page, site_pages)| (Regex::new(&format!("(?i){re}")).unwrap(), page, site_pages))
+    .collect()
+});
+
+/// The first runner giveaway page in `text`: where it starts, and its listed address.
+pub fn runner_page(text: &str) -> Option<(usize, String)> {
+    PAGES
+        .iter()
+        .filter_map(|(re, page, site_pages)| {
+            re.captures_iter(text)
+                .find(|c| !site_pages.iter().any(|p| c[1].eq_ignore_ascii_case(p)))
+                .map(|c| (c.get(0).unwrap().start(), format!("{page}{}", &c[1])))
+        })
+        .min_by_key(|(at, _)| *at)
+}
+
+/// The listed address of `url` when `url` itself is a runner giveaway page.
+pub fn page_of(url: &str) -> Option<String> {
+    runner_page(url.trim())
+        .filter(|(at, _)| *at == 0)
+        .map(|(_, page)| page)
+}
+
+pub fn is_runner_page(url: &str) -> bool {
+    page_of(url).is_some()
+}
+
+const HUMBLE_STORE: &str = "https://www.humblebundle.com/store/";
+static STEAM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)steam|스팀").unwrap());
+static FREE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)free|giveaway|免费|限免|喜加一|무료|공짜|나눔|100\s*%").unwrap()
+});
+
+/// Whether runner page `page` may go to the runner: only a free Steam game or DLC key does. Its
+/// announcement (`title` and `text`) names Steam and says nothing of another platform, it is no
+/// GamerPower "Other" giveaway (`kind`), and a Humble store page, which sells as much as it gives,
+/// is announced as free in `title` or comes from a giveaway list. A refusal is the status and the
+/// reason to record.
+pub fn for_runner(
+    page: &str,
+    title: &str,
+    text: &str,
+    kind: &str,
+    from_giveaway_list: bool,
+) -> std::result::Result<(), (Status, &'static str)> {
+    let steam = (STEAM.is_match(title) || STEAM.is_match(text))
+        && !crate::sites::says_not_steam(title)
+        && !crate::sites::says_not_steam(text);
+    if !steam || kind.eq_ignore_ascii_case("other") {
+        return Err((
+            Status::NotSteam,
+            "Steam 게임·DLC 키 배포로 확인되지 않음 · 브라우저 러너 대상 아님",
+        ));
+    }
+    if page.starts_with(HUMBLE_STORE) && !from_giveaway_list && !FREE.is_match(title) {
+        return Err((
+            Status::NotFree,
+            "무료 배포로 확인되지 않은 Humble 상점 페이지 · 브라우저 러너 대상 아님",
+        ));
+    }
+    Ok(())
+}
+
+/// A running giveaway found on a site's own list.
+pub struct Giveaway {
+    /// `<site>:<giveaway>`: the offer id, and the `seen_threads` entry once listed.
+    pub id: String,
+    pub source: &'static str,
+    /// Empty when the list shows only the game's picture.
+    pub title: String,
+    pub url: String,
+    pub appid: Option<u64>,
+    /// What the list says of it, its section heading and its card, for `for_runner`.
+    pub text: String,
+}
+
+/// A runner site's own list of its giveaways.
+struct List {
+    key: &'static str,
+    source: &'static str,
+    url: &'static str,
+    /// The running giveaways: from the first marker to the second, or to the page's end.
+    running: (&'static str, &'static str),
+    /// Starts each giveaway's card.
+    card: &'static str,
+    /// The giveaway's id in its card.
+    id: Regex,
+    /// Its page; `{}` is the id.
+    page: &'static str,
+    title: Option<Regex>,
+    /// A card is taken only when this matches it.
+    wanted: Option<Regex>,
+}
+
+/// Opium Pulses shows signed-out visitors an empty list, GiveawayHopper and SweepWidget's own
+/// pages list no game giveaways of their own, and Humble's store answers Oracle with Cloudflare;
+/// their pages come only from Keylol and GamerPower.
+static LISTS: LazyLock<Vec<List>> = LazyLock::new(|| {
+    let re = |s: &str| Regex::new(s).unwrap();
+    vec![
+        List {
+            key: "keyhub",
+            source: "KeyHub",
+            url: "https://key-hub.eu/",
+            running: ("Active giveaways", "Finished Giveaways"),
+            card: r#"class="card""#,
+            id: re(r#"href="/giveaway/(\d+)""#),
+            page: "https://key-hub.eu/giveaway/{}",
+            title: None,
+            wanted: None,
+        },
+        List {
+            key: "giveawaysu",
+            source: "GiveAway.su",
+            url: "https://giveaway.su/",
+            running: ("All active Steam key giveaways", "<footer"),
+            card: r#"href="/giveaway/view/"#,
+            id: re(r"^(\d+)"),
+            page: "https://giveaway.su/giveaway/view/{}",
+            title: Some(re(r#"vertical-align-middle">([^<]+)<"#)),
+            wanted: None,
+        },
+        List {
+            key: "givee",
+            source: "Givee.Club",
+            url: "https://givee.club/en",
+            running: ("All active giveaways", "<footer"),
+            card: r#"href="/event/"#,
+            id: re(r"^(\d+)"),
+            page: "https://givee.club/en/event/{}",
+            title: Some(re(r#"vertical-align-middle">([^<]+)<"#)),
+            wanted: Some(re("event-platform-steam")),
+        },
+        List {
+            key: "opquests",
+            source: "OPQuests",
+            url: "https://opquests.com/",
+            running: ("Steam Game Quests", "<footer"),
+            card: "data-quest-card",
+            id: re(r#"opquests\.com/quests/(\d+)""#),
+            page: "https://opquests.com/quests/{}",
+            title: Some(re(r#"<div class="py-4">([^<]+)<"#)),
+            // A quest above the lowest rank stays closed to a new account; one without keys is spent.
+            wanted: Some(re(
+                r"(?s)Required Rank</div>\s*<div[^>]*>\s*New\s*</div>.*?Available Keys</div>\s*<div[^>]*>\s*[1-9][\d,]*\s+of",
+            )),
+        },
+        List {
+            key: "gamesforfarm",
+            source: "GamesForFarm",
+            url: "https://give.gamesforfarm.com/giveaways",
+            running: ("Active giveaways", "Completed giveaways"),
+            card: "razdachi__card-image",
+            id: re(r#"href="/game\?n=(\d+)""#),
+            page: "https://give.gamesforfarm.com/game?n={}",
+            title: Some(re(r#"class="card-content__title">([^<]+)<"#)),
+            wanted: Some(re(r#"alt="steam""#)),
+        },
+        List {
+            key: "freeru",
+            source: "FreeRu",
+            url: "https://freeru.cc/en/games/giveaways/games",
+            running: (r#"class="giveaway-card""#, "<footer"),
+            card: r#"class="giveaway-card""#,
+            id: re(r#"href="/en/games/giveaways/games/([a-z0-9-]+)""#),
+            page: "https://freeru.cc/en/games/giveaways/games/{}",
+            title: Some(re(r#"giveaway-card__title"[^>]*>([^<]+)<"#)),
+            wanted: Some(re(r"giveaway-card__badge[^>]*>\s*Active\s*<")),
+        },
+        List {
+            key: "sweepwidget",
+            source: "SweepWidget",
+            url: "https://sweepwidget.com/giveaways/",
+            running: ("giveaway-grid", "<footer"),
+            card: r#"class="card-title"#,
+            id: re(r#"sweepwidget\.com/giveaways/(\d+-[a-z0-9]+)""#),
+            page: "https://sweepwidget.com/view/{}",
+            title: Some(re(r#"giveaways/\d+-[a-z0-9]+">([^<]+)<"#)),
+            // The directory lists every kind of prize; a Steam key is named in the title.
+            wanted: Some(re(r"(?i)^[^<]*<a [^>]*>[^<]*\bsteam\b")),
+        },
+    ]
+});
+
+const INDIEDB_RSS: &str = "https://rss.indiedb.com/giveaways/feed/rss.xml";
+/// IndieDB's list answers Oracle with Cloudflare, but its feed does not. A feed item carries the
+/// giveaway's start; the giveaway ends the next day, so it is open until two days after its start.
+/// IndieDB also gives away itch.io keys, so an item counts only when its text names Steam.
+const INDIEDB_OPEN: u64 = 2 * 86400;
+static RSS_DESCRIPTION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)<description>(.*?)</description>").unwrap());
+
+static STEAM_APP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"steam/apps/(\d+)/").unwrap());
+static RSS_DATE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"<pubDate>\w{3}, (\d{1,2}) (\w{3}) (\d{4}) (\d{2}:\d{2}:\d{2}) \+0000").unwrap()
+});
+static ENTITY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&#(\d+);").unwrap());
+
+fn title_text(html: &str) -> String {
+    ENTITY
+        .replace_all(&plain(html), |c: &regex::Captures| {
+            c[1].parse()
+                .ok()
+                .and_then(char::from_u32)
+                .map_or_else(|| c[0].to_string(), String::from)
+        })
+        .into_owned()
+}
+
+fn parse(list: &List, page: &str) -> Vec<Giveaway> {
+    let running = crate::between(page, list.running.0, list.running.1);
+    running
+        .split(list.card)
+        .skip(1)
+        .filter(|card| list.wanted.as_ref().is_none_or(|w| w.is_match(card)))
+        .filter_map(|card| {
+            let id = list.id.captures(card)?[1].to_string();
+            Some(Giveaway {
+                id: format!("{}:{id}", list.key),
+                source: list.source,
+                title: list
+                    .title
+                    .as_ref()
+                    .and_then(|t| t.captures(card))
+                    .map(|c| title_text(&c[1]))
+                    .unwrap_or_default(),
+                url: list.page.replace("{}", &id),
+                appid: STEAM_APP.captures(card).and_then(|c| c[1].parse().ok()),
+                text: format!("{}\n{card}", list.running.0),
+            })
+        })
+        .collect()
+}
+
+fn rss_start(item: &str) -> Option<u64> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let c = RSS_DATE.captures(item)?;
+    let month = MONTHS.iter().position(|m| *m == &c[2])? + 1;
+    let day: u32 = c[1].parse().ok()?;
+    parse_iso_utc(&format!("{}-{month:02}-{day:02}T{}", &c[3], &c[4]))
+}
+
+fn parse_indiedb(xml: &str, now: u64) -> Vec<Giveaway> {
+    RSS_ITEM
+        .captures_iter(xml)
+        .filter_map(|item| {
+            let item = &item[1];
+            let start = rss_start(item)?;
+            if now < start || now >= start + INDIEDB_OPEN {
+                return None;
+            }
+            let title = RSS_TITLE
+                .captures(item)
+                .map(|t| title_text(&t[1]))
+                .unwrap_or_default();
+            let url = page_of(&RSS_LINK.captures(item)?[1])?;
+            Some(Giveaway {
+                id: format!("indiedb:{}", url.rsplit('/').next()?),
+                source: "IndieDB",
+                title,
+                url,
+                appid: None,
+                text: RSS_DESCRIPTION
+                    .captures(item)
+                    .map(|d| title_text(&d[1]))
+                    .unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
+/// The giveaways one list hands on this pass: not listed before, not for a game the account owns,
+/// and at most a few.
+fn pick(
+    found: Vec<Giveaway>,
+    seen: &BTreeSet<String>,
+    owned: &HashSet<u64>,
+) -> impl Iterator<Item = Giveaway> {
+    found
+        .into_iter()
+        .filter(move |g| !seen.contains(&g.id) && !g.appid.is_some_and(|a| owned.contains(&a)))
+        .take(PER_SITE)
+}
+
+fn get(http: &reqwest::blocking::Client, url: &str) -> Result<String> {
+    Ok(http.get(url).send()?.error_for_status()?.text()?)
+}
+
+/// Reads each site's list once.
+pub fn scan(
+    http: &reqwest::blocking::Client,
+    seen: &BTreeSet<String>,
+    owned: &HashSet<u64>,
+    now: u64,
+) -> (Vec<Giveaway>, Vec<String>) {
+    let (mut out, mut errors) = (Vec::new(), Vec::new());
+    for list in LISTS.iter() {
+        match get(http, list.url) {
+            Ok(page) => out.extend(pick(parse(list, &page), seen, owned)),
+            Err(e) => errors.push(format!("{}: {e:#}", list.source)),
+        }
+    }
+    match get(http, INDIEDB_RSS) {
+        Ok(xml) => out.extend(pick(parse_indiedb(&xml, now), seen, owned)),
+        Err(e) => errors.push(format!("IndieDB: {e:#}")),
+    }
+    (out, errors)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(text: &str) -> Option<String> {
+        runner_page(text).map(|(_, url)| url)
+    }
+
+    fn list(key: &str) -> &'static List {
+        LISTS.iter().find(|l| l.key == key).unwrap()
+    }
+
+    fn ids(found: &[Giveaway]) -> Vec<&str> {
+        found.iter().map(|g| g.id.as_str()).collect()
+    }
+
+    #[test]
+    fn runner_pages_are_listed_under_the_host_the_runner_matches() {
+        assert_eq!(
+            page("indiedb完成任务 https://indiedb.com/giveaways/hellward-pilgrimage 抽取")
+                .as_deref(),
+            Some("https://www.indiedb.com/giveaways/hellward-pilgrimage")
+        );
+        assert_eq!(
+            page(r#"<a href="https://givee.club/ru/event/1515">"#).as_deref(),
+            Some("https://givee.club/en/event/1515")
+        );
+        assert_eq!(
+            page("https://www.opiumpulses.com/giveaways/VNePe/reveal").as_deref(),
+            Some("https://www.opiumpulses.com/giveaways/VNePe/reveal")
+        );
+        assert_eq!(
+            page("https://www.humblebundle.com/store/x-game?hmb_source=gamerpower").as_deref(),
+            Some("https://www.humblebundle.com/store/x-game")
+        );
+        for not_a_giveaway in [
+            "https://www.humblebundle.com/store/search?sort=discount",
+            "https://www.humblebundle.com/store/api/search",
+            "https://www.opiumpulses.com/giveaways",
+            // A Keylol post about an IndieDB giveaway that links only the site's own pages.
+            "https://www.indiedb.com/giveaways https://www.indiedb.com/giveaways/prizes",
+            "https://givekey.ru/giveaway/1",
+        ] {
+            assert_eq!(page(not_a_giveaway), None, "{not_a_giveaway}");
+        }
+        assert_eq!(
+            page("https://www.indiedb.com/giveaways/prizes https://www.indiedb.com/giveaways/mossback")
+                .as_deref(),
+            Some("https://www.indiedb.com/giveaways/mossback")
+        );
+        // The first claim link in a post wins: a Humble store page after a Gleam link is its game's shop.
+        assert_eq!(
+            crate::sites::extract_external_claim_url(
+                "https://gleam.io/jV2xh/dungeon-forge https://www.humblebundle.com/store/dungeon-forge"
+            )
+            .as_deref(),
+            Some("https://gleam.io/jV2xh/dungeon-forge")
+        );
+    }
+
+    #[test]
+    fn each_list_yields_only_its_running_giveaways() {
+        let keyhub = r#"<h2>Active giveaways</h2><div class="card"><a href="/giveaway/128"><img src="https://steamcdn-a.akamaihd.net/steam/apps/255690/header.jpg"></a></div>
+            <h2>Finished Giveaways</h2><div class="card"><a href="/giveaway/127"><img src="https://steamcdn-a.akamaihd.net/steam/apps/10/header.jpg"></a></div>"#;
+        let got = parse(list("keyhub"), keyhub);
+        assert_eq!(ids(&got), ["keyhub:128"]);
+        assert_eq!(
+            (got[0].url.as_str(), got[0].appid),
+            ("https://key-hub.eu/giveaway/128", Some(255690))
+        );
+
+        let giveawaysu = r#"<h1>All active Steam key giveaways</h1>
+            <a href="/giveaway/view/2115" class="giveaway-item"><div class="vertical-align-middle"> Volcanic Blocks </div>
+            <img src="https://steamcdn-a.akamaihd.net/steam/apps/912760/header.jpg?t=1"></a><footer>"#;
+        let got = parse(list("giveawaysu"), giveawaysu);
+        assert_eq!(
+            (got[0].title.as_str(), got[0].appid),
+            ("Volcanic Blocks", Some(912760))
+        );
+
+        let givee = r#"<h1>All active giveaways</h1>
+            <a href="/event/1515" class="event-card"><i class="spritesheet event-platform event-platform-steam"></i><div class="vertical-align-middle"> Cinema Tycoon </div></a>
+            <a href="/event/1516" class="event-card"><i class="spritesheet event-platform event-platform-gog"></i><div class="vertical-align-middle"> Other </div></a>"#;
+        let got = parse(list("givee"), givee);
+        assert_eq!(ids(&got), ["givee:1515"]);
+        assert_eq!(got[0].url, "https://givee.club/en/event/1515");
+
+        let quest = |id: u32, rank: &str, keys: &str| {
+            format!(
+                r#"<div data-quest-card><a href="https://opquests.com/quests/{id}"><div class="py-4">Q{id}</div>
+                <div class="text-gray-400">Required Rank</div><div class=""> {rank} </div>
+                <div class="text-gray-400">Available Keys</div><div class="">
+                    {keys}
+                    of
+                    4,313</div></a></div>"#
+            )
+        };
+        let opquests = format!(
+            "Steam Game Quests{}{}{}",
+            quest(411, "New", "95"),
+            quest(866, "Bronze", "1,130"),
+            quest(12, "New", "0")
+        );
+        assert_eq!(ids(&parse(list("opquests"), &opquests)), ["opquests:411"]);
+
+        let gamesforfarm = r#"<h2>Active giveaways</h2>
+            <div class="razdachi__card "><div class="razdachi__card-image "><img src="https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/4961830/x/header.jpg"></div>
+            <a href="/game?n=209" class="card-content__title">Puzzles Raccoons</a><img src="/assets/images/icons-2/steam.png" alt="steam"></div>
+            <h2>Completed giveaways</h2>
+            <div class="razdachi__card "><div class="razdachi__card-image "></div><a href="/game?n=100" class="card-content__title">Old</a><img alt="steam"></div>"#;
+        let got = parse(list("gamesforfarm"), gamesforfarm);
+        assert_eq!(ids(&got), ["gamesforfarm:209"]);
+        assert_eq!(got[0].url, "https://give.gamesforfarm.com/game?n=209");
+
+        let freeru = r#"<div class="giveaway-card"><span class="giveaway-card__badge badge badge-blue" data-v-1>Active</span>
+            <h5 class="giveaway-card__title" data-v-1>Random Steam Key Giveaway</h5><a href="/en/games/giveaways/games/bigrandomsteam">Go over</a></div>
+            <div class="giveaway-card"><span class="giveaway-card__badge badge badge-red" data-v-1>Ended</span>
+            <h5 class="giveaway-card__title" data-v-1>Shiro</h5><a href="/en/games/giveaways/games/shirogiveaway">Go over</a></div>"#;
+        assert_eq!(
+            ids(&parse(list("freeru"), freeru)),
+            ["freeru:bigrandomsteam"]
+        );
+
+        let sweepwidget = r#"<div class="giveaway-grid">
+            <h3 class="card-title text-lg"> <a href="https://sweepwidget.com/giveaways/102434-wfvkh3e9"> 10 Steam keys Giveaway </a></h3>
+            <h3 class="card-title text-lg"> <a href="https://sweepwidget.com/giveaways/103277-vtmslewf"> Win a Dyson Airsmooth </a></h3>"#;
+        assert_eq!(
+            ids(&parse(list("sweepwidget"), sweepwidget)),
+            ["sweepwidget:102434-wfvkh3e9"]
+        );
+    }
+
+    #[test]
+    fn a_keyhub_card_shows_the_gate_whether_its_game_is_on_steam() {
+        let keyhub = r#"<h2>Active giveaways</h2>
+            <div class="card"><a href="/giveaway/128"><img src="https://steamcdn-a.akamaihd.net/steam/apps/255690/header.jpg"></a></div>
+            <div class="card"><a href="/giveaway/1"><img src="https://i.imgur.com/57UQszP.jpg"></a></div>
+            <h2>Finished Giveaways</h2>"#;
+        let passed: Vec<bool> = parse(list("keyhub"), keyhub)
+            .iter()
+            .map(|g| for_runner(&g.url, &g.title, &g.text, "", true).is_ok())
+            .collect();
+        assert_eq!(passed, [true, false]);
+    }
+
+    #[test]
+    fn sweepwidget_giveaways_are_emitted_on_the_view_page_the_bridge_runs_on() {
+        for link in [
+            "https://sweepwidget.com/c/103277-vtmslewf",
+            "https://sweepwidget.com/view/103277-vtmslewf",
+            "https://sweepwidget.com/giveaways/103277-vtmslewf",
+        ] {
+            assert_eq!(
+                page(link).as_deref(),
+                Some("https://sweepwidget.com/view/103277-vtmslewf"),
+                "{link}"
+            );
+        }
+        let directory = r#"<div class="giveaway-grid">
+            <h3 class="card-title text-lg"> <a href="https://sweepwidget.com/giveaways/102434-wfvkh3e9"> 10 Steam keys Giveaway </a></h3>"#;
+        assert_eq!(
+            parse(list("sweepwidget"), directory)[0].url,
+            "https://sweepwidget.com/view/102434-wfvkh3e9"
+        );
+    }
+
+    #[test]
+    fn only_a_free_steam_key_goes_to_the_runner() {
+        let keyhub = "https://key-hub.eu/giveaway/128";
+        let steam_post =
+            r#"《X》 <a href="https://store.steampowered.com/app/10/">Steam</a> key-hub.eu"#;
+        let refusal = |verdict: std::result::Result<(), (Status, &str)>| verdict.err().map(|r| r.0);
+        assert_eq!(
+            refusal(for_runner(keyhub, "KeyHub送X", steam_post, "", false)),
+            None
+        );
+        // Nothing says the key is for Steam, or something says it is not.
+        assert_eq!(
+            refusal(for_runner(keyhub, "KeyHub送X", "X key", "", false)),
+            Some(Status::NotSteam)
+        );
+        for not_steam in [
+            "非steam 的 X",
+            "X (not a Steam key)",
+            "X keys on itch.io, Steam page soon",
+            "DRM-free X, Steam later",
+        ] {
+            assert_eq!(
+                refusal(for_runner(keyhub, "X", not_steam, "", false)),
+                Some(Status::NotSteam),
+                "{not_steam}"
+            );
+        }
+        // GamerPower's "Other" giveaways are no game or DLC.
+        assert_eq!(
+            refusal(for_runner(keyhub, "X", "PC, Steam", "Other", true)),
+            Some(Status::NotSteam)
+        );
+        // A Humble store page also sells: it goes only when announced as free.
+        let humble = "https://www.humblebundle.com/store/x-game";
+        assert_eq!(
+            refusal(for_runner(
+                humble,
+                "【Humble】X 史低",
+                steam_post,
+                "",
+                false
+            )),
+            Some(Status::NotFree)
+        );
+        assert_eq!(
+            refusal(for_runner(
+                humble,
+                "【Humble】限时免费领取《X》",
+                steam_post,
+                "",
+                false
+            )),
+            None
+        );
+        assert_eq!(
+            refusal(for_runner(humble, "X", "PC, Steam", "Game", true)),
+            None
+        );
+    }
+
+    #[test]
+    fn an_indiedb_giveaway_is_listed_from_its_start_until_two_days_later_when_it_gives_steam_keys()
+    {
+        let item = |slug: &str, date: &str, description: &str| {
+            format!(
+                "<item><title>{slug}</title><link>https://www.indiedb.com/giveaways/{slug}</link><pubDate>{date} 00:00:00 +0000</pubDate>
+                <description><![CDATA[<img src=\"https://media.indiedb.com/x.png\" alt=\"{slug}\" /><br />{description}]]></description></item>"
+            )
+        };
+        let xml = format!(
+            "<rss><channel>{}{}{}{}</channel></rss>",
+            item("not-yet", "Tue, 01 Dec 2026", "Win a Steam key"),
+            item(
+                "running",
+                "Sat, 28 Nov 2026",
+                "Win a Steam key for the full game"
+            ),
+            item(
+                "itch-keys",
+                "Sat, 28 Nov 2026",
+                "Claim your key for this visual novel"
+            ),
+            item("over", "Thu, 26 Nov 2026", "Win a Steam key")
+        );
+        let now = parse_iso_utc("2026-11-29T12:00:00").unwrap();
+        let got = parse_indiedb(&xml, now);
+        assert_eq!(ids(&got), ["indiedb:running", "indiedb:itch-keys"]);
+        assert_eq!(got[0].title, "running");
+        assert_eq!(got[0].url, "https://www.indiedb.com/giveaways/running");
+        let gate = |g: &Giveaway| for_runner(&g.url, &g.title, &g.text, "", true).is_ok();
+        assert_eq!(got.iter().map(gate).collect::<Vec<_>>(), [true, false]);
+    }
+
+    #[test]
+    fn a_pass_hands_on_a_few_new_unowned_giveaways_per_site() {
+        let giveaway = |n: u32, appid: Option<u64>| Giveaway {
+            id: format!("keyhub:{n}"),
+            source: "KeyHub",
+            title: String::new(),
+            url: format!("https://key-hub.eu/giveaway/{n}"),
+            appid,
+            text: String::new(),
+        };
+        let found = vec![
+            giveaway(1, None),
+            giveaway(2, None),
+            giveaway(3, Some(440)),
+            giveaway(4, None),
+            giveaway(5, None),
+            giveaway(6, None),
+            giveaway(7, None),
+        ];
+        let seen = BTreeSet::from(["keyhub:1".to_string()]);
+        let owned = HashSet::from([440]);
+        let got: Vec<Giveaway> = pick(found, &seen, &owned).collect();
+        assert_eq!(ids(&got), ["keyhub:2", "keyhub:4", "keyhub:5"]);
+    }
+}
