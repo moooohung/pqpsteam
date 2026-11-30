@@ -957,6 +957,14 @@ pub fn classify_external_offer(
                 claim_url: Some(target.to_string()),
             };
         }
+        // Its GET KEY gives whatever the sponsor hands out; only an announced Steam key is wanted.
+        if !crate::giveaways::names_steam(title, &format!("{description}\n{instructions}")) {
+            return SiteClassification {
+                status: Status::NotSteam,
+                detail: crate::giveaways::NOT_CONFIRMED_STEAM.into(),
+                claim_url: Some(target.to_string()),
+            };
+        }
         return SiteClassification {
             status: Status::NeedsYou,
             detail: AWA_GIVEAWAY_DETAIL.into(),
@@ -1099,6 +1107,7 @@ pub fn parse_indiegamebundles_article(
 pub fn scan_indiegamebundles(
     http: &reqwest::blocking::Client,
     seen: &BTreeSet<String>,
+    max_threads: usize,
 ) -> Result<Vec<IndieBundleItem>> {
     let xml = http
         .get("https://www.indiegamebundles.com/category/free/feed/")
@@ -1111,7 +1120,7 @@ pub fn scan_indiegamebundles(
         if seen.contains(&thread) || IGB_NON_STEAM.is_match(&title) {
             continue;
         }
-        if out.len() >= crate::MAX_THREADS_PER_RUN {
+        if out.len() >= max_threads {
             break;
         }
         let Ok(resp) = http.get(&url).send() else {

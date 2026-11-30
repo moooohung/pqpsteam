@@ -3,17 +3,12 @@
 //! reports the key back through results.json.
 
 use crate::net::Browser;
+use crate::settings::Sites;
 use crate::sites::{RSS_ITEM, RSS_LINK, RSS_TITLE, parse_iso_utc};
 use crate::{Status, plain};
 use regex::Regex;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::LazyLock;
-
-/// Each site's own list is read at most four times a day.
-pub const PASS_INTERVAL: u64 = 6 * 3600;
-/// The runner opens every link in a full browser, and the site sees each of those visits. A few new
-/// giveaways per site and pass keep both loads low while a long list still drains within days.
-const PER_SITE: usize = 3;
 
 /// A giveaway page on a runner site, the address it is listed under, and the site's own pages that
 /// share its form. The runner matches hosts exactly, so `indiedb.com` becomes `www.indiedb.com`,
@@ -136,6 +131,16 @@ static FREE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)free|giveaway|免费|限免|喜加一|무료|공짜|나눔|100\s*%").unwrap()
 });
 
+pub const NOT_CONFIRMED_STEAM: &str =
+    "Steam 게임·DLC 키 배포로 확인되지 않음 · 브라우저 러너 대상 아님";
+
+/// Whether an announcement (`title` and `text`) names Steam and says nothing of another platform.
+pub fn names_steam(title: &str, text: &str) -> bool {
+    (STEAM.is_match(title) || STEAM.is_match(text))
+        && !crate::sites::says_not_steam(title)
+        && !crate::sites::says_not_steam(text)
+}
+
 /// Whether runner page `page` may go to the runner: only a free Steam game or DLC key on a page a
 /// runner can finish does. Its announcement (`title` and `text`) names Steam and says nothing of
 /// another platform, it is no GamerPower "Other" giveaway (`kind`), and a Humble store page, which
@@ -151,14 +156,8 @@ pub fn for_runner(
     if let Some(refusal) = unfinishable(page) {
         return Err(refusal);
     }
-    let steam = (STEAM.is_match(title) || STEAM.is_match(text))
-        && !crate::sites::says_not_steam(title)
-        && !crate::sites::says_not_steam(text);
-    if !steam || kind.eq_ignore_ascii_case("other") {
-        return Err((
-            Status::NotSteam,
-            "Steam 게임·DLC 키 배포로 확인되지 않음 · 브라우저 러너 대상 아님",
-        ));
+    if !names_steam(title, text) || kind.eq_ignore_ascii_case("other") {
+        return Err((Status::NotSteam, NOT_CONFIRMED_STEAM));
     }
     if page.starts_with(HUMBLE_STORE) && !from_giveaway_list && !FREE.is_match(title) {
         return Err((
@@ -403,34 +402,41 @@ fn parse_indiedb(xml: &str, now: u64) -> Vec<Giveaway> {
 
 /// The giveaways one list hands on this pass: not listed before, not for a game the account owns,
 /// and at most a few.
+/// The runner opens every link in a full browser, and the site sees each of those visits, so a
+/// pass takes at most `per_site` new giveaways of a site.
 fn pick(
     found: Vec<Giveaway>,
     seen: &BTreeSet<String>,
     owned: &HashSet<u64>,
+    per_site: usize,
 ) -> impl Iterator<Item = Giveaway> {
     found
         .into_iter()
         .filter(move |g| !seen.contains(&g.id) && !g.appid.is_some_and(|a| owned.contains(&a)))
-        .take(PER_SITE)
+        .take(per_site)
 }
 
-/// Reads each site's list once.
+/// Reads once the list of each site switched on in `sites`.
 pub fn scan(
     browser: &Browser,
     seen: &BTreeSet<String>,
     owned: &HashSet<u64>,
     now: u64,
+    per_site: usize,
+    sites: &Sites,
 ) -> (Vec<Giveaway>, Vec<String>) {
     let (mut out, mut errors) = (Vec::new(), Vec::new());
-    for list in LISTS.iter() {
+    for list in LISTS.iter().filter(|l| sites.get(l.key)) {
         match browser.get(list.url, None) {
-            Ok(page) => out.extend(pick(parse(list, &page), seen, owned)),
+            Ok(page) => out.extend(pick(parse(list, &page), seen, owned, per_site)),
             Err(e) => errors.push(format!("{}: {e:#}", list.source)),
         }
     }
-    match browser.get(INDIEDB_RSS, None) {
-        Ok(xml) => out.extend(pick(parse_indiedb(&xml, now), seen, owned)),
-        Err(e) => errors.push(format!("IndieDB: {e:#}")),
+    if sites.indiedb {
+        match browser.get(INDIEDB_RSS, None) {
+            Ok(xml) => out.extend(pick(parse_indiedb(&xml, now), seen, owned, per_site)),
+            Err(e) => errors.push(format!("IndieDB: {e:#}")),
+        }
     }
     (out, errors)
 }
@@ -707,18 +713,24 @@ mod tests {
             appid,
             text: String::new(),
         };
-        let found = vec![
-            giveaway(1, None),
-            giveaway(2, None),
-            giveaway(3, Some(440)),
-            giveaway(4, None),
-            giveaway(5, None),
-            giveaway(6, None),
-            giveaway(7, None),
-        ];
+        let found = || {
+            vec![
+                giveaway(1, None),
+                giveaway(2, None),
+                giveaway(3, Some(440)),
+                giveaway(4, None),
+                giveaway(5, None),
+                giveaway(6, None),
+                giveaway(7, None),
+            ]
+        };
         let seen = BTreeSet::from(["keyhub:1".to_string()]);
         let owned = HashSet::from([440]);
-        let got: Vec<Giveaway> = pick(found, &seen, &owned).collect();
+        let got: Vec<Giveaway> = pick(found(), &seen, &owned, 3).collect();
         assert_eq!(ids(&got), ["keyhub:2", "keyhub:4", "keyhub:5"]);
+        // `pqpsteam.limits.new_giveaways_per_site` sets the count; 0 lists none.
+        let got: Vec<Giveaway> = pick(found(), &seen, &owned, 4).collect();
+        assert_eq!(ids(&got), ["keyhub:2", "keyhub:4", "keyhub:5", "keyhub:6"]);
+        assert_eq!(pick(found(), &seen, &owned, 0).count(), 0);
     }
 }

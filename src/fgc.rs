@@ -66,6 +66,7 @@ fn offer_of(row: Row) -> Offer {
         detail: format!("Remaster fgc.db: {}", row.status),
         first_seen: crate::sites::parse_iso_utc(&row.created_at).unwrap_or(0),
         notified_at: None,
+        signin_site: None,
     }
 }
 

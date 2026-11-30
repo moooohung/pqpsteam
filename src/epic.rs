@@ -276,16 +276,27 @@ fn signin(detail: String) -> Offer {
     )
 }
 
-/// One Epic pass: every free PC and mobile game is claimed unless the state already settled it.
-pub fn hunt(auth_path: &Path, settled: &HashSet<String>) -> StoreRun {
+/// One Epic pass: every free PC game, and with `mobile` every free mobile game, is claimed unless
+/// the state already settled it.
+pub fn hunt(auth_path: &Path, settled: &HashSet<String>, mobile: bool) -> StoreRun {
     let mut run = StoreRun::default();
-    if let Err(e) = hunt_into(auth_path, settled, &mut run) {
+    if let Err(e) = hunt_into(auth_path, settled, mobile, &mut run) {
         run.errors.push(format!("Epic Games: {e:#}"));
     }
     run
 }
 
-fn hunt_into(auth_path: &Path, settled: &HashSet<String>, run: &mut StoreRun) -> Result<()> {
+/// The mobile platforms a pass lists: none while `pqpsteam.stores.epic_mobile` is off.
+fn mobile_platforms(mobile: bool) -> &'static [(&'static str, &'static str)] {
+    if mobile { &MOBILE_PLATFORMS } else { &[] }
+}
+
+fn hunt_into(
+    auth_path: &Path,
+    settled: &HashSet<String>,
+    mobile: bool,
+    run: &mut StoreRun,
+) -> Result<()> {
     let Some(auth) = load_device_auth(auth_path)? else {
         run.offers.push(signin(
             "서버에서 `pqpsteam epic-login`을 실행해 승인해 주세요".into(),
@@ -304,7 +315,7 @@ fn hunt_into(auth_path: &Path, settled: &HashSet<String>, run: &mut StoreRun) ->
     };
     let session = epic.launcher(&android)?;
     let country = android.country.as_str();
-    let (offers, errors) = epic.free_offers(country);
+    let (offers, errors) = epic.free_offers(country, mobile);
     run.errors.extend(errors);
     let mut owned = epic.entitlements(&session)?;
     for mut offer in offers {
@@ -498,8 +509,8 @@ impl Epic {
         Ok(self.http.get(url).send()?.error_for_status()?.json()?)
     }
 
-    /// This week's free PC games and the free Android and iOS games, each listed once.
-    fn free_offers(&self, country: &str) -> (Vec<FreeOffer>, Vec<String>) {
+    /// This week's free PC games and, with `mobile`, the free Android and iOS games, each listed once.
+    fn free_offers(&self, country: &str, mobile: bool) -> (Vec<FreeOffer>, Vec<String>) {
         let mut offers: Vec<FreeOffer> = Vec::new();
         let mut errors = Vec::new();
         match self.get_json(&format!(
@@ -508,7 +519,7 @@ impl Epic {
             Ok(doc) => offers.extend(parse_promotions(&doc, crate::now())),
             Err(e) => errors.push(format!("Epic 무료 게임 목록: {e:#}")),
         }
-        for (platform, label) in MOBILE_PLATFORMS {
+        for &(platform, label) in mobile_platforms(mobile) {
             match self.mobile_listing(country, platform) {
                 Ok(doc) => {
                     for offer in parse_mobile(&doc, label, true) {
@@ -877,6 +888,24 @@ mod tests {
         login.unwrap();
         let auth = stored.unwrap().expect("device auth stored");
         assert_eq!(epic.sign_in(&auth).unwrap().account_id, "acc");
+    }
+
+    #[test]
+    fn with_epic_mobile_off_a_pass_reads_only_the_pc_promotions() {
+        let (proxy, requests) = crate::fake_http::serve(|_, _, _| (502, String::new()));
+        let epic = Epic {
+            http: reqwest::blocking::Client::builder()
+                .proxy(reqwest::Proxy::all(&proxy).unwrap())
+                .build()
+                .unwrap(),
+            browser: Browser::new().unwrap(),
+            account: proxy.clone(),
+        };
+        let (offers, errors) = epic.free_offers("KR", false);
+        assert!(offers.is_empty());
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].starts_with("Epic 무료 게임 목록"), "{errors:?}");
+        assert_eq!(requests.lock().unwrap().len(), 1);
     }
 
     #[test]
