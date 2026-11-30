@@ -106,6 +106,18 @@ pub fn is_runner_page(url: &str) -> bool {
     page_of(url).is_some()
 }
 
+/// Sites auto-task runs on whose pages come only from posts, as no site list here reads them.
+const POSTED_AUTO_TASK_SITES: [&str; 2] = ["https://gleam.io/", "https://freeanywhere.net/"];
+
+/// A page where auto-task's tasks lead to a key: a runner page but a Humble store product, which
+/// the runner claims into the Humble library, or a posted Gleam or FreeAnyWhere page.
+pub fn is_key_giveaway(url: &str) -> bool {
+    page_of(url).is_some_and(|page| !page.starts_with(HUMBLE_STORE))
+        || POSTED_AUTO_TASK_SITES
+            .iter()
+            .any(|site| url.starts_with(site))
+}
+
 const HUMBLE_STORE: &str = "https://www.humblebundle.com/store/";
 const GAMESFORFARM: &str = "https://give.gamesforfarm.com/game?n=";
 

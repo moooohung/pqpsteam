@@ -744,7 +744,7 @@ pub fn says_not_steam(text: &str) -> bool {
 
 /// An Alienware Arena key giveaway: it answers on the home route, and its GET KEY shows an hCaptcha,
 /// so it waits for the owner on the runner's screen.
-const AWA_GIVEAWAY_DETAIL: &str = "hCaptcha at GET KEY on Alienware Arena: open the screen; the server browser presses GET KEY and waits for you";
+pub const AWA_GIVEAWAY_DETAIL: &str = "hCaptcha at GET KEY on Alienware Arena: open the screen; the server browser presses GET KEY and waits for you";
 
 /// Whether `url` is an Alienware Arena key giveaway page.
 pub fn is_awa_giveaway(url: &str) -> bool {
