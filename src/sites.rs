@@ -966,10 +966,13 @@ pub fn classify_external_offer(
 
     SiteClassification {
         status: Status::NeedsYou,
-        detail: "외부 사이트 로그인 또는 사람 확인 필요".into(),
+        detail: EXTERNAL_DETAIL.into(),
         claim_url: Some(target.to_string()),
     }
 }
+
+/// A page on a site no check knows: it may need a sign-in there, and nothing shows it holds a key.
+pub const EXTERNAL_DETAIL: &str = "외부 사이트 로그인 또는 사람 확인 필요";
 
 // ------------------------------------------------------------------ Steam Store 100%-Off Direct Feed
 

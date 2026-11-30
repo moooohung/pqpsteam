@@ -36,7 +36,7 @@ const MAX_LICENSES_PER_RUN: usize = 10;
 const MAX_KEYS_PER_RUN: usize = 3;
 const MAX_THREADS_PER_RUN: usize = 12;
 const KEEP_OFFERS: usize = 200;
-const CURRENT_SCHEMA_VERSION: u32 = 4;
+const CURRENT_SCHEMA_VERSION: u32 = 5;
 // Store giveaways change at most daily; a store pass every half hour would only add sign-ins.
 const STORE_INTERVAL: u64 = 6 * 3600;
 const ROUTE_CACHE_TTL_SECS: u64 = 14 * 86_400;
@@ -56,6 +56,8 @@ pub(crate) enum Status {
     Entered,
     /// A raffle the draw did not pick the account for.
     Lost,
+    /// Waiting on the browser runner, with no step for the owner: it stays off the to-do list.
+    Tracking,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -437,6 +439,7 @@ fn status_priority(s: Status) -> u8 {
         Status::Lost => 45,
         Status::Entered => 40,
         Status::Notified => 30,
+        Status::Tracking => 25,
         Status::NeedsYou => 20,
         Status::Failed => 10,
     }
@@ -1549,7 +1552,10 @@ fn settle_alienware(
                     && (o.claim_url.as_deref().map(normalize_url).as_ref() == Some(&norm_url)
                         || normalize_url(&o.url) == norm_url))
                 || (o.id.starts_with("awa:vault:")
-                    && matches!(o.status, Status::NeedsYou | Status::Notified)
+                    && matches!(
+                        o.status,
+                        Status::NeedsYou | Status::Notified | Status::Tracking
+                    )
                     && o.title.eq_ignore_ascii_case(&item.title))
         });
         if let Some(i) = match_idx
@@ -1644,7 +1650,10 @@ fn settle_alienware(
         let Some(pid_str) = o.id.strip_prefix("awa:vault:") else {
             continue;
         };
-        if !matches!(o.status, Status::NeedsYou | Status::Notified) {
+        if !matches!(
+            o.status,
+            Status::NeedsYou | Status::Notified | Status::Tracking
+        ) {
             continue;
         }
         let Ok(pid) = pid_str.parse::<u64>() else {
@@ -1671,7 +1680,11 @@ fn settle_alienware(
     }
 
     let has_open_vault = state.offers.iter().any(|o| {
-        o.id.starts_with("awa:vault:") && matches!(o.status, Status::NeedsYou | Status::Notified)
+        o.id.starts_with("awa:vault:")
+            && matches!(
+                o.status,
+                Status::NeedsYou | Status::Notified | Status::Tracking
+            )
     });
     if !has_open_vault {
         let done = settled(state);
@@ -1791,7 +1804,11 @@ fn merge_taskbot(
             .filter(|(_, o)| {
                 matches!(
                     o.status,
-                    Status::NeedsYou | Status::Notified | Status::Failed | Status::Entered
+                    Status::NeedsYou
+                        | Status::Notified
+                        | Status::Tracking
+                        | Status::Failed
+                        | Status::Entered
                 ) && (o.claim_url.as_deref().map(normalize_url).as_ref() == Some(&link)
                     || normalize_url(&o.url) == link)
             })
@@ -1845,6 +1862,37 @@ fn merge_taskbot(
         state.taskbot_applied.insert(mark);
     }
     Ok(())
+}
+
+static OWNER_STEP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:(?:h|re)?captcha|cloudflare (?:check|turnstile)|turnstile|arkose|epic talon|human check)\b").unwrap()
+});
+
+/// Whether a waiting offer's detail is a captcha or human check the owner solves on the screen,
+/// which then shows the Steam key or enters the Steam game's raffle. A runner that gave up is not.
+fn owner_step(detail: &str) -> bool {
+    let detail = detail.strip_prefix("브라우저 러너: ").unwrap_or(detail);
+    !detail.starts_with("gave up after ") && OWNER_STEP.is_match(detail)
+}
+
+/// Keeps the to-do list to owner steps: a waiting giveaway the browser runner works on, or a page
+/// on an unknown site, is `Tracking` unless its detail is such a step. A runner result that
+/// reaches one puts the offer back as `NeedsYou` (`merge_taskbot`).
+fn sort_owner_list(state: &mut State) {
+    for o in &mut state.offers {
+        let link = o.claim_url.as_deref().unwrap_or(&o.url);
+        let runner = o.detail.starts_with("브라우저 러너")
+            || giveaways::is_runner_page(link)
+            || sites::is_awa_giveaway(link)
+            || o.id.starts_with("awa:vault:");
+        if (runner || o.detail == sites::EXTERNAL_DETAIL)
+            && matches!(o.status, Status::NeedsYou | Status::Notified)
+            && !owner_step(&o.detail)
+        {
+            o.status = Status::Tracking;
+            println!("{}: {:?} {}", o.id, o.status, o.title);
+        }
+    }
 }
 
 /// A link as the runner and the state may both write it: no fragment, no trailing slash.
@@ -2638,8 +2686,10 @@ fn main() -> Result<()> {
                 );
                 continue;
             }
-            if matches!(cur_status, Status::Notified | Status::NeedsYou)
-                && f.licenses.is_empty()
+            if matches!(
+                cur_status,
+                Status::Notified | Status::NeedsYou | Status::Tracking
+            ) && f.licenses.is_empty()
                 && f.keys.is_empty()
                 && !f.dungeonloot_claim
                 && !state.offers[match_idx].detail.contains("API 403")
@@ -2992,6 +3042,8 @@ fn main() -> Result<()> {
         state.stores_checked = run_now;
     }
 
+    sort_owner_list(&mut state);
+
     // Batch-notify only when explicitly enabled via --notify-discord.
     let pending_indices: Vec<usize> = state
         .offers
@@ -3284,20 +3336,150 @@ mod tests {
             offers: vec![runner_offer("givee:1525", EVENT, Status::NeedsYou)],
             ..State::default()
         };
-        merge_results("entered", &row("entered", None, "entered", 1), &asf, &mut lost);
+        merge_results(
+            "entered",
+            &row("entered", None, "entered", 1),
+            &asf,
+            &mut lost,
+        );
         assert_eq!(lost.offers[0].status, Status::Entered);
         merge_results("lost", &row("lost", None, "no win", 2), &asf, &mut lost);
         assert_eq!(lost.offers[0].status, Status::Lost);
-        merge_results("after", &row("claimed", Some("Q7RZK-4M2PX-9WBTD"), "", 3), &asf, &mut lost);
+        merge_results(
+            "after",
+            &row("claimed", Some("Q7RZK-4M2PX-9WBTD"), "", 3),
+            &asf,
+            &mut lost,
+        );
         assert_eq!(lost.offers[0].status, Status::Lost);
 
         let mut won = State {
             offers: vec![runner_offer("givee:1525", EVENT, Status::Entered)],
             ..State::default()
         };
-        merge_results("won", &row("claimed", Some("Q7RZK-4M2PX-9WBTD"), "won", 4), &asf, &mut won);
+        merge_results(
+            "won",
+            &row("claimed", Some("Q7RZK-4M2PX-9WBTD"), "won", 4),
+            &asf,
+            &mut won,
+        );
         assert_eq!(won.offers[0].status, Status::Claimed);
         assert!(won.tried_keys.contains(&key_id("Q7RZK-4M2PX-9WBTD")));
+    }
+
+    #[test]
+    fn the_to_do_list_keeps_only_captchas_that_reveal_a_key_or_enter_a_raffle() {
+        let row = |url: &str, detail: &str| json!({ "url": url, "status": "needs_you", "key": null, "detail": detail, "at": 1 });
+        let pages = [
+            (
+                "su-key",
+                "https://giveaway.su/giveaway/view/1",
+                "captcha at Grab key on giveaway.su",
+                Status::NeedsYou,
+            ),
+            (
+                "givee-entry",
+                "https://givee.club/en/event/2",
+                "hCaptcha at Register entry on givee.club",
+                Status::NeedsYou,
+            ),
+            (
+                "keyhub",
+                "https://key-hub.eu/giveaway/3",
+                "reCAPTCHA on the page; auto-task: Error(603)",
+                Status::NeedsYou,
+            ),
+            (
+                "su-tasks",
+                "https://giveaway.su/giveaway/view/4",
+                "tasks open: Follow Steam curator",
+                Status::Tracking,
+            ),
+            (
+                "givee-email",
+                "https://givee.club/en/event/5",
+                "tasks open: Confirm account email",
+                Status::Tracking,
+            ),
+            (
+                "indiedb",
+                "https://www.indiedb.com/giveaways/x",
+                "gave up after 6 visits: tasks run, no key shown yet",
+                Status::Tracking,
+            ),
+            (
+                "gleam",
+                "https://gleam.io/abc/x",
+                "2/2 entries open: Visit a page",
+                Status::Tracking,
+            ),
+        ];
+        let mut state = State {
+            offers: pages
+                .iter()
+                .map(|(id, url, _, _)| runner_offer(id, url, Status::NeedsYou))
+                .collect(),
+            ..State::default()
+        };
+        let mut queued = runner_offer(
+            "opquests",
+            "https://opquests.com/quests/11",
+            Status::NeedsYou,
+        );
+        queued.detail = "브라우저 러너가 처리할 배포".into();
+        let mut amd = runner_offer(
+            "amd",
+            "https://www.amd.com/en/gaming/promo",
+            Status::NeedsYou,
+        );
+        amd.detail = sites::EXTERNAL_DETAIL.into();
+        let mut awa = runner_offer(
+            "awa",
+            "https://www.alienwarearena.com/ucf/show/2873521",
+            Status::Notified,
+        );
+        awa.detail = "hCaptcha at GET KEY on Alienware Arena: open the screen; the server browser presses GET KEY and waits for you".into();
+        let mut epic = runner_offer(
+            "signin:epic",
+            "https://store.epicgames.com/",
+            Status::NeedsYou,
+        );
+        epic.detail = "Epic sign-in needed".into();
+        state.offers.extend([queued, amd, awa, epic]);
+        let results: Vec<_> = pages
+            .iter()
+            .map(|(_, url, detail, _)| row(url, detail))
+            .collect();
+        merge_results(
+            "owner-list",
+            &json!(results).to_string(),
+            &asf_at("http://127.0.0.1:9"),
+            &mut state,
+        );
+        sort_owner_list(&mut state);
+
+        let status =
+            |state: &State, id: &str| state.offers.iter().find(|o| o.id == id).unwrap().status;
+        for (id, _, _, want) in pages {
+            assert_eq!(status(&state, id), want, "{id}");
+        }
+        assert_eq!(status(&state, "opquests"), Status::Tracking);
+        assert_eq!(status(&state, "amd"), Status::Tracking);
+        assert_eq!(status(&state, "awa"), Status::Notified);
+        assert_eq!(status(&state, "signin:epic"), Status::NeedsYou);
+
+        let captcha = json!([row(
+            "https://giveaway.su/giveaway/view/4",
+            "captcha at Grab key on giveaway.su"
+        )]);
+        merge_results(
+            "owner-list-captcha",
+            &captcha.to_string(),
+            &asf_at("http://127.0.0.1:9"),
+            &mut state,
+        );
+        sort_owner_list(&mut state);
+        assert_eq!(status(&state, "su-tasks"), Status::NeedsYou);
     }
 
     #[test]
