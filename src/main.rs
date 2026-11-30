@@ -52,6 +52,10 @@ pub(crate) enum Status {
     Failed,
     NeedsYou,
     Notified,
+    /// A raffle the runner entered (givee.club); the runner checks it again after the draw.
+    Entered,
+    /// A raffle the draw did not pick the account for.
+    Lost,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -430,6 +434,8 @@ fn status_priority(s: Status) -> u8 {
         Status::RegionLocked => 60,
         Status::NotSteam => 55,
         Status::NotFree => 50,
+        Status::Lost => 45,
+        Status::Entered => 40,
         Status::Notified => 30,
         Status::NeedsYou => 20,
         Status::Failed => 10,
@@ -1737,7 +1743,8 @@ struct TaskbotResult {
 }
 
 /// Shows the runner's outcome on the offer whose link it worked on; a Steam key it got is
-/// redeemed through ASF like a posted key. Settled offers stay as they are.
+/// redeemed through ASF like a posted key. Settled offers stay as they are; an entered raffle
+/// takes the runner's word after its draw.
 fn merge_taskbot(
     path: &Path,
     asf: &Asf,
@@ -1784,7 +1791,7 @@ fn merge_taskbot(
             .filter(|(_, o)| {
                 matches!(
                     o.status,
-                    Status::NeedsYou | Status::Notified | Status::Failed
+                    Status::NeedsYou | Status::Notified | Status::Failed | Status::Entered
                 ) && (o.claim_url.as_deref().map(normalize_url).as_ref() == Some(&link)
                     || normalize_url(&o.url) == link)
             })
@@ -3263,6 +3270,34 @@ mod tests {
             (state.offers[0].status, state.offers[0].detail.as_str()),
             (Status::NeedsYou, "newer")
         );
+    }
+
+    #[test]
+    fn an_entered_raffle_waits_for_its_draw_then_takes_the_win_or_the_loss() {
+        const EVENT: &str = "https://givee.club/en/event/1525";
+        let row = |status: &str, key: Option<&str>, detail: &str, at: u64| {
+            json!([{ "url": EVENT, "status": status, "key": key, "detail": detail, "at": at }])
+                .to_string()
+        };
+        let asf = fake_asf(Some("OK"));
+        let mut lost = State {
+            offers: vec![runner_offer("givee:1525", EVENT, Status::NeedsYou)],
+            ..State::default()
+        };
+        merge_results("entered", &row("entered", None, "entered", 1), &asf, &mut lost);
+        assert_eq!(lost.offers[0].status, Status::Entered);
+        merge_results("lost", &row("lost", None, "no win", 2), &asf, &mut lost);
+        assert_eq!(lost.offers[0].status, Status::Lost);
+        merge_results("after", &row("claimed", Some("Q7RZK-4M2PX-9WBTD"), "", 3), &asf, &mut lost);
+        assert_eq!(lost.offers[0].status, Status::Lost);
+
+        let mut won = State {
+            offers: vec![runner_offer("givee:1525", EVENT, Status::Entered)],
+            ..State::default()
+        };
+        merge_results("won", &row("claimed", Some("Q7RZK-4M2PX-9WBTD"), "won", 4), &asf, &mut won);
+        assert_eq!(won.offers[0].status, Status::Claimed);
+        assert!(won.tried_keys.contains(&key_id("Q7RZK-4M2PX-9WBTD")));
     }
 
     #[test]
