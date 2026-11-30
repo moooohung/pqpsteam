@@ -108,6 +108,20 @@ struct State {
     /// Hashes of browser-runner results already applied, so a re-read never overwrites newer state.
     #[serde(default)]
     taskbot_applied: BTreeSet<String>,
+    /// Offers a store switch holds (`hold_offer`), by offer id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    held: BTreeMap<String, Held>,
+}
+
+/// A held offer's parts: whether its licenses still wait (its keys wait in the vault), and what
+/// the parts already settled answered, so the offer closes only once both are done.
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+struct Held {
+    licenses: bool,
+    granted: bool,
+    owned: bool,
+    failed: bool,
+    details: Vec<String>,
 }
 
 impl Offer {
@@ -1347,14 +1361,18 @@ fn unowned(licenses: &[String], owned: &HashSet<u64>) -> Vec<String> {
 }
 
 /// Records a found offer whose licenses or keys a store switch holds back: it stays in the state,
-/// tracked, and each key goes to the vault, which `settle_kept_keys` redeems once `steam_keys` is
-/// on. A dry run keeps no key.
+/// tracked, and each key goes to the vault. `claim_held_licenses` claims its licenses while
+/// `steam_licenses` is on, `settle_kept_keys` redeems its keys while `steam_keys` is on, and the
+/// offer closes once both are done. A dry run keeps no key.
 fn hold_offer(
     offer: &mut Offer,
+    held: Held,
     keys: &[String],
     vault: &mut KeyVault,
+    holds: &mut BTreeMap<String, Held>,
     dry_run: bool,
 ) -> Result<()> {
+    holds.insert(offer.id.clone(), held);
     for (i, key) in keys.iter().enumerate() {
         let id = match i {
             0 => offer.id.clone(),
@@ -1371,41 +1389,80 @@ fn hold_offer(
     Ok(())
 }
 
+/// The offer a vault entry belongs to: an offer's second and later keys are kept as `<id>#<n>`.
+fn vault_offer(id: &str) -> &str {
+    id.split_once('#').map_or(id, |(offer, _)| offer)
+}
+
+/// Closes held offer `id` once its licenses are done and none of its keys waits in the vault,
+/// with the status its parts add up to.
+fn close_held(state: &mut State, vault: &KeyVault, id: &str) {
+    let keys_wait = vault
+        .keys
+        .iter()
+        .any(|(k, kept)| !kept.refused && vault_offer(k) == id);
+    if keys_wait || state.held.get(id).is_none_or(|h| h.licenses) {
+        return;
+    }
+    let held = state.held.remove(id).unwrap_or_default();
+    if let Some(o) = state.offers.iter_mut().find(|o| o.id == id) {
+        o.status = if held.granted {
+            Status::Claimed
+        } else if held.owned {
+            Status::Owned
+        } else if held.failed {
+            Status::Failed
+        } else {
+            Status::NotFree
+        };
+        o.detail = held.details.join("\n");
+        println!("{id}: {:?} {} (held parts done)", o.status, o.title);
+    }
+}
+
 /// Claims the licenses of held offers once `steam_licenses` is on, within the run's cap. `claim`
 /// is `claim_licenses_smart` for the given licenses and cap.
 fn claim_held_licenses(
     state: &mut State,
+    vault: &KeyVault,
     owned: &HashSet<u64>,
     licenses_left: &mut usize,
     mut claim: impl FnMut(&[String], &mut usize) -> Result<LicenseClaimOutcome>,
 ) -> Result<()> {
-    for o in &mut state.offers {
-        if o.detail != HELD_DETAIL || !o.keys.is_empty() || o.licenses.is_empty() {
+    let waiting: Vec<String> = state
+        .held
+        .iter()
+        .filter(|(_, h)| h.licenses)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in waiting {
+        let Some(o) = state.offers.iter().find(|o| o.id == id) else {
             continue;
-        }
+        };
         let wanted = unowned(&o.licenses, owned);
         if wanted.len() > *licenses_left {
             continue;
         }
-        let (status, detail) = if wanted.is_empty() {
-            (Status::Owned, String::new())
-        } else {
-            let res = claim(&wanted, licenses_left)?;
-            if res.retry {
-                continue;
+        let res = if wanted.is_empty() {
+            LicenseClaimOutcome {
+                granted: false,
+                retry: false,
+                owned_any: true,
+                details: Vec::new(),
             }
-            let status = if res.granted {
-                Status::Claimed
-            } else if res.owned_any {
-                Status::Owned
-            } else {
-                Status::NotFree
-            };
-            (status, res.details.join("\n"))
+        } else {
+            claim(&wanted, licenses_left)?
         };
-        o.status = status;
-        o.detail = detail;
-        println!("{}: {:?} {} (held licenses)", o.id, o.status, o.title);
+        if res.retry {
+            continue;
+        }
+        let held = state.held.get_mut(&id).expect("listed above");
+        held.licenses = false;
+        held.granted |= res.granted;
+        held.owned |= res.owned_any;
+        held.details.extend(res.details);
+        println!("{id}: held licenses done");
+        close_held(state, vault, &id);
     }
     Ok(())
 }
@@ -1482,6 +1539,16 @@ fn settle_kept_keys(
             vault.forget(&id)?;
             detail
         };
+        let owner = vault_offer(&id);
+        if let Some(held) = state.held.get_mut(owner) {
+            held.granted |= status == Status::Claimed;
+            held.owned |= status == Status::Owned;
+            held.failed |= status == Status::Failed;
+            held.details.push(detail);
+            println!("{id}: {status:?} {} (held key)", kept.title);
+            close_held(state, vault, owner);
+            continue;
+        }
         let keys = vec![mask(&kept.key)];
         match state.offers.iter_mut().find(|o| o.id == id) {
             Some(o) => {
@@ -2529,6 +2596,7 @@ fn main() -> Result<()> {
     if settings.stores.steam_licenses
         && let Err(e) = claim_held_licenses(
             &mut state,
+            &vault,
             &owned_now,
             &mut licenses_left,
             |wanted, left| {
@@ -3129,7 +3197,19 @@ fn main() -> Result<()> {
         if (!wanted.is_empty() && !settings.stores.steam_licenses)
             || (!fresh_keys.is_empty() && !settings.stores.steam_keys)
         {
-            hold_offer(&mut offer, &fresh_keys, &mut vault, args.dry_run)?;
+            let held = Held {
+                licenses: !wanted.is_empty(),
+                owned: !f.licenses.is_empty() && wanted.is_empty(),
+                ..Held::default()
+            };
+            hold_offer(
+                &mut offer,
+                held,
+                &fresh_keys,
+                &mut vault,
+                &mut state.held,
+                args.dry_run,
+            )?;
             if let Origin::Thread(thread) | Origin::Post(thread) = &f.origin {
                 state.seen_threads.insert(thread.clone());
             }
@@ -4364,9 +4444,19 @@ mod tests {
         let mut vault = KeyVault::load(&path).unwrap();
         let mut offer = runner_offer("keylol:9", "https://keylol.com/t9-1-1", Status::NeedsYou);
         offer.keys = vec![mask("Q7RZK-4M2PX-9WBTD")];
-        hold_offer(&mut offer, &["Q7RZK-4M2PX-9WBTD".into()], &mut vault, false).unwrap();
+        let mut held = BTreeMap::new();
+        hold_offer(
+            &mut offer,
+            Held::default(),
+            &["Q7RZK-4M2PX-9WBTD".into()],
+            &mut vault,
+            &mut held,
+            false,
+        )
+        .unwrap();
         let mut state = State {
             offers: vec![offer],
+            held,
             ..State::default()
         };
         sort_owner_list(&mut state, &HashMap::new());
@@ -4418,10 +4508,16 @@ mod tests {
             Status::NeedsYou,
         );
         offer.licenses = vec!["a/20".into(), "a/30".into()];
-        hold_offer(&mut offer, &[], &mut vault, false).unwrap();
+        let mut held = BTreeMap::new();
+        let waiting = Held {
+            licenses: true,
+            ..Held::default()
+        };
+        hold_offer(&mut offer, waiting, &[], &mut vault, &mut held, false).unwrap();
         assert!(!path.exists(), "no key, nothing kept");
         let mut state = State {
             offers: vec![offer],
+            held,
             ..State::default()
         };
         sort_owner_list(&mut state, &HashMap::new());
@@ -4444,16 +4540,100 @@ mod tests {
         };
         // Over the run's cap it waits for a later run.
         let mut left = 0;
-        claim_held_licenses(&mut state, &HashSet::from([30]), &mut left, claim).unwrap();
+        claim_held_licenses(&mut state, &vault, &HashSet::from([30]), &mut left, claim).unwrap();
         assert!(asked.borrow().is_empty());
         assert_eq!(status_of(&state, "gamerpower:5"), Status::Tracking);
         let mut left = 10;
-        claim_held_licenses(&mut state, &HashSet::from([30]), &mut left, claim).unwrap();
+        claim_held_licenses(&mut state, &vault, &HashSet::from([30]), &mut left, claim).unwrap();
         assert_eq!(*asked.borrow(), [vec!["a/20".to_string()]]);
         assert_eq!(
             (status_of(&state, "gamerpower:5"), left),
             (Status::Claimed, 9)
         );
+    }
+
+    // A held offer with licenses and a key: redeeming the key closed it, and its licenses were
+    // never claimed; and a held offer with a key was never offered for license claiming.
+    #[test]
+    fn a_held_offer_with_licenses_and_keys_settles_each_part_under_its_own_switch() {
+        for keys_first in [true, false] {
+            let path = std::env::temp_dir().join(format!(
+                "held-mixed-test-{keys_first}-{}.json",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&path);
+            let mut vault = KeyVault::load(&path).unwrap();
+            let mut offer = runner_offer(
+                "gamerpower:7",
+                "https://store.steampowered.com/app/20/",
+                Status::NeedsYou,
+            );
+            offer.licenses = vec!["a/20".into()];
+            offer.keys = vec![mask("Q7RZK-4M2PX-9WBTD")];
+            let mut held = BTreeMap::new();
+            let waiting = Held {
+                licenses: true,
+                ..Held::default()
+            };
+            hold_offer(
+                &mut offer,
+                waiting,
+                &["Q7RZK-4M2PX-9WBTD".into()],
+                &mut vault,
+                &mut held,
+                false,
+            )
+            .unwrap();
+            let mut state = State {
+                offers: vec![offer],
+                held,
+                ..State::default()
+            };
+            let (asf, commands) = fake_asf_logged(Some("OK"));
+            let asked = std::cell::RefCell::new(Vec::new());
+            let claim = |wanted: &[String], left: &mut usize| {
+                asked.borrow_mut().push(wanted.to_vec());
+                *left -= wanted.len();
+                Ok(LicenseClaimOutcome {
+                    granted: true,
+                    retry: false,
+                    owned_any: false,
+                    details: vec!["granted".into()],
+                })
+            };
+            let redeem = |state: &mut State, vault: &mut KeyVault| {
+                let (mut keys_left, mut limited) = (limits().max_keys_per_run, false);
+                settle_kept_keys(&asf, state, vault, &mut keys_left, &mut limited, false).unwrap();
+            };
+            // keys_first: steam_licenses is off while the key is redeemed; else steam_keys is off
+            // while the licenses are claimed.
+            if keys_first {
+                redeem(&mut state, &mut vault);
+                assert_eq!(commands.lock().unwrap().len(), 1);
+            } else {
+                let mut left = 10;
+                claim_held_licenses(&mut state, &vault, &HashSet::new(), &mut left, claim).unwrap();
+                assert_eq!(*asked.borrow(), [vec!["a/20".to_string()]]);
+            }
+            assert_eq!(
+                status_of(&state, "gamerpower:7"),
+                Status::Tracking,
+                "keys_first={keys_first}: one part still waits"
+            );
+            // The other switch on.
+            if keys_first {
+                let mut left = 10;
+                claim_held_licenses(&mut state, &vault, &HashSet::new(), &mut left, claim).unwrap();
+            } else {
+                redeem(&mut state, &mut vault);
+            }
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(*asked.borrow(), [vec!["a/20".to_string()]], "{keys_first}");
+            assert_eq!(commands.lock().unwrap().len(), 1, "{keys_first}");
+            assert!(vault.keys.is_empty() && state.held.is_empty());
+            assert_eq!(status_of(&state, "gamerpower:7"), Status::Claimed);
+            assert_eq!(state.offers.len(), 1);
+        }
     }
 
     #[test]
