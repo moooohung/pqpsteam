@@ -1331,6 +1331,85 @@ impl KeyVault {
     }
 }
 
+/// The detail of an offer whose Steam licenses or keys wait for their store switch in the
+/// settings (`pqpsteam.stores.steam_licenses`, `steam_keys`).
+const HELD_DETAIL: &str = "waiting: Steam licenses or keys are switched off in the settings";
+
+/// The licenses of `licenses` not already in the library.
+fn unowned(licenses: &[String], owned: &HashSet<u64>) -> Vec<String> {
+    licenses
+        .iter()
+        .filter(|l| {
+            !(l.starts_with("a/") && l[2..].parse::<u64>().is_ok_and(|id| owned.contains(&id)))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Records a found offer whose licenses or keys a store switch holds back: it stays in the state,
+/// tracked, and each key goes to the vault, which `settle_kept_keys` redeems once `steam_keys` is
+/// on. A dry run keeps no key.
+fn hold_offer(
+    offer: &mut Offer,
+    keys: &[String],
+    vault: &mut KeyVault,
+    dry_run: bool,
+) -> Result<()> {
+    for (i, key) in keys.iter().enumerate() {
+        let id = match i {
+            0 => offer.id.clone(),
+            _ => format!("{}#{i}", offer.id),
+        };
+        if dry_run {
+            println!("{id}: dry run: key not kept");
+        } else {
+            vault.keep(&id, KeptKey::of(offer, key))?;
+        }
+    }
+    offer.status = Status::Tracking;
+    offer.detail = HELD_DETAIL.into();
+    Ok(())
+}
+
+/// Claims the licenses of held offers once `steam_licenses` is on, within the run's cap. `claim`
+/// is `claim_licenses_smart` for the given licenses and cap.
+fn claim_held_licenses(
+    state: &mut State,
+    owned: &HashSet<u64>,
+    licenses_left: &mut usize,
+    mut claim: impl FnMut(&[String], &mut usize) -> Result<LicenseClaimOutcome>,
+) -> Result<()> {
+    for o in &mut state.offers {
+        if o.detail != HELD_DETAIL || !o.keys.is_empty() || o.licenses.is_empty() {
+            continue;
+        }
+        let wanted = unowned(&o.licenses, owned);
+        if wanted.len() > *licenses_left {
+            continue;
+        }
+        let (status, detail) = if wanted.is_empty() {
+            (Status::Owned, String::new())
+        } else {
+            let res = claim(&wanted, licenses_left)?;
+            if res.retry {
+                continue;
+            }
+            let status = if res.granted {
+                Status::Claimed
+            } else if res.owned_any {
+                Status::Owned
+            } else {
+                Status::NotFree
+            };
+            (status, res.details.join("\n"))
+        };
+        o.status = status;
+        o.detail = detail;
+        println!("{}: {:?} {} (held licenses)", o.id, o.status, o.title);
+    }
+    Ok(())
+}
+
 fn kept_key_note() -> String {
     format!("전체 키는 서버 {REVEALED_KEYS_FILE}(서비스 계정만 읽음)에 보관")
 }
@@ -1958,7 +2037,10 @@ fn runner_visits(o: &Offer, link: &str) -> bool {
 /// reached yet, will revisit, has entered, or holds a key for. A store's sign-in comes back only
 /// once its jar is pushed again (`signin_site`).
 fn revisited(o: &Offer, link: &str, row: Option<&TaskbotResult>) -> bool {
-    if sites::extract_fanatical_slug(link).is_some() || o.url == stores::AWA_REWARDS_URL {
+    if sites::extract_fanatical_slug(link).is_some()
+        || o.url == stores::AWA_REWARDS_URL
+        || o.detail == HELD_DETAIL
+    {
         return true;
     }
     runner_visits(o, link)
@@ -2420,7 +2502,7 @@ fn main() -> Result<()> {
     let run_now = now();
     prune_route_cache(&mut state.gamerpower_routes, run_now);
     let mut errors = Vec::new();
-    // A store switched off claims nothing, as a cap of 0 would: its offers wait for a later run.
+    // A store switched off claims nothing; its offers are held (`hold_offer`) until it is on again.
     let mut licenses_left = if settings.stores.steam_licenses {
         limits.max_licenses_per_run
     } else {
@@ -2442,6 +2524,27 @@ fn main() -> Result<()> {
         args.dry_run,
     ) {
         errors.push(format!("보관한 키: {e:#}"));
+    }
+    let owned_now = owned.clone();
+    if settings.stores.steam_licenses
+        && let Err(e) = claim_held_licenses(
+            &mut state,
+            &owned_now,
+            &mut licenses_left,
+            |wanted, left| {
+                claim_licenses_smart(
+                    &http,
+                    &mut cache,
+                    &asf,
+                    &mut owned,
+                    wanted,
+                    left,
+                    args.dry_run,
+                )
+            },
+        )
+    {
+        errors.push(format!("Steam licenses held by the settings: {e:#}"));
     }
     let known: HashSet<String> = state.offers.iter().map(|o| o.id.clone()).collect();
     let mut found = Vec::new();
@@ -3015,20 +3118,28 @@ fn main() -> Result<()> {
             }
         }
 
-        let wanted: Vec<String> = f
-            .licenses
-            .iter()
-            .filter(|l| {
-                !(l.starts_with("a/") && l[2..].parse::<u64>().is_ok_and(|id| owned.contains(&id)))
-            })
-            .cloned()
-            .collect();
+        let wanted = unowned(&f.licenses, &owned);
         let fresh_keys: Vec<String> = f
             .keys
             .iter()
             .filter(|k| !state.tried_keys.contains(&key_id(k)))
             .cloned()
             .collect();
+
+        if (!wanted.is_empty() && !settings.stores.steam_licenses)
+            || (!fresh_keys.is_empty() && !settings.stores.steam_keys)
+        {
+            hold_offer(&mut offer, &fresh_keys, &mut vault, args.dry_run)?;
+            if let Origin::Thread(thread) | Origin::Post(thread) = &f.origin {
+                state.seen_threads.insert(thread.clone());
+            }
+            println!(
+                "{}: {:?} {} (held by the settings)",
+                offer.id, offer.status, offer.title
+            );
+            upsert_offer(&mut state.offers, offer);
+            continue;
+        }
 
         // An offer the caps cannot finish this run is left unrecorded, so the next run picks it up again.
         if wanted.len() > licenses_left
@@ -3947,6 +4058,27 @@ mod tests {
             (o.status, o.signin_site.as_deref()),
             (Status::Tracking, None)
         );
+
+        // Gleam and Epic store pages signed out, as bridge 1.16.0 reports them.
+        for (page, jar) in [
+            ("https://gleam.io/jV2xh/dungeon-forge", "gleam"),
+            ("https://store.epicgames.com/p/brawlhalla", "epicgames"),
+        ] {
+            let mut state = State {
+                offers: vec![waiting_offer("x:1", page, "브라우저 러너가 처리할 배포")],
+                ..State::default()
+            };
+            let row = format!(
+                r#"[{{"url":"{page}","status":"needs_you","detail":"sign-in needed","retry_at":4000000000,"signin":"{jar}"}}]"#
+            );
+            sort_owner_list(&mut state, &parse_runner_rows(&row).unwrap());
+            let o = &state.offers[0];
+            assert_eq!(
+                (o.status, o.signin_site.as_deref()),
+                (Status::Tracking, Some(jar)),
+                "{page}"
+            );
+        }
     }
 
     #[test]
@@ -4222,6 +4354,106 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert!(taken.unwrap().is_none());
         assert!(!written, "a dry run wrote the keys file");
+    }
+
+    // With steam_keys off the key budget was 0, and a posted key's offer was skipped unrecorded.
+    #[test]
+    fn a_key_held_by_the_steam_keys_switch_stays_listed_and_in_the_vault_until_it_is_on() {
+        let path = std::env::temp_dir().join(format!("held-keys-test-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut vault = KeyVault::load(&path).unwrap();
+        let mut offer = runner_offer("keylol:9", "https://keylol.com/t9-1-1", Status::NeedsYou);
+        offer.keys = vec![mask("Q7RZK-4M2PX-9WBTD")];
+        hold_offer(&mut offer, &["Q7RZK-4M2PX-9WBTD".into()], &mut vault, false).unwrap();
+        let mut state = State {
+            offers: vec![offer],
+            ..State::default()
+        };
+        sort_owner_list(&mut state, &HashMap::new());
+        assert_eq!(status_of(&state, "keylol:9"), Status::Tracking);
+
+        // Switched off, the run's key budget is 0: nothing is sent and the key stays.
+        let (asf, commands) = fake_asf_logged(Some("OK"));
+        let (mut keys_left, mut limited) = (0, false);
+        settle_kept_keys(
+            &asf,
+            &mut state,
+            &mut vault,
+            &mut keys_left,
+            &mut limited,
+            false,
+        )
+        .unwrap();
+        assert!(commands.lock().unwrap().is_empty());
+        assert!(KeyVault::load(&path).unwrap().keys.contains_key("keylol:9"));
+        assert_eq!(status_of(&state, "keylol:9"), Status::Tracking);
+
+        // Switched on again, the kept key is redeemed onto the same offer.
+        let (mut keys_left, mut limited) = (limits().max_keys_per_run, false);
+        settle_kept_keys(
+            &asf,
+            &mut state,
+            &mut vault,
+            &mut keys_left,
+            &mut limited,
+            false,
+        )
+        .unwrap();
+        let kept = KeyVault::load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(commands.lock().unwrap().len(), 1);
+        assert!(kept.keys.is_empty());
+        assert_eq!(status_of(&state, "keylol:9"), Status::Claimed);
+        assert_eq!(state.offers.len(), 1);
+    }
+
+    // With steam_licenses off the license budget was 0, and the offer was skipped unrecorded.
+    #[test]
+    fn licenses_held_by_the_steam_licenses_switch_stay_listed_and_are_claimed_once_it_is_on() {
+        let path = std::env::temp_dir().join(format!("held-lic-test-{}.json", std::process::id()));
+        let mut vault = KeyVault::load(&path).unwrap();
+        let mut offer = runner_offer(
+            "gamerpower:5",
+            "https://store.steampowered.com/app/20/",
+            Status::NeedsYou,
+        );
+        offer.licenses = vec!["a/20".into(), "a/30".into()];
+        hold_offer(&mut offer, &[], &mut vault, false).unwrap();
+        assert!(!path.exists(), "no key, nothing kept");
+        let mut state = State {
+            offers: vec![offer],
+            ..State::default()
+        };
+        sort_owner_list(&mut state, &HashMap::new());
+        assert_eq!(
+            status_of(&state, "gamerpower:5"),
+            Status::Tracking,
+            "not closed as failed"
+        );
+
+        let asked = std::cell::RefCell::new(Vec::new());
+        let claim = |wanted: &[String], left: &mut usize| {
+            asked.borrow_mut().push(wanted.to_vec());
+            *left -= wanted.len();
+            Ok(LicenseClaimOutcome {
+                granted: true,
+                retry: false,
+                owned_any: false,
+                details: vec!["granted".into()],
+            })
+        };
+        // Over the run's cap it waits for a later run.
+        let mut left = 0;
+        claim_held_licenses(&mut state, &HashSet::from([30]), &mut left, claim).unwrap();
+        assert!(asked.borrow().is_empty());
+        assert_eq!(status_of(&state, "gamerpower:5"), Status::Tracking);
+        let mut left = 10;
+        claim_held_licenses(&mut state, &HashSet::from([30]), &mut left, claim).unwrap();
+        assert_eq!(*asked.borrow(), [vec!["a/20".to_string()]]);
+        assert_eq!(
+            (status_of(&state, "gamerpower:5"), left),
+            (Status::Claimed, 9)
+        );
     }
 
     #[test]
