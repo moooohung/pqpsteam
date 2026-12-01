@@ -4718,7 +4718,8 @@ mod tests {
         assert!(sent[1].contains("addlicense main a/50"), "{sent:?}");
         assert_eq!(status_of(&state, "gamerpower:9"), Status::Claimed);
 
-        // A base Steam does not grant is not asked for again on every run.
+        // A base Steam does not grant is asked for once; the DLC is still asked for on a later run,
+        // as two slots would have done in one.
         let (asf, log) = run("No apps or packages granted");
         let mut state = held_dlc();
         let mut owned = HashSet::new();
@@ -4730,8 +4731,11 @@ mod tests {
             })
             .unwrap();
         }
-        assert_eq!(log.lock().unwrap().len(), 1);
-        assert!(state.held.is_empty(), "the offer settled");
+        let sent: Vec<String> = log.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent[0].contains("addlicense main a/49"), "{sent:?}");
+        assert!(sent[1].contains("addlicense main a/50"), "{sent:?}");
+        assert_eq!(status_of(&state, "gamerpower:9"), Status::Claimed);
     }
 
     // A held offer with licenses and a key: redeeming the key closed it, and its licenses were
