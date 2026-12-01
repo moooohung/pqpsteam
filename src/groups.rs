@@ -1,25 +1,54 @@
 //! Leaves the Steam groups a giveaway made the account join once that giveaway is finished. The
 //! browser runner writes which groups each giveaway took on (`/var/lib/taskbot/steam-groups.json`:
 //! auto-task's own records, and the SteamGifts group giveaways entered), and ASF leaves them
-//! through ASFEnhance's `LEAVEGROUP`. A group stays while any giveaway still in play needs it.
+//! through ASFEnhance's `LEAVEGROUP`. A group goes only once a giveaway that needed it is known to
+//! be over and no other giveaway may still need it; a group giveaway can be lost by leaving early,
+//! which cannot be undone.
 
-use crate::{Asf, Offer, State, in_play};
+use crate::{Asf, Offer, State, Status, TaskbotResult, in_play};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 /// Groups the owner joined himself: Succinctly.
 const OWNER_GROUPS: &[u64] = &[103582791462115229];
 /// The smallest 64-bit Steam group id; `/gid/` links take an id from it or the 32-bit one.
 const GROUP_BASE: u64 = 103582791429521408;
+/// The runner rewrites the file at least every quarter hour while no browser runs.
+const MAX_AGE: u64 = 45 * 60;
+/// SteamGifts visits come every 3 hours or so, sleeping through the KST night.
+const INVENTORY_MAX_AGE: u64 = 12 * 3600;
 
 #[derive(Deserialize, Default, Debug)]
 pub(crate) struct SteamGroups {
     #[serde(default)]
+    written_at: u64,
+    /// The runner saved every group of the last browser session with the desktop down.
+    #[serde(default)]
+    complete: bool,
+    /// When a SteamGifts visit last sent every open entered group giveaway.
+    #[serde(default)]
+    steamgifts_inventory_at: u64,
+    #[serde(default)]
     autotask: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     steamgifts: Vec<GroupEntry>,
+}
+
+impl SteamGroups {
+    /// Why the file cannot be trusted to name every group a giveaway still needs.
+    fn stale(&self, now: u64) -> Option<&'static str> {
+        if !self.complete {
+            Some("a browser session has not saved its groups yet")
+        } else if now.saturating_sub(self.written_at) > MAX_AGE {
+            Some("the runner has not written them lately")
+        } else if now.saturating_sub(self.steamgifts_inventory_at) > INVENTORY_MAX_AGE {
+            Some("no SteamGifts visit has listed the entered group giveaways lately")
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Deserialize, Debug)]
@@ -70,9 +99,40 @@ struct Plan {
     keep: BTreeSet<String>,
 }
 
-/// A giveaway is finished once none of its offers is in play; an offer pruned from the state was
-/// settled first. A record of a site pqpsteam does not list is never taken as finished.
-fn plan(groups: &SteamGroups, offers: &[Offer], now: u64) -> Option<Plan> {
+/// An outcome that ends a giveaway: claimed, owned, drawn and lost, expired or given up.
+fn over(status: Status) -> bool {
+    matches!(
+        status,
+        Status::Claimed
+            | Status::Owned
+            | Status::NotFree
+            | Status::RegionLocked
+            | Status::NotSteam
+            | Status::Failed
+            | Status::Lost
+    )
+}
+
+/// The giveaway is known to be over: an offer of it or the runner's row for it says so, and
+/// neither an offer in play nor a row the runner still revisits or waits on says otherwise.
+fn finished(giveaway: &str, offers: &[Offer], runner: &HashMap<String, TaskbotResult>) -> bool {
+    let ours = |url: &str| giveaway_of_url(url).as_deref() == Some(giveaway);
+    let offers: Vec<&Offer> = offers.iter().filter(|o| ours(&o.url)).collect();
+    let rows: Vec<&TaskbotResult> = runner.values().filter(|r| ours(&r.url)).collect();
+    let open = offers.iter().any(|o| in_play(o.status))
+        || rows.iter().any(|r| r.retry_at.is_some() || !over(r.status));
+    let ended = offers.iter().any(|o| over(o.status)) || rows.iter().any(|r| over(r.status));
+    ended && !open
+}
+
+/// The groups of finished giveaways go; every other record's stay, an unknown or unmatched one's
+/// too. None while a SteamGifts group giveaway whose groups are unknown is open: every group stays.
+fn plan(
+    groups: &SteamGroups,
+    offers: &[Offer],
+    runner: &HashMap<String, TaskbotResult>,
+    now: u64,
+) -> Option<Plan> {
     let mut keep = BTreeSet::new();
     for entry in groups.steamgifts.iter().filter(|e| e.ends_at > now) {
         if entry.groups.is_empty() {
@@ -82,12 +142,8 @@ fn plan(groups: &SteamGroups, offers: &[Offer], now: u64) -> Option<Plan> {
     }
     let mut leave = BTreeSet::new();
     for (name, links) in &groups.autotask {
-        let pending = giveaway_of_record(name).is_none_or(|giveaway| {
-            offers
-                .iter()
-                .any(|o| in_play(o.status) && giveaway_of_url(&o.url).as_deref() == Some(&giveaway))
-        });
-        if pending { &mut keep } else { &mut leave }.extend(links.iter().cloned());
+        let done = giveaway_of_record(name).is_some_and(|g| finished(&g, offers, runner));
+        if done { &mut leave } else { &mut keep }.extend(links.iter().cloned());
     }
     Some(Plan { leave, keep })
 }
@@ -172,12 +228,13 @@ impl Asf {
     }
 }
 
-/// Leaves the groups only finished giveaways needed; a dry run names them. Nothing happens
-/// before the runner has written its file.
+/// Leaves the groups only finished giveaways needed; a dry run names them. Nothing is left while
+/// the runner's file is missing, unreadable, incomplete or stale.
 pub(crate) fn leave_finished(
     path: &Path,
     asf: &Asf,
     state: &mut State,
+    runner: &HashMap<String, TaskbotResult>,
     lookup: &dyn Fn(&str) -> Result<Option<u64>>,
     now: u64,
     dry_run: bool,
@@ -187,7 +244,11 @@ pub(crate) fn leave_finished(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e).with_context(|| path.display().to_string()),
     };
-    let Some(plan) = plan(&groups, &state.offers, now) else {
+    if let Some(why) = groups.stale(now) {
+        println!("Steam groups: none left, {why}");
+        return Ok(());
+    }
+    let Some(plan) = plan(&groups, &state.offers, runner, now) else {
         println!(
             "Steam groups: a SteamGifts group giveaway with unknown groups is open; none left"
         );
@@ -319,17 +380,39 @@ mod tests {
         }))
     }
 
-    fn write(doc: serde_json::Value) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!(
+    fn scratch() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
             "steam-groups-test-{}-{}.json",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
-        ));
-        std::fs::write(&path, doc.to_string()).unwrap();
+        ))
+    }
+
+    /// `doc` as a complete file the runner wrote at `at`, with a SteamGifts inventory then.
+    fn fresh(mut doc: serde_json::Value, at: u64) -> serde_json::Value {
+        let fields = json!({ "written_at": at, "complete": true, "steamgifts_inventory_at": at });
+        doc.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        doc
+    }
+
+    fn write(doc: serde_json::Value) -> std::path::PathBuf {
+        let path = scratch();
+        std::fs::write(&path, fresh(doc, 100).to_string()).unwrap();
         path
+    }
+
+    fn row(url: &str, status: &str, retry_at: Option<u64>) -> (String, TaskbotResult) {
+        let row = json!({ "url": url, "status": status, "retry_at": retry_at });
+        (url.to_string(), serde_json::from_value(row).unwrap())
+    }
+
+    fn no_rows() -> HashMap<String, TaskbotResult> {
+        HashMap::new()
     }
 
     // The account sat in 21 groups giveaways had made it join, though the giveaways were long done.
@@ -340,23 +423,21 @@ mod tests {
             "gcTasks-941": [link("ChineseGamingCommunity")],
             "gcTasks-1161": [link("ChineseGamingCommunity")],
             "gcTasks-1515": [format!("https://steamcommunity.com/gid/{UG}")],
-            "gcTasks-1510": [link("UniversalGamers")],
-            // A group Steam no longer has, of a giveaway in play: it stopped every leave on 2026-12-01.
+            // A group Steam no longer has, of a finished giveaway: it stopped every leave on 2026-12-01.
             "gasTasks-2053": [link("weakfishstudio")],
         } }));
         let mut state = State {
             offers: vec![
-                offer("https://giveaway.su/giveaway/view/2053", Status::Tracking),
+                offer("https://giveaway.su/giveaway/view/2053", Status::Failed),
                 offer("https://giveaway.su/giveaway/view/2075", Status::Failed),
                 offer("https://givee.club/en/event/941", Status::Tracking),
                 offer("https://givee.club/en/event/1161", Status::Lost),
                 offer("https://givee.club/en/event/1515", Status::Entered),
-                // gcTasks-1510's offer was pruned once it was settled.
             ],
             ..State::default()
         };
         let (asf, log) = fake_asf(&[ZEUS, CGC, UG, SUCCINCTLY]);
-        leave_finished(&path, &asf, &mut state, &lookup, 100, false).unwrap();
+        leave_finished(&path, &asf, &mut state, &no_rows(), &lookup, 100, false).unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(asf.groups().unwrap(), BTreeSet::from([CGC, UG, SUCCINCTLY]));
         assert!(
@@ -366,6 +447,82 @@ mod tests {
                 .any(|l| l.contains("LEAVEGROUP main 103582791474282054"))
         );
         assert_eq!(state.group_ids["zeusreviews"], ZEUS);
+    }
+
+    // A record with no offer in play counted as finished, so a giveaway pqpsteam had not matched
+    // yet, or one whose offer was pruned, lost its groups.
+    #[test]
+    fn only_a_giveaway_known_to_be_over_gives_up_its_groups() {
+        let path = write(json!({ "autotask": {
+            "gcTasks-1510": [link("UniversalGamers")],
+            "gasTasks-2091": [link("zeusreviews")],
+            "gcTasks-1486": [link("ChineseGamingCommunity")],
+        } }));
+        let runner = HashMap::from([
+            // The runner got the key, though pqpsteam no longer keeps the offer.
+            row("https://giveaway.su/giveaway/view/2091", "claimed", None),
+            // The runner revisits it, whatever the offer says.
+            row("https://givee.club/en/event/1486", "failed", Some(160)),
+        ]);
+        let mut state = State {
+            offers: vec![offer("https://givee.club/en/event/1486", Status::Failed)],
+            ..State::default()
+        };
+        let (asf, _) = fake_asf(&[UG, ZEUS, CGC]);
+        leave_finished(&path, &asf, &mut state, &runner, &lookup, 100, false).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(asf.groups().unwrap(), BTreeSet::from([UG, CGC]));
+    }
+
+    // A failed export left the last complete file, which pqpsteam went on trusting.
+    #[test]
+    fn nothing_is_left_while_the_runners_file_is_incomplete_stale_or_unreadable() {
+        let doc = json!({ "autotask": { "gasTasks-2075": [link("zeusreviews")] } });
+        let state = || State {
+            offers: vec![offer(
+                "https://giveaway.su/giveaway/view/2075",
+                Status::Failed,
+            )],
+            ..State::default()
+        };
+        let now = 100_000;
+        let with = |change: serde_json::Value| {
+            let mut file = fresh(doc.clone(), now);
+            file.as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+            file.to_string()
+        };
+        let path = scratch();
+        for (file, case) in [
+            (with(json!({ "complete": false })), "a session not saved"),
+            (
+                with(json!({ "written_at": now - MAX_AGE - 1 })),
+                "written long ago",
+            ),
+            (
+                with(json!({ "steamgifts_inventory_at": now - INVENTORY_MAX_AGE - 1 })),
+                "no recent SteamGifts inventory",
+            ),
+            (
+                json!({ "autotask": doc["autotask"] }).to_string(),
+                "an older runner's file",
+            ),
+            ("{\"autotask\": ".to_string(), "cut short"),
+        ] {
+            std::fs::write(&path, file).unwrap();
+            let (asf, log) = fake_asf(&[ZEUS]);
+            let _ = leave_finished(&path, &asf, &mut state(), &no_rows(), &lookup, now, false);
+            assert!(
+                !log.lock().unwrap().iter().any(|l| l.contains("LEAVEGROUP")),
+                "{case}"
+            );
+        }
+        std::fs::write(&path, with(json!({}))).unwrap();
+        let (asf, _) = fake_asf(&[ZEUS]);
+        leave_finished(&path, &asf, &mut state(), &no_rows(), &lookup, now, false).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(asf.groups().unwrap().is_empty(), "a fresh file lets it go");
     }
 
     #[test]
@@ -379,17 +536,31 @@ mod tests {
         let path = write(entries(json!([format!(
             "https://steamcommunity.com/gid/{UG}"
         )])));
-        let mut state = State::default();
+        let mut state = State {
+            offers: vec![offer("https://givee.club/en/event/1510", Status::Lost)],
+            ..State::default()
+        };
         let (asf, _) = fake_asf(&[ZEUS, UG]);
-        leave_finished(&path, &asf, &mut state, &lookup, 100, false).unwrap();
+        leave_finished(&path, &asf, &mut state, &no_rows(), &lookup, 100, false).unwrap();
         assert_eq!(asf.groups().unwrap(), BTreeSet::from([UG]));
         // Once the giveaway has ended its group goes too.
-        leave_finished(&path, &asf, &mut state, &lookup, 300, false).unwrap();
+        leave_finished(&path, &asf, &mut state, &no_rows(), &lookup, 150, false).unwrap();
+        assert_eq!(asf.groups().unwrap(), BTreeSet::from([UG]));
+        std::fs::write(
+            &path,
+            fresh(
+                entries(json!([format!("https://steamcommunity.com/gid/{UG}")])),
+                300,
+            )
+            .to_string(),
+        )
+        .unwrap();
+        leave_finished(&path, &asf, &mut state, &no_rows(), &lookup, 300, false).unwrap();
         assert!(asf.groups().unwrap().is_empty());
 
-        std::fs::write(&path, entries(json!([])).to_string()).unwrap();
+        std::fs::write(&path, fresh(entries(json!([])), 100).to_string()).unwrap();
         let (asf, log) = fake_asf(&[ZEUS, UG]);
-        leave_finished(&path, &asf, &mut state, &lookup, 100, false).unwrap();
+        leave_finished(&path, &asf, &mut state, &no_rows(), &lookup, 100, false).unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(log.lock().unwrap().is_empty(), "no group is left");
     }
@@ -400,11 +571,17 @@ mod tests {
             "gasTasks-2075": [link("zeusreviews")],
             "prysTasks-12": [link("UniversalGamers")],
         } }));
-        let mut state = State::default();
+        let mut state = State {
+            offers: vec![
+                offer("https://giveaway.su/giveaway/view/2075", Status::Failed),
+                offer("https://prys.example/giveaway?id=12", Status::Failed),
+            ],
+            ..State::default()
+        };
         let (asf, log) = fake_asf(&[ZEUS, UG]);
-        leave_finished(&path, &asf, &mut state, &lookup, 100, true).unwrap();
+        leave_finished(&path, &asf, &mut state, &no_rows(), &lookup, 100, true).unwrap();
         assert!(!log.lock().unwrap().iter().any(|l| l.contains("LEAVEGROUP")));
-        leave_finished(&path, &asf, &mut state, &lookup, 100, false).unwrap();
+        leave_finished(&path, &asf, &mut state, &no_rows(), &lookup, 100, false).unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(asf.groups().unwrap(), BTreeSet::from([UG]));
     }
@@ -438,7 +615,7 @@ mod tests {
             Some(None)
         );
         assert_eq!(group_in_answer("<html>busy</html>"), None);
-        let plan = plan(&groups(json!({})), &[], 0).unwrap();
+        let plan = plan(&groups(json!({})), &[], &no_rows(), 0).unwrap();
         assert!(plan.leave.is_empty() && plan.keep.is_empty());
     }
 }

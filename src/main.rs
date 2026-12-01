@@ -3506,19 +3506,21 @@ fn main() -> Result<()> {
     }
 
     match runner_rows(&args.taskbot_results) {
-        Ok(runner) => sort_owner_list(&mut state, &runner),
+        Ok(runner) => {
+            sort_owner_list(&mut state, &runner);
+            if let Err(e) = groups::leave_finished(
+                &args.steam_groups,
+                &asf,
+                &mut state,
+                &runner,
+                &|name| groups::lookup_group(&http, name),
+                now(),
+                args.dry_run,
+            ) {
+                errors.push(format!("Steam 그룹 탈퇴: {e:#}"));
+            }
+        }
         Err(e) => errors.push(format!("브라우저 러너 결과: {e:#}")),
-    }
-
-    if let Err(e) = groups::leave_finished(
-        &args.steam_groups,
-        &asf,
-        &mut state,
-        &|name| groups::lookup_group(&http, name),
-        now(),
-        args.dry_run,
-    ) {
-        errors.push(format!("Steam 그룹 탈퇴: {e:#}"));
     }
 
     // Batch-notify only when explicitly enabled via --notify-discord.
