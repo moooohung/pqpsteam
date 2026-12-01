@@ -195,7 +195,8 @@ fn aliexpress_waits(state: &State, cookies: &Path) -> bool {
 
 /// A store whose sign-in was made again (on a handoff's screen or by cookie-push) after its waiting
 /// sign-in item appeared; its pass runs now rather than at the next interval.
-fn signed_in_again(state: &State, cookies: &Path) -> bool {
+fn signed_in_again(state: &State, stores: &settings::Stores, cookies: &Path) -> bool {
+    let _ = stores;
     state.offers.iter().any(|o| {
         matches!(
             o.status,
@@ -205,6 +206,14 @@ fn signed_in_again(state: &State, cookies: &Path) -> bool {
             .strip_prefix("signin:")
             .is_some_and(|store| stores::jar_pushed_after(cookies, store, o.first_seen))
     })
+}
+
+/// The store pass about to run asks each store again, so their sign-in items go.
+fn clear_signins(state: &mut State, stores: &settings::Stores, ali_waits: bool) {
+    let _ = stores;
+    state
+        .offers
+        .retain(|o| !o.id.starts_with("signin:") || (ali_waits && o.id == ALIEXPRESS_CHECK));
 }
 
 /// A store's latest word on an offer replaces the earlier one; its first sighting stays.
@@ -1949,10 +1958,13 @@ fn parse_runner_rows(raw: &str) -> Result<HashMap<String, TaskbotResult>> {
         .collect())
 }
 
-fn runner_rows(path: &Path) -> Result<HashMap<String, TaskbotResult>> {
+/// None while the runner has written no results file.
+fn runner_rows(path: &Path) -> Result<Option<HashMap<String, TaskbotResult>>> {
     match std::fs::read_to_string(path) {
-        Ok(raw) => parse_runner_rows(&raw).with_context(|| format!("parsing {}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+        Ok(raw) => parse_runner_rows(&raw)
+            .map(Some)
+            .with_context(|| format!("parsing {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
 }
@@ -3418,12 +3430,10 @@ fn main() -> Result<()> {
             Err(e) => errors.push(format!("Alienware Arena: {e:#}")),
         }
     } else if run_now.saturating_sub(state.stores_checked) >= limits.store_interval_hours * 3600
-        || signed_in_again(&state, &args.cookies)
+        || signed_in_again(&state, &settings.stores, &args.cookies)
     {
         let ali_waits = aliexpress_waits(&state, &args.cookies);
-        state
-            .offers
-            .retain(|o| !o.id.starts_with("signin:") || (ali_waits && o.id == ALIEXPRESS_CHECK));
+        clear_signins(&mut state, &settings.stores, ali_waits);
         let done = settled(&state);
         let stores = settings.stores;
         let runs = [
@@ -3507,12 +3517,12 @@ fn main() -> Result<()> {
 
     match runner_rows(&args.taskbot_results) {
         Ok(runner) => {
-            sort_owner_list(&mut state, &runner);
+            sort_owner_list(&mut state, runner.as_ref().unwrap_or(&HashMap::new()));
             if let Err(e) = groups::leave_finished(
                 &args.steam_groups,
                 &asf,
                 &mut state,
-                &runner,
+                runner.as_ref(),
                 &|name| groups::lookup_group(&http, name),
                 now(),
                 args.dry_run,
@@ -4574,6 +4584,58 @@ mod tests {
         );
     }
 
+    // An offer with more unowned licenses than a run's allowance was skipped on every run.
+    #[test]
+    fn a_held_offer_claims_what_each_run_allows_until_all_its_licenses_are_done() {
+        let path = std::env::temp_dir().join(format!("held-split-test-{}.json", std::process::id()));
+        let vault = KeyVault::load(&path).unwrap();
+        let mut offer = runner_offer(
+            "gamerpower:8",
+            "https://store.steampowered.com/app/40/",
+            Status::Tracking,
+        );
+        offer.licenses = vec!["a/40".into(), "a/41".into(), "s/42".into()];
+        let mut state = State {
+            offers: vec![offer],
+            held: BTreeMap::from([(
+                "gamerpower:8".to_string(),
+                Held {
+                    licenses: true,
+                    ..Held::default()
+                },
+            )]),
+            ..State::default()
+        };
+        let asked = std::cell::RefCell::new(Vec::new());
+        let claim = |wanted: &[String], left: &mut usize| {
+            asked.borrow_mut().extend(wanted.iter().cloned());
+            *left -= wanted.len();
+            Ok(LicenseClaimOutcome {
+                granted: true,
+                retry: false,
+                owned_any: false,
+                details: vec!["granted".into()],
+            })
+        };
+        let mut left = 2;
+        claim_held_licenses(&mut state, &vault, &HashSet::new(), &mut left, claim).unwrap();
+        assert_eq!(*asked.borrow(), ["a/40", "a/41"]);
+        assert_eq!(
+            (status_of(&state, "gamerpower:8"), left),
+            (Status::Tracking, 0)
+        );
+        // The next run's owned list has what Steam granted.
+        let mut left = 2;
+        claim_held_licenses(&mut state, &vault, &HashSet::from([40, 41]), &mut left, claim)
+            .unwrap();
+        assert_eq!(*asked.borrow(), ["a/40", "a/41", "s/42"]);
+        assert_eq!(
+            (status_of(&state, "gamerpower:8"), left),
+            (Status::Claimed, 1)
+        );
+        assert!(state.held.is_empty());
+    }
+
     // A held offer with licenses and a key: redeeming the key closed it, and its licenses were
     // never claimed; and a held offer with a key was never offered for license claiming.
     #[test]
@@ -5194,23 +5256,62 @@ mod tests {
             ..State::default()
         };
         let t = now();
+        let on = all_stores();
         assert!(signed_in_again(
             &state("signin:gog", Status::NeedsYou, t - 600),
+            &on,
             &dir
         ));
         assert!(!signed_in_again(
             &state("signin:gog", Status::NeedsYou, t + 600),
+            &on,
             &dir
         ));
         assert!(!signed_in_again(
             &state("signin:gog", Status::Claimed, t - 600),
+            &on,
             &dir
         ));
         assert!(!signed_in_again(
             &state("signin:epic", Status::NeedsYou, t - 600),
+            &on,
             &dir
         ));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // A store pass dropped every sign-in item, so a switched-off store's warning went for good
+    // and its pushed jar never ran its pass once the store was on again.
+    #[test]
+    fn a_switched_off_stores_sign_in_item_stays_until_the_store_is_on_again() {
+        let dir = std::env::temp_dir().join(format!("pqpsteam-signin-off-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("gog.json"), "[]").unwrap();
+        let item = |id: &str| Offer {
+            first_seen: now() - 600,
+            ..Offer::new(
+                id.into(),
+                "GOG",
+                "GOG".into(),
+                "u".into(),
+                Status::Tracking,
+                String::new(),
+            )
+        };
+        let mut state = State {
+            offers: vec![item("signin:gog"), item("signin:epic")],
+            ..State::default()
+        };
+        let on = all_stores();
+        let off = settings::Stores { gog: false, ..on };
+        assert!(!signed_in_again(&state, &off, &dir), "gog is off");
+        clear_signins(&mut state, &off, false);
+        let ids: Vec<&str> = state.offers.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(ids, ["signin:gog"]);
+        assert!(signed_in_again(&state, &on, &dir), "gog is on again");
+        clear_signins(&mut state, &on, false);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(state.offers.is_empty());
     }
 
     fn classify_runner_page(page: &str, description: &str, offer_type: &str) -> Status {
