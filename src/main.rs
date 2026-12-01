@@ -1159,11 +1159,7 @@ fn claim_licenses_smart(
                 ));
                 continue;
             }
-            // Free-to-Play base game + free DLC: reserve 2 slots and claim base first.
-            if *licenses_left < 2 {
-                out.retry = true;
-                break;
-            }
+            // Free-to-Play base game + free DLC: the base first.
             let base_lic = format!("a/{base_id}");
             *licenses_left -= 1;
             if dry_run {
@@ -1180,6 +1176,15 @@ fn claim_licenses_smart(
                     }
                     out.details.push(line);
                 }
+            }
+            // With no slot left the DLC waits for a later run, which finds the base owned. A base
+            // Steam refused would be asked for again on every run, so its DLC is passed over.
+            if *licenses_left == 0 {
+                if out.retry || owned.contains(&base_id) {
+                    out.retry = true;
+                    break;
+                }
+                continue;
             }
         }
 
