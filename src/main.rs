@@ -13,6 +13,7 @@
 mod epic;
 mod fgc;
 mod giveaways;
+mod groups;
 mod net;
 mod notify;
 mod settings;
@@ -111,6 +112,9 @@ struct State {
     /// Offers a store switch holds (`hold_offer`), by offer id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     held: BTreeMap<String, Held>,
+    /// Steam group ids by lowercased `/groups/<name>`, looked up once (`groups::leave_finished`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    group_ids: BTreeMap<String, u64>,
 }
 
 /// A held offer's parts: whether its licenses still wait (its keys wait in the vault), and what
@@ -2391,6 +2395,7 @@ struct Args {
     dry_run: bool,
     cookies: PathBuf,
     taskbot_results: PathBuf,
+    steam_groups: PathBuf,
     settings: PathBuf,
     command: Command,
 }
@@ -2421,6 +2426,7 @@ where
         dry_run: false,
         cookies: PathBuf::from("/etc/pqpsteam/cookies"),
         taskbot_results: PathBuf::from("/var/lib/taskbot/results.json"),
+        steam_groups: PathBuf::from("/var/lib/taskbot/steam-groups.json"),
         settings: PathBuf::from(settings::PATH),
         command: Command::Hunt,
     };
@@ -2452,6 +2458,9 @@ where
             "--cookies" => args.cookies = it.next().context("--cookies needs a directory")?.into(),
             "--taskbot-results" => {
                 args.taskbot_results = it.next().context("--taskbot-results needs a path")?.into()
+            }
+            "--steam-groups" => {
+                args.steam_groups = it.next().context("--steam-groups needs a path")?.into()
             }
             "--settings" => args.settings = it.next().context("--settings needs a path")?.into(),
             "epic-login" => args.command = Command::EpicLogin,
@@ -3499,6 +3508,17 @@ fn main() -> Result<()> {
     match runner_rows(&args.taskbot_results) {
         Ok(runner) => sort_owner_list(&mut state, &runner),
         Err(e) => errors.push(format!("브라우저 러너 결과: {e:#}")),
+    }
+
+    if let Err(e) = groups::leave_finished(
+        &args.steam_groups,
+        &asf,
+        &mut state,
+        &|name| groups::lookup_group(&http, name),
+        now(),
+        args.dry_run,
+    ) {
+        errors.push(format!("Steam 그룹 탈퇴: {e:#}"));
     }
 
     // Batch-notify only when explicitly enabled via --notify-discord.
