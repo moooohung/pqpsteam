@@ -93,12 +93,13 @@ fn plan(groups: &SteamGroups, offers: &[Offer], now: u64) -> Option<Plan> {
 }
 
 /// The group's 64-bit id: a `/gid/` link holds it; a `/groups/<name>` link is looked up once in
-/// `known` or else through `lookup` (the group's member list XML).
+/// `known` or else through `lookup` (the group's member list XML). None: Steam has no such group,
+/// so the account cannot be in it.
 fn group_id(
     link: &str,
     known: &mut BTreeMap<String, u64>,
-    lookup: &dyn Fn(&str) -> Result<u64>,
-) -> Result<u64> {
+    lookup: &dyn Fn(&str) -> Result<Option<u64>>,
+) -> Result<Option<u64>> {
     let tail = link
         .split_once("steamcommunity.com/")
         .with_context(|| format!("not a Steam group link: {link}"))?
@@ -106,22 +107,27 @@ fn group_id(
     let tail = tail.trim_end_matches('/');
     if let Some(id) = tail.strip_prefix("gid/") {
         let id: u64 = id.parse().with_context(|| format!("group link {link}"))?;
-        return Ok(if id < GROUP_BASE { id + GROUP_BASE } else { id });
+        return Ok(Some(if id < GROUP_BASE { id + GROUP_BASE } else { id }));
     }
     let name = tail
         .strip_prefix("groups/")
         .with_context(|| format!("not a Steam group link: {link}"))?
         .to_ascii_lowercase();
     if let Some(&id) = known.get(&name) {
-        return Ok(id);
+        return Ok(Some(id));
     }
     let id = lookup(&name)?;
-    known.insert(name, id);
+    if let Some(id) = id {
+        known.insert(name, id);
+    }
     Ok(id)
 }
 
-/// Looks a group's id up in its public member list.
-pub(crate) fn lookup_group(http: &reqwest::blocking::Client, name: &str) -> Result<u64> {
+/// Steam's page for a group link that names no group.
+const NO_GROUP: &str = "No group could be retrieved for the given URL.";
+
+/// Looks a group's id up in its public member list; None when Steam has no such group.
+pub(crate) fn lookup_group(http: &reqwest::blocking::Client, name: &str) -> Result<Option<u64>> {
     let xml = http
         .get(format!(
             "https://steamcommunity.com/groups/{name}/memberslistxml/?xml=1"
@@ -129,7 +135,14 @@ pub(crate) fn lookup_group(http: &reqwest::blocking::Client, name: &str) -> Resu
         .send()?
         .error_for_status()?
         .text()?;
-    group_id_in_xml(&xml).with_context(|| format!("Steam group {name}: no groupID64"))
+    group_in_answer(&xml).with_context(|| format!("Steam group {name}: no groupID64"))
+}
+
+fn group_in_answer(xml: &str) -> Option<Option<u64>> {
+    if xml.contains(NO_GROUP) {
+        return Some(None);
+    }
+    group_id_in_xml(xml).map(Some)
 }
 
 fn group_id_in_xml(xml: &str) -> Option<u64> {
@@ -165,7 +178,7 @@ pub(crate) fn leave_finished(
     path: &Path,
     asf: &Asf,
     state: &mut State,
-    lookup: &dyn Fn(&str) -> Result<u64>,
+    lookup: &dyn Fn(&str) -> Result<Option<u64>>,
     now: u64,
     dry_run: bool,
 ) -> Result<()> {
@@ -184,10 +197,11 @@ pub(crate) fn leave_finished(
         return Ok(());
     }
     let mut ids = |links: &BTreeSet<String>| -> Result<BTreeSet<u64>> {
-        links
-            .iter()
-            .map(|link| group_id(link, &mut state.group_ids, lookup))
-            .collect()
+        let mut ids = BTreeSet::new();
+        for link in links {
+            ids.extend(group_id(link, &mut state.group_ids, lookup)?);
+        }
+        Ok(ids)
     };
     let keep = ids(&plan.keep)?;
     let candidates = ids(&plan.leave)?;
@@ -294,14 +308,15 @@ mod tests {
         (asf, log)
     }
 
-    fn lookup(name: &str) -> Result<u64> {
-        Ok(match name {
+    fn lookup(name: &str) -> Result<Option<u64>> {
+        Ok(Some(match name {
             "universalgamers" => UG,
             "zeusreviews" => ZEUS,
             "chinesegamingcommunity" => CGC,
             "succinctly" => SUCCINCTLY,
-            _ => bail!("no group {name}"),
-        })
+            "weakfishstudio" => return Ok(None),
+            _ => bail!("lookup failed for {name}"),
+        }))
     }
 
     fn write(doc: serde_json::Value) -> std::path::PathBuf {
@@ -326,9 +341,12 @@ mod tests {
             "gcTasks-1161": [link("ChineseGamingCommunity")],
             "gcTasks-1515": [format!("https://steamcommunity.com/gid/{UG}")],
             "gcTasks-1510": [link("UniversalGamers")],
+            // A group Steam no longer has, of a giveaway in play: it stopped every leave on 2026-12-01.
+            "gasTasks-2053": [link("weakfishstudio")],
         } }));
         let mut state = State {
             offers: vec![
+                offer("https://giveaway.su/giveaway/view/2053", Status::Tracking),
                 offer("https://giveaway.su/giveaway/view/2075", Status::Failed),
                 offer("https://givee.club/en/event/941", Status::Tracking),
                 offer("https://givee.club/en/event/1161", Status::Lost),
@@ -410,9 +428,16 @@ mod tests {
             giveaway_of_url("https://giveaway.su/giveaway/view/2049")
         );
         assert_eq!(
-            group_id_in_xml("<memberList><groupID64>103582791469879661</groupID64>"),
-            Some(UG)
+            group_in_answer("<memberList><groupID64>103582791469879661</groupID64>"),
+            Some(Some(UG))
         );
+        assert_eq!(
+            group_in_answer(
+                "<title>Steam Community :: Error</title><h3>No group could be retrieved for the given URL.</h3>"
+            ),
+            Some(None)
+        );
+        assert_eq!(group_in_answer("<html>busy</html>"), None);
         let plan = plan(&groups(json!({})), &[], 0).unwrap();
         assert!(plan.leave.is_empty() && plan.keep.is_empty());
     }
