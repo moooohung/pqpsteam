@@ -17,8 +17,9 @@ const OWNER_GROUPS: &[u64] = &[103582791462115229];
 const GROUP_BASE: u64 = 103582791429521408;
 /// The runner rewrites the file at least every quarter hour while no browser runs.
 const MAX_AGE: u64 = 45 * 60;
-/// SteamGifts visits come every 3 hours or so, sleeping through the KST night.
-const INVENTORY_MAX_AGE: u64 = 12 * 3600;
+/// The owner can enter a group giveaway by hand after an inventory, so groups go only soon after
+/// one; SteamGifts visits come every 3 hours or so.
+const INVENTORY_MAX_AGE: u64 = 45 * 60;
 
 #[derive(Deserialize, Default, Debug)]
 pub(crate) struct SteamGroups {
@@ -99,7 +100,8 @@ struct Plan {
     keep: BTreeSet<String>,
 }
 
-/// An outcome that ends a giveaway: claimed, owned, drawn and lost, expired or given up.
+/// An outcome that ends a giveaway: claimed, owned, drawn and lost or expired. A giveaway the
+/// runner gave up on (`Failed`) may still be open.
 fn over(status: Status) -> bool {
     matches!(
         status,
@@ -108,7 +110,6 @@ fn over(status: Status) -> bool {
             | Status::NotFree
             | Status::RegionLocked
             | Status::NotSteam
-            | Status::Failed
             | Status::Lost
     )
 }
@@ -428,8 +429,8 @@ mod tests {
         } }));
         let mut state = State {
             offers: vec![
-                offer("https://giveaway.su/giveaway/view/2053", Status::Failed),
-                offer("https://giveaway.su/giveaway/view/2075", Status::Failed),
+                offer("https://giveaway.su/giveaway/view/2053", Status::NotFree),
+                offer("https://giveaway.su/giveaway/view/2075", Status::Claimed),
                 offer("https://givee.club/en/event/941", Status::Tracking),
                 offer("https://givee.club/en/event/1161", Status::Lost),
                 offer("https://givee.club/en/event/1515", Status::Entered),
@@ -474,6 +475,29 @@ mod tests {
         assert_eq!(asf.groups().unwrap(), BTreeSet::from([UG, CGC]));
     }
 
+    // The runner gives up on a giveaway after its visit limit while the giveaway is still open.
+    #[test]
+    fn a_giveaway_given_up_on_keeps_its_groups() {
+        let path = write(json!({ "autotask": { "gasTasks-2075": [link("zeusreviews")] } }));
+        let runner = HashMap::from([row(
+            "https://giveaway.su/giveaway/view/2075",
+            "failed",
+            None,
+        )]);
+        let mut state = State {
+            offers: vec![offer(
+                "https://giveaway.su/giveaway/view/2075",
+                Status::Failed,
+            )],
+            ..State::default()
+        };
+        let (asf, log) = fake_asf(&[ZEUS]);
+        leave_finished(&path, &asf, &mut state, &runner, &lookup, 100, false).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(!log.lock().unwrap().iter().any(|l| l.contains("LEAVEGROUP")));
+        assert_eq!(asf.groups().unwrap(), BTreeSet::from([ZEUS]));
+    }
+
     // A failed export left the last complete file, which pqpsteam went on trusting.
     #[test]
     fn nothing_is_left_while_the_runners_file_is_incomplete_stale_or_unreadable() {
@@ -481,7 +505,7 @@ mod tests {
         let state = || State {
             offers: vec![offer(
                 "https://giveaway.su/giveaway/view/2075",
-                Status::Failed,
+                Status::Claimed,
             )],
             ..State::default()
         };
@@ -573,8 +597,8 @@ mod tests {
         } }));
         let mut state = State {
             offers: vec![
-                offer("https://giveaway.su/giveaway/view/2075", Status::Failed),
-                offer("https://prys.example/giveaway?id=12", Status::Failed),
+                offer("https://giveaway.su/giveaway/view/2075", Status::Claimed),
+                offer("https://prys.example/giveaway?id=12", Status::Claimed),
             ],
             ..State::default()
         };
