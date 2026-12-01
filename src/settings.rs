@@ -63,6 +63,22 @@ pub struct Stores {
     pub alienware_vault: bool,
 }
 
+impl Stores {
+    /// Whether the store pass asks `store` (a `signin:<store>` item's) again; Alienware Arena's
+    /// switches stop only its redemption, so it is always asked.
+    pub fn signs_in(&self, store: &str) -> bool {
+        match store {
+            "epic" => self.epic,
+            "gog" => self.gog,
+            "indiegala" => self.indiegala,
+            "fanatical" => self.fanatical,
+            "unity" => self.unity,
+            "aliexpress" => self.aliexpress,
+            _ => true,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sites {
     pub gleam: bool,

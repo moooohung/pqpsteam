@@ -114,11 +114,15 @@ fn over(status: Status) -> bool {
     )
 }
 
-/// The giveaway is known to be over: an offer of it or the runner's row for it says so, and
-/// neither an offer in play nor a row the runner still revisits or waits on says otherwise.
+/// The giveaway is known to be over: an offer of it (by its url or its claim page) or the runner's
+/// row for it says so, and neither an offer in play nor a row the runner still revisits or waits
+/// on says otherwise.
 fn finished(giveaway: &str, offers: &[Offer], runner: &HashMap<String, TaskbotResult>) -> bool {
     let ours = |url: &str| giveaway_of_url(url).as_deref() == Some(giveaway);
-    let offers: Vec<&Offer> = offers.iter().filter(|o| ours(&o.url)).collect();
+    let offers: Vec<&Offer> = offers
+        .iter()
+        .filter(|o| ours(&o.url) || o.claim_url.as_deref().is_some_and(ours))
+        .collect();
     let rows: Vec<&TaskbotResult> = runner.values().filter(|r| ours(&r.url)).collect();
     let open = offers.iter().any(|o| in_play(o.status))
         || rows.iter().any(|r| r.retry_at.is_some() || !over(r.status));
@@ -229,8 +233,9 @@ impl Asf {
     }
 }
 
-/// Leaves the groups only finished giveaways needed; a dry run names them. Nothing is left while
-/// the runner's file is missing, unreadable, incomplete or stale.
+/// Leaves the groups only finished giveaways needed; a dry run names them. Nothing is left without
+/// the runner's results (`runner` None), or while its groups file is missing, unreadable,
+/// incomplete or stale.
 pub(crate) fn leave_finished(
     path: &Path,
     asf: &Asf,
@@ -240,8 +245,10 @@ pub(crate) fn leave_finished(
     now: u64,
     dry_run: bool,
 ) -> Result<()> {
-    let empty = HashMap::new();
-    let runner = runner.unwrap_or(&empty);
+    let Some(runner) = runner else {
+        println!("Steam groups: none left, the runner has written no results");
+        return Ok(());
+    };
     let groups: SteamGroups = match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| path.display().to_string())?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -440,7 +447,16 @@ mod tests {
             ..State::default()
         };
         let (asf, log) = fake_asf(&[ZEUS, CGC, UG, SUCCINCTLY]);
-        leave_finished(&path, &asf, &mut state, Some(&no_rows()), &lookup, 100, false).unwrap();
+        leave_finished(
+            &path,
+            &asf,
+            &mut state,
+            Some(&no_rows()),
+            &lookup,
+            100,
+            false,
+        )
+        .unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(asf.groups().unwrap(), BTreeSet::from([CGC, UG, SUCCINCTLY]));
         assert!(
@@ -510,7 +526,10 @@ mod tests {
         } }));
         let posted = |page: &str, status| Offer {
             claim_url: Some(page.into()),
-            ..offer(&format!("https://www.reddit.com/r/FreeGameFindings/{page}"), status)
+            ..offer(
+                &format!("https://www.reddit.com/r/FreeGameFindings/{page}"),
+                status,
+            )
         };
         let runner = HashMap::from([row(
             "https://giveaway.su/giveaway/view/2075",
@@ -544,7 +563,16 @@ mod tests {
         let (asf, log) = fake_asf(&[ZEUS]);
         leave_finished(&path, &asf, &mut state, None, &lookup, 100, false).unwrap();
         assert!(!log.lock().unwrap().iter().any(|l| l.contains("LEAVEGROUP")));
-        leave_finished(&path, &asf, &mut state, Some(&no_rows()), &lookup, 100, false).unwrap();
+        leave_finished(
+            &path,
+            &asf,
+            &mut state,
+            Some(&no_rows()),
+            &lookup,
+            100,
+            false,
+        )
+        .unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(asf.groups().unwrap().is_empty(), "with the results it goes");
     }
@@ -587,7 +615,15 @@ mod tests {
         ] {
             std::fs::write(&path, file).unwrap();
             let (asf, log) = fake_asf(&[ZEUS]);
-            let _ = leave_finished(&path, &asf, &mut state(), Some(&no_rows()), &lookup, now, false);
+            let _ = leave_finished(
+                &path,
+                &asf,
+                &mut state(),
+                Some(&no_rows()),
+                &lookup,
+                now,
+                false,
+            );
             assert!(
                 !log.lock().unwrap().iter().any(|l| l.contains("LEAVEGROUP")),
                 "{case}"
@@ -595,7 +631,16 @@ mod tests {
         }
         std::fs::write(&path, with(json!({}))).unwrap();
         let (asf, _) = fake_asf(&[ZEUS]);
-        leave_finished(&path, &asf, &mut state(), Some(&no_rows()), &lookup, now, false).unwrap();
+        leave_finished(
+            &path,
+            &asf,
+            &mut state(),
+            Some(&no_rows()),
+            &lookup,
+            now,
+            false,
+        )
+        .unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(asf.groups().unwrap().is_empty(), "a fresh file lets it go");
     }
@@ -616,10 +661,28 @@ mod tests {
             ..State::default()
         };
         let (asf, _) = fake_asf(&[ZEUS, UG]);
-        leave_finished(&path, &asf, &mut state, Some(&no_rows()), &lookup, 100, false).unwrap();
+        leave_finished(
+            &path,
+            &asf,
+            &mut state,
+            Some(&no_rows()),
+            &lookup,
+            100,
+            false,
+        )
+        .unwrap();
         assert_eq!(asf.groups().unwrap(), BTreeSet::from([UG]));
         // Once the giveaway has ended its group goes too.
-        leave_finished(&path, &asf, &mut state, Some(&no_rows()), &lookup, 150, false).unwrap();
+        leave_finished(
+            &path,
+            &asf,
+            &mut state,
+            Some(&no_rows()),
+            &lookup,
+            150,
+            false,
+        )
+        .unwrap();
         assert_eq!(asf.groups().unwrap(), BTreeSet::from([UG]));
         std::fs::write(
             &path,
@@ -630,12 +693,30 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        leave_finished(&path, &asf, &mut state, Some(&no_rows()), &lookup, 300, false).unwrap();
+        leave_finished(
+            &path,
+            &asf,
+            &mut state,
+            Some(&no_rows()),
+            &lookup,
+            300,
+            false,
+        )
+        .unwrap();
         assert!(asf.groups().unwrap().is_empty());
 
         std::fs::write(&path, fresh(entries(json!([])), 100).to_string()).unwrap();
         let (asf, log) = fake_asf(&[ZEUS, UG]);
-        leave_finished(&path, &asf, &mut state, Some(&no_rows()), &lookup, 100, false).unwrap();
+        leave_finished(
+            &path,
+            &asf,
+            &mut state,
+            Some(&no_rows()),
+            &lookup,
+            100,
+            false,
+        )
+        .unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(log.lock().unwrap().is_empty(), "no group is left");
     }
@@ -654,9 +735,27 @@ mod tests {
             ..State::default()
         };
         let (asf, log) = fake_asf(&[ZEUS, UG]);
-        leave_finished(&path, &asf, &mut state, Some(&no_rows()), &lookup, 100, true).unwrap();
+        leave_finished(
+            &path,
+            &asf,
+            &mut state,
+            Some(&no_rows()),
+            &lookup,
+            100,
+            true,
+        )
+        .unwrap();
         assert!(!log.lock().unwrap().iter().any(|l| l.contains("LEAVEGROUP")));
-        leave_finished(&path, &asf, &mut state, Some(&no_rows()), &lookup, 100, false).unwrap();
+        leave_finished(
+            &path,
+            &asf,
+            &mut state,
+            Some(&no_rows()),
+            &lookup,
+            100,
+            false,
+        )
+        .unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(asf.groups().unwrap(), BTreeSet::from([UG]));
     }

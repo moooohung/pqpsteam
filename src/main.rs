@@ -122,6 +122,9 @@ struct State {
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
 struct Held {
     licenses: bool,
+    /// Licenses ASF already answered, so a run whose allowance ended mid-offer goes on from there.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    answered: BTreeSet<String>,
     granted: bool,
     owned: bool,
     failed: bool,
@@ -195,25 +198,25 @@ fn aliexpress_waits(state: &State, cookies: &Path) -> bool {
 
 /// A store whose sign-in was made again (on a handoff's screen or by cookie-push) after its waiting
 /// sign-in item appeared; its pass runs now rather than at the next interval.
+/// A switched-off store's item waits for its switch.
 fn signed_in_again(state: &State, stores: &settings::Stores, cookies: &Path) -> bool {
-    let _ = stores;
     state.offers.iter().any(|o| {
         matches!(
             o.status,
             Status::NeedsYou | Status::Notified | Status::Tracking
-        ) && o
-            .id
-            .strip_prefix("signin:")
-            .is_some_and(|store| stores::jar_pushed_after(cookies, store, o.first_seen))
+        ) && o.id.strip_prefix("signin:").is_some_and(|store| {
+            stores.signs_in(store) && stores::jar_pushed_after(cookies, store, o.first_seen)
+        })
     })
 }
 
-/// The store pass about to run asks each store again, so their sign-in items go.
+/// The store pass about to run asks each switched-on store again, so their sign-in items go; a
+/// switched-off store's item stays, and so does AliExpress's while it waits for its jar.
 fn clear_signins(state: &mut State, stores: &settings::Stores, ali_waits: bool) {
-    let _ = stores;
-    state
-        .offers
-        .retain(|o| !o.id.starts_with("signin:") || (ali_waits && o.id == ALIEXPRESS_CHECK));
+    state.offers.retain(|o| match o.id.strip_prefix("signin:") {
+        Some(store) => !stores.signs_in(store) || (ali_waits && o.id == ALIEXPRESS_CHECK),
+        None => true,
+    });
 }
 
 /// A store's latest word on an offer replaces the earlier one; its first sighting stays.
@@ -1433,8 +1436,8 @@ fn close_held(state: &mut State, vault: &KeyVault, id: &str) {
     }
 }
 
-/// Claims the licenses of held offers once `steam_licenses` is on, within the run's cap. `claim`
-/// is `claim_licenses_smart` for the given licenses and cap.
+/// Claims the licenses of held offers once `steam_licenses` is on, as many as the run's cap allows,
+/// the rest on later runs. `claim` is `claim_licenses_smart` for the given licenses and cap.
 fn claim_held_licenses(
     state: &mut State,
     vault: &KeyVault,
@@ -1452,28 +1455,30 @@ fn claim_held_licenses(
         let Some(o) = state.offers.iter().find(|o| o.id == id) else {
             continue;
         };
-        let wanted = unowned(&o.licenses, owned);
-        if wanted.len() > *licenses_left {
-            continue;
-        }
-        let res = if wanted.is_empty() {
-            LicenseClaimOutcome {
-                granted: false,
-                retry: false,
-                owned_any: true,
-                details: Vec::new(),
-            }
-        } else {
-            claim(&wanted, licenses_left)?
-        };
-        if res.retry {
-            continue;
-        }
+        let mut wanted = unowned(&o.licenses, owned);
         let held = state.held.get_mut(&id).expect("listed above");
+        held.owned |= wanted.is_empty();
+        wanted.retain(|l| !held.answered.contains(l));
+        let mut done = true;
+        for license in &wanted {
+            if *licenses_left == 0 {
+                done = false;
+                break;
+            }
+            let res = claim(std::slice::from_ref(license), licenses_left)?;
+            if res.retry {
+                done = false;
+                break;
+            }
+            held.answered.insert(license.clone());
+            held.granted |= res.granted;
+            held.owned |= res.owned_any;
+            held.details.extend(res.details);
+        }
+        if !done {
+            continue;
+        }
         held.licenses = false;
-        held.granted |= res.granted;
-        held.owned |= res.owned_any;
-        held.details.extend(res.details);
         println!("{id}: held licenses done");
         close_held(state, vault, &id);
     }
@@ -4587,7 +4592,8 @@ mod tests {
     // An offer with more unowned licenses than a run's allowance was skipped on every run.
     #[test]
     fn a_held_offer_claims_what_each_run_allows_until_all_its_licenses_are_done() {
-        let path = std::env::temp_dir().join(format!("held-split-test-{}.json", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("held-split-test-{}.json", std::process::id()));
         let vault = KeyVault::load(&path).unwrap();
         let mut offer = runner_offer(
             "gamerpower:8",
@@ -4626,8 +4632,14 @@ mod tests {
         );
         // The next run's owned list has what Steam granted.
         let mut left = 2;
-        claim_held_licenses(&mut state, &vault, &HashSet::from([40, 41]), &mut left, claim)
-            .unwrap();
+        claim_held_licenses(
+            &mut state,
+            &vault,
+            &HashSet::from([40, 41]),
+            &mut left,
+            claim,
+        )
+        .unwrap();
         assert_eq!(*asked.borrow(), ["a/40", "a/41", "s/42"]);
         assert_eq!(
             (status_of(&state, "gamerpower:8"), left),
