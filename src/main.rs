@@ -115,6 +115,9 @@ struct State {
     /// Steam group ids by lowercased `/groups/<name>`, looked up once (`groups::leave_finished`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     group_ids: BTreeMap<String, u64>,
+    /// Free-to-play bases Steam did not grant for a free DLC; their DLCs are asked for directly.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    refused_f2p_bases: BTreeSet<u64>,
 }
 
 /// A held offer's parts: whether its licenses still wait (its keys wait in the vault), and what
@@ -1123,12 +1126,15 @@ struct LicenseClaimOutcome {
 }
 
 /// Claims Steam licenses through ASF, automatically acquiring any Free-to-Play base game required
-/// for a free DLC and skipping DLCs whose paid base game is unowned.
+/// for a free DLC and skipping DLCs whose paid base game is unowned. A base Steam refused
+/// (`refused_bases`) is not asked for again; its DLC is.
+#[allow(clippy::too_many_arguments)]
 fn claim_licenses_smart(
     http: &reqwest::blocking::Client,
     cache: &mut sites::SteamCache,
     asf: &Asf,
     owned: &mut HashSet<u64>,
+    refused_bases: &mut BTreeSet<u64>,
     wanted: &[String],
     licenses_left: &mut usize,
     dry_run: bool,
@@ -1159,32 +1165,32 @@ fn claim_licenses_smart(
                 ));
                 continue;
             }
-            // Free-to-Play base game + free DLC: the base first.
-            let base_lic = format!("a/{base_id}");
-            *licenses_left -= 1;
-            if dry_run {
-                out.details
-                    .push(format!("dry run: addlicense {} {base_lic}", asf.bot));
-                out.retry = true;
-            } else {
-                let base_res = asf.command(&format!("addlicense {} {base_lic}", asf.bot))?;
-                for (_, grant, line) in parse_addlicense(&base_res) {
-                    out.granted |= grant == Grant::Granted;
-                    out.retry |= grant == Grant::Retry;
-                    if grant == Grant::Granted {
-                        owned.insert(base_id);
-                    }
-                    out.details.push(line);
-                }
-            }
-            // With no slot left the DLC waits for a later run, which finds the base owned. A base
-            // Steam refused would be asked for again on every run, so its DLC is passed over.
-            if *licenses_left == 0 {
-                if out.retry || owned.contains(&base_id) {
+            // Free-to-Play base game + free DLC: the base first. With no slot left after it, the
+            // DLC waits for a later run, which finds the base owned or refused.
+            if !refused_bases.contains(&base_id) {
+                let base_lic = format!("a/{base_id}");
+                *licenses_left -= 1;
+                if dry_run {
+                    out.details
+                        .push(format!("dry run: addlicense {} {base_lic}", asf.bot));
                     out.retry = true;
-                    break;
+                } else {
+                    let base_res = asf.command(&format!("addlicense {} {base_lic}", asf.bot))?;
+                    for (_, grant, line) in parse_addlicense(&base_res) {
+                        out.granted |= grant == Grant::Granted;
+                        out.retry |= grant == Grant::Retry;
+                        match grant {
+                            Grant::Granted => {
+                                owned.insert(base_id);
+                            }
+                            Grant::NotGranted => {
+                                refused_bases.insert(base_id);
+                            }
+                            Grant::Retry => {}
+                        }
+                        out.details.push(line);
+                    }
                 }
-                continue;
             }
         }
 
@@ -2624,8 +2630,9 @@ fn main() -> Result<()> {
         errors.push(format!("보관한 키: {e:#}"));
     }
     let owned_now = owned.clone();
-    if settings.stores.steam_licenses
-        && let Err(e) = claim_held_licenses(
+    let mut refused_bases = std::mem::take(&mut state.refused_f2p_bases);
+    let held_claimed = if settings.stores.steam_licenses {
+        claim_held_licenses(
             &mut state,
             &vault,
             &owned_now,
@@ -2636,13 +2643,18 @@ fn main() -> Result<()> {
                     &mut cache,
                     &asf,
                     &mut owned,
+                    &mut refused_bases,
                     wanted,
                     left,
                     args.dry_run,
                 )
             },
         )
-    {
+    } else {
+        Ok(())
+    };
+    state.refused_f2p_bases = refused_bases;
+    if let Err(e) = held_claimed {
         errors.push(format!("Steam licenses held by the settings: {e:#}"));
     }
     let known: HashSet<String> = state.offers.iter().map(|o| o.id.clone()).collect();
@@ -2905,6 +2917,7 @@ fn main() -> Result<()> {
                         &mut cache,
                         &asf,
                         &mut owned,
+                        &mut state.refused_f2p_bases,
                         &wanted,
                         &mut licenses_left,
                         args.dry_run,
@@ -3272,6 +3285,7 @@ fn main() -> Result<()> {
                 &mut cache,
                 &asf,
                 &mut owned,
+                &mut state.refused_f2p_bases,
                 &wanted,
                 &mut licenses_left,
                 args.dry_run,
@@ -4704,11 +4718,21 @@ mod tests {
         let (asf, log) = run("Space");
         let mut state = held_dlc();
         let mut owned = HashSet::new();
+        let mut refused = BTreeSet::new();
         for _ in 0..2 {
             let owned_now = owned.clone();
             let mut left = 1;
             claim_held_licenses(&mut state, &vault, &owned_now, &mut left, |w, left| {
-                claim_licenses_smart(&http, &mut cache, &asf, &mut owned, w, left, false)
+                claim_licenses_smart(
+                    &http,
+                    &mut cache,
+                    &asf,
+                    &mut owned,
+                    &mut refused,
+                    w,
+                    left,
+                    false,
+                )
             })
             .unwrap();
         }
@@ -4723,11 +4747,21 @@ mod tests {
         let (asf, log) = run("No apps or packages granted");
         let mut state = held_dlc();
         let mut owned = HashSet::new();
+        let mut refused = BTreeSet::new();
         for _ in 0..3 {
             let owned_now = owned.clone();
             let mut left = 1;
             claim_held_licenses(&mut state, &vault, &owned_now, &mut left, |w, left| {
-                claim_licenses_smart(&http, &mut cache, &asf, &mut owned, w, left, false)
+                claim_licenses_smart(
+                    &http,
+                    &mut cache,
+                    &asf,
+                    &mut owned,
+                    &mut refused,
+                    w,
+                    left,
+                    false,
+                )
             })
             .unwrap();
         }
