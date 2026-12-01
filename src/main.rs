@@ -4648,6 +4648,87 @@ mod tests {
         assert!(state.held.is_empty());
     }
 
+    // With one license a run, a free DLC whose free-to-play base was unowned waited for two slots
+    // and never got them.
+    #[test]
+    fn a_free_dlc_and_its_free_base_go_across_runs_with_one_license_a_run() {
+        let run = |base_answer: &'static str| {
+            let (base, log) = fake_http::serve(move |_, _, body| {
+                let doc: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                let cmd = doc["Command"].as_str().unwrap_or_default().to_string();
+                let id = cmd.rsplit("a/").next().unwrap_or_default().to_string();
+                let items = if id == "49" { base_answer } else { "Space DLC" };
+                let result = format!("<main> ID: app/{id} | Status: OK | Items: {items}");
+                (
+                    200,
+                    json!({ "Success": true, "Message": "", "Result": result }).to_string(),
+                )
+            });
+            (asf_at(&base), log)
+        };
+        let mut cache = sites::SteamCache::default();
+        let app = |name: &str, app_type: &str, fullgame_appid| sites::SteamAppInfo {
+            name: name.into(),
+            app_type: app_type.into(),
+            is_free: true,
+            fullgame_appid,
+        };
+        cache.knows(50, app("Space DLC", "dlc", Some(49)));
+        cache.knows(49, app("Space", "game", None));
+        let held_dlc = || State {
+            offers: vec![Offer {
+                licenses: vec!["a/50".into()],
+                ..runner_offer(
+                    "gamerpower:9",
+                    "https://store.steampowered.com/app/50/",
+                    Status::Tracking,
+                )
+            }],
+            held: BTreeMap::from([(
+                "gamerpower:9".to_string(),
+                Held {
+                    licenses: true,
+                    ..Held::default()
+                },
+            )]),
+            ..State::default()
+        };
+        let vault = KeyVault::load(&std::env::temp_dir().join("held-f2p-none.json")).unwrap();
+        let http = reqwest::blocking::Client::new();
+
+        let (asf, log) = run("Space");
+        let mut state = held_dlc();
+        let mut owned = HashSet::new();
+        for _ in 0..2 {
+            let owned_now = owned.clone();
+            let mut left = 1;
+            claim_held_licenses(&mut state, &vault, &owned_now, &mut left, |w, left| {
+                claim_licenses_smart(&http, &mut cache, &asf, &mut owned, w, left, false)
+            })
+            .unwrap();
+        }
+        let sent: Vec<String> = log.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent[0].contains("addlicense main a/49"), "{sent:?}");
+        assert!(sent[1].contains("addlicense main a/50"), "{sent:?}");
+        assert_eq!(status_of(&state, "gamerpower:9"), Status::Claimed);
+
+        // A base Steam does not grant is not asked for again on every run.
+        let (asf, log) = run("No apps or packages granted");
+        let mut state = held_dlc();
+        let mut owned = HashSet::new();
+        for _ in 0..3 {
+            let owned_now = owned.clone();
+            let mut left = 1;
+            claim_held_licenses(&mut state, &vault, &owned_now, &mut left, |w, left| {
+                claim_licenses_smart(&http, &mut cache, &asf, &mut owned, w, left, false)
+            })
+            .unwrap();
+        }
+        assert_eq!(log.lock().unwrap().len(), 1);
+        assert!(state.held.is_empty(), "the offer settled");
+    }
+
     // A held offer with licenses and a key: redeeming the key closed it, and its licenses were
     // never claimed; and a held offer with a key was never offered for license claiming.
     #[test]

@@ -63,6 +63,11 @@ pub struct SteamCache {
 }
 
 impl SteamCache {
+    #[cfg(test)]
+    pub fn knows(&mut self, appid: u64, info: SteamAppInfo) {
+        self.apps.insert(appid, Some(info));
+    }
+
     pub fn fetch_app_info(
         &mut self,
         http: &reqwest::blocking::Client,
