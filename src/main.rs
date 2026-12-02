@@ -2274,11 +2274,14 @@ fn listed(g: giveaways::Giveaway, title: String) -> Found {
     }
 }
 
+/// False while a page it needed failed transiently, so a later run migrates again; a page gone for
+/// good (404) does not hold the migration open.
 fn migrate_givee_promos(
     state: &mut State,
     mut fetch: impl FnMut(&str) -> Result<String>,
     errors: &mut Vec<String>,
-) {
+) -> bool {
+    let mut done = true;
     let mut pages = None;
     for offer in &mut state.offers {
         if !offer.licenses.is_empty()
@@ -2301,7 +2304,7 @@ fn migrate_givee_promos(
                 Ok(html) => pages.insert(giveaways::givee_promo_pages(&html)),
                 Err(e) => {
                     errors.push(format!("Givee.Club: {e:#}"));
-                    return;
+                    return !transient(&e);
                 }
             },
         };
@@ -2321,9 +2324,23 @@ fn migrate_givee_promos(
                 state.held.entry(offer.id.clone()).or_default().licenses = true;
             }
             Ok(None) => {}
-            Err(e) => errors.push(format!("{}: {e:#}", offer.id)),
+            Err(e) => {
+                done &= !transient(&e);
+                errors.push(format!("{}: {e:#}", offer.id));
+            }
         }
     }
+    done
+}
+
+fn transient(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<wreq::Error>().is_some_and(|error| {
+        error.is_timeout()
+            || error.is_connect()
+            || error
+                .status()
+                .is_some_and(|status| status.is_server_error() || status.as_u16() == 429)
+    })
 }
 
 fn fetch_givee_migration_page(
@@ -2331,17 +2348,7 @@ fn fetch_givee_migration_page(
     url: &str,
 ) -> Result<String> {
     match fetch(url) {
-        Err(e)
-            if e.downcast_ref::<wreq::Error>().is_some_and(|error| {
-                error.is_timeout()
-                    || error.is_connect()
-                    || error
-                        .status()
-                        .is_some_and(|status| status.is_server_error() || status.as_u16() == 429)
-            }) =>
-        {
-            fetch(url)
-        }
+        Err(e) if transient(&e) => fetch(url),
         result => result,
     }
 }
@@ -2686,9 +2693,8 @@ fn main() -> Result<()> {
     let run_now = now();
     prune_route_cache(&mut state.gamerpower_routes, run_now);
     let mut errors = Vec::new();
-    if state.schema_version < 7 {
-        migrate_givee_promos(&mut state, |url| browser.get(url, None), &mut errors);
-    }
+    let givee_migrated = state.schema_version >= 7
+        || migrate_givee_promos(&mut state, |url| browser.get(url, None), &mut errors);
     // A store switched off claims nothing; its offers are held (`hold_offer`) until it is on again.
     let mut licenses_left = if settings.stores.steam_licenses {
         limits.max_licenses_per_run
@@ -2926,7 +2932,7 @@ fn main() -> Result<()> {
         Some(Err(e)) => errors.push(format!("CheapShark: {e:#}")),
     }
 
-    let mut incomplete = false;
+    let mut incomplete = !givee_migrated;
 
     if run_now.saturating_sub(state.lists_checked) >= limits.list_interval_hours * 3600 {
         let (list, list_errors) = giveaways::scan(
@@ -3928,6 +3934,38 @@ mod tests {
             );
         }
         assert_eq!(requests.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn givee_migration_stays_open_after_a_transient_failure_but_not_after_a_removed_event() {
+        let promo = "https://givee.club/en/event/38";
+        let list = r#"All active giveaways
+            <a href="/event/38"><i class="event-platform-steam event-type-icon-giveaway"></i>Promo <span>instant reward</span></a>"#;
+        let (base, _) = fake_http::serve(move |_, target, _| match target {
+            "/list" => (200, list.to_string()),
+            "/gone" => (404, String::new()),
+            _ => (503, String::new()),
+        });
+        let browser = net::Browser::bound_to(std::net::Ipv4Addr::LOCALHOST.into()).unwrap();
+        let run = |list_path: &str, event_path: &str| {
+            let mut state = State {
+                offers: vec![runner_offer("givee:38", promo, Status::Tracking)],
+                ..State::default()
+            };
+            let done = migrate_givee_promos(
+                &mut state,
+                |url| {
+                    let path = if url == promo { event_path } else { list_path };
+                    browser.get(&format!("{base}{path}"), None)
+                },
+                &mut Vec::new(),
+            );
+            (done, state.offers[0].claim_url.clone())
+        };
+        let kept = Some(promo.to_string());
+        assert_eq!(run("/unavailable", "/gone"), (false, kept.clone()), "list down");
+        assert_eq!(run("/list", "/unavailable"), (false, kept.clone()), "event down");
+        assert_eq!(run("/list", "/gone"), (true, kept), "event removed");
     }
 
     fn merge_results(name: &str, results: &str, asf: &Asf, state: &mut State) {
