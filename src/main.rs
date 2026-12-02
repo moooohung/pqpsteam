@@ -2274,8 +2274,8 @@ fn listed(g: giveaways::Giveaway, title: String) -> Found {
     }
 }
 
-/// False while a page it needed failed transiently, so a later run migrates again; a page gone for
-/// good (404) does not hold the migration open.
+/// False while a page it needed could not be read, so a later run migrates again; only a page gone
+/// for good (404, 410) does not hold the migration open.
 fn migrate_givee_promos(
     state: &mut State,
     mut fetch: impl FnMut(&str) -> Result<String>,
@@ -2304,7 +2304,7 @@ fn migrate_givee_promos(
                 Ok(html) => pages.insert(giveaways::givee_promo_pages(&html)),
                 Err(e) => {
                     errors.push(format!("Givee.Club: {e:#}"));
-                    return !transient(&e);
+                    return gone(&e);
                 }
             },
         };
@@ -2325,12 +2325,18 @@ fn migrate_givee_promos(
             }
             Ok(None) => {}
             Err(e) => {
-                done &= !transient(&e);
+                done &= gone(&e);
                 errors.push(format!("{}: {e:#}", offer.id));
             }
         }
     }
     done
+}
+
+fn gone(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<wreq::Error>()
+        .and_then(wreq::Error::status)
+        .is_some_and(|status| matches!(status.as_u16(), 404 | 410))
 }
 
 fn transient(e: &anyhow::Error) -> bool {
@@ -3956,6 +3962,9 @@ mod tests {
                 &mut state,
                 |url| {
                     let path = if url == promo { event_path } else { list_path };
+                    if path == "/challenge" {
+                        anyhow::bail!("{url} answered with a bot challenge instead of the page");
+                    }
                     browser.get(&format!("{base}{path}"), None)
                 },
                 &mut Vec::new(),
@@ -3965,6 +3974,8 @@ mod tests {
         let kept = Some(promo.to_string());
         assert_eq!(run("/unavailable", "/gone"), (false, kept.clone()), "list down");
         assert_eq!(run("/list", "/unavailable"), (false, kept.clone()), "event down");
+        assert_eq!(run("/challenge", "/gone"), (false, kept.clone()), "list challenged");
+        assert_eq!(run("/list", "/challenge"), (false, kept.clone()), "event challenged");
         assert_eq!(run("/list", "/gone"), (true, kept), "event removed");
     }
 
