@@ -32,7 +32,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(crate) const UA: &str = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36";
 // 6: waiting offers carry `signin_site`, which sort_owner_list sets on every run.
-const CURRENT_SCHEMA_VERSION: u32 = 6;
+const CURRENT_SCHEMA_VERSION: u32 = 7;
 const ROUTE_CACHE_TTL_SECS: u64 = 14 * 86_400;
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -2246,14 +2246,22 @@ fn normalize_url(url: &str) -> String {
 
 /// A giveaway from a runner site's own list, under `title`.
 fn listed(g: giveaways::Giveaway, title: String) -> Found {
+    let (url, claim_url, licenses) = match g.license_appid {
+        Some(appid) => (
+            format!("https://store.steampowered.com/app/{appid}/"),
+            None,
+            vec![format!("a/{appid}")],
+        ),
+        None => (g.url.clone(), Some(g.url), Vec::new()),
+    };
     Found {
         id: g.id.clone(),
         source: g.source,
         title,
-        url: g.url.clone(),
-        claim_url: Some(g.url),
+        url,
+        claim_url,
         ends: None,
-        licenses: Vec::new(),
+        licenses,
         keys: Vec::new(),
         offer_type: String::new(),
         description: String::new(),
@@ -2264,6 +2272,45 @@ fn listed(g: giveaways::Giveaway, title: String) -> Found {
         dungeonloot_claim: false,
         origin: Origin::Thread(g.id),
     }
+}
+
+fn migrate_givee_promos(
+    state: &mut State,
+    mut event: impl FnMut(&str) -> Result<String>,
+    errors: &mut Vec<String>,
+) -> bool {
+    let before = errors.len();
+    for offer in &mut state.offers {
+        if !offer.licenses.is_empty()
+            || !offer.keys.is_empty()
+            || !matches!(
+                offer.status,
+                Status::Tracking | Status::Failed | Status::NeedsYou | Status::Notified
+            )
+        {
+            continue;
+        }
+        let Some(page) = giveaways::page_of(offer.claim_url.as_deref().unwrap_or(&offer.url))
+            .filter(|page| page.starts_with("https://givee.club/en/event/"))
+        else {
+            continue;
+        };
+        match event(&page) {
+            Ok(body) => {
+                if let Some(appid) = giveaways::givee_license(&body) {
+                    offer.url = format!("https://store.steampowered.com/app/{appid}/");
+                    offer.claim_url = None;
+                    offer.licenses = vec![format!("a/{appid}")];
+                    offer.signin_site = None;
+                    offer.status = Status::Tracking;
+                    offer.detail = HELD_DETAIL.into();
+                    state.held.entry(offer.id.clone()).or_default().licenses = true;
+                }
+            }
+            Err(e) => errors.push(format!("{}: {e:#}", offer.id)),
+        }
+    }
+    errors.len() == before
 }
 
 /// Schema v4: classifies every waiting Alienware Arena giveaway again, since they were listed as
@@ -2606,6 +2653,8 @@ fn main() -> Result<()> {
     let run_now = now();
     prune_route_cache(&mut state.gamerpower_routes, run_now);
     let mut errors = Vec::new();
+    let givee_migrated = state.schema_version >= 7
+        || migrate_givee_promos(&mut state, |url| browser.get(url, None), &mut errors);
     // A store switched off claims nothing; its offers are held (`hold_offer`) until it is on again.
     let mut licenses_left = if settings.stores.steam_licenses {
         limits.max_licenses_per_run
@@ -2843,7 +2892,7 @@ fn main() -> Result<()> {
         Some(Err(e)) => errors.push(format!("CheapShark: {e:#}")),
     }
 
-    let mut incomplete = false;
+    let mut incomplete = !givee_migrated;
 
     if run_now.saturating_sub(state.lists_checked) >= limits.list_interval_hours * 3600 {
         let (list, list_errors) = giveaways::scan(
@@ -3743,6 +3792,61 @@ mod tests {
         );
         o.claim_url = Some(url.into());
         o
+    }
+
+    #[test]
+    fn old_givee_promo_becomes_an_asf_claim_despite_a_stale_runner_row() {
+        let promo = "https://givee.club/en/event/38";
+        let key = "https://givee.club/en/event/1138";
+        let mut state = State {
+            offers: vec![
+                runner_offer("givee:38", promo, Status::NeedsYou),
+                runner_offer("givee:1138", key, Status::NeedsYou),
+            ],
+            ..State::default()
+        };
+        let mut errors = Vec::new();
+        assert!(migrate_givee_promos(
+            &mut state,
+            |url| Ok(if url == promo {
+                r#"<a href="steam://install/1444570">Press this button</a>"#.into()
+            } else {
+                "<button>Get cdkey</button>".into()
+            }),
+            &mut errors,
+        ));
+        let rows = parse_runner_rows(&format!(
+            r#"[{{"url":"{promo}","status":"needs_you","detail":"hCaptcha at Register entry on givee.club"}}]"#
+        ))
+        .unwrap();
+        sort_owner_list(&mut state, &rows);
+        let offer = &state.offers[0];
+        assert_eq!(offer.status, Status::Tracking);
+        assert_eq!(offer.url, "https://store.steampowered.com/app/1444570/");
+        assert!(offer.claim_url.is_none());
+        assert_eq!(state.offers[1].claim_url.as_deref(), Some(key));
+        let mut left = 1;
+        let vault = KeyVault {
+            path: PathBuf::new(),
+            keys: BTreeMap::new(),
+        };
+        claim_held_licenses(
+            &mut state,
+            &vault,
+            &HashSet::new(),
+            &mut left,
+            |wanted, _| {
+                assert_eq!(wanted, ["a/1444570"]);
+                Ok(LicenseClaimOutcome {
+                    granted: true,
+                    retry: false,
+                    owned_any: false,
+                    details: Vec::new(),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(state.offers[0].status, Status::Claimed);
     }
 
     fn merge_results(name: &str, results: &str, asf: &Asf, state: &mut State) {
@@ -5794,6 +5898,7 @@ mod tests {
             title: String::new(),
             url: format!("https://key-hub.eu/giveaway/{n}"),
             appid: None,
+            license_appid: None,
             text: format!(
                 r#"Active giveaways
                 <div class="card"><a href="/giveaway/{n}"><img src="{image}"></a></div>"#

@@ -177,6 +177,7 @@ pub struct Giveaway {
     pub title: String,
     pub url: String,
     pub appid: Option<u64>,
+    pub license_appid: Option<u64>,
     /// What the list says of it, its section heading and its card, for `for_runner`.
     pub text: String,
 }
@@ -320,6 +321,28 @@ static RSS_DESCRIPTION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<description>(.*?)</description>").unwrap());
 
 static STEAM_APP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"steam/apps/(\d+)/").unwrap());
+static GIVEE_INSTALL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\bhref="steam://install/([1-9][0-9]*)""#).unwrap());
+
+pub fn givee_license(body: &str) -> Option<u64> {
+    if body.contains("Get cdkey") || body.contains("Register entry") {
+        return None;
+    }
+    GIVEE_INSTALL.captures(body)?[1].parse().ok()
+}
+
+fn resolve_givee_promo(
+    g: &mut Giveaway,
+    event: impl FnOnce(&str) -> anyhow::Result<String>,
+) -> anyhow::Result<()> {
+    if g.id.starts_with("givee:")
+        && g.text.contains("event-type-icon-giveaway")
+        && plain(&g.text).contains("Promo instant reward")
+    {
+        g.license_appid = givee_license(&event(&g.url)?);
+    }
+    Ok(())
+}
 static RSS_DATE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"<pubDate>\w{3}, (\d{1,2}) (\w{3}) (\d{4}) (\d{2}:\d{2}:\d{2}) \+0000").unwrap()
 });
@@ -355,6 +378,7 @@ fn parse(list: &List, page: &str) -> Vec<Giveaway> {
                     .unwrap_or_default(),
                 url: list.page.replace("{}", &id),
                 appid: STEAM_APP.captures(card).and_then(|c| c[1].parse().ok()),
+                license_appid: None,
                 text: format!("{}\n{card}", list.running.0),
             })
         })
@@ -391,6 +415,7 @@ fn parse_indiedb(xml: &str, now: u64) -> Vec<Giveaway> {
                 title,
                 url,
                 appid: None,
+                license_appid: None,
                 text: RSS_DESCRIPTION
                     .captures(item)
                     .map(|d| title_text(&d[1]))
@@ -428,7 +453,17 @@ pub fn scan(
     let (mut out, mut errors) = (Vec::new(), Vec::new());
     for list in LISTS.iter().filter(|l| sites.get(l.key)) {
         match browser.get(list.url, None) {
-            Ok(page) => out.extend(pick(parse(list, &page), seen, owned, per_site)),
+            Ok(page) => {
+                for mut g in pick(parse(list, &page), seen, owned, per_site) {
+                    if let Err(e) =
+                        resolve_givee_promo(&mut g, |url| browser.get(url, Some(list.url)))
+                    {
+                        errors.push(format!("{}: {e:#}", g.id));
+                        continue;
+                    }
+                    out.push(g);
+                }
+            }
             Err(e) => errors.push(format!("{}: {e:#}", list.source)),
         }
     }
@@ -711,6 +746,7 @@ mod tests {
             title: String::new(),
             url: format!("https://key-hub.eu/giveaway/{n}"),
             appid,
+            license_appid: None,
             text: String::new(),
         };
         let found = || {
@@ -732,5 +768,50 @@ mod tests {
         let got: Vec<Giveaway> = pick(found(), &seen, &owned, 4).collect();
         assert_eq!(ids(&got), ["keyhub:2", "keyhub:4", "keyhub:5", "keyhub:6"]);
         assert_eq!(pick(found(), &seen, &owned, 0).count(), 0);
+    }
+
+    #[test]
+    fn givee_install_promos_are_licenses_but_key_giveaways_and_raffles_are_not() {
+        let html = r#"All active giveaways
+            <a href="/event/38" class="event-card"><i class="event-platform-steam"></i>
+              <i class="event-type-icon-giveaway"></i>Promo <span>instant reward</span></a>
+            <a href="/event/1138" class="event-card"><i class="event-platform-steam"></i>
+              <i class="event-type-icon-giveaway"></i>Promo <span>instant reward</span></a>
+            <a href="/event/1515" class="event-card"><i class="event-platform-steam"></i>
+              <i class="event-type-icon-raffle"></i>Raffle <span>chance to win</span></a>"#;
+        let mut cards = parse(list("givee"), html);
+        for card in &mut cards {
+            resolve_givee_promo(card, |url| match url.rsplit('/').next() {
+                Some("38") => {
+                    Ok(r#"<a href="steam://install/1444570">Press this button</a>"#.into())
+                }
+                Some("1138") => Ok("<button>Get cdkey</button>".into()),
+                _ => panic!("raffles must not be fetched to look for an install button"),
+            })
+            .unwrap();
+        }
+        let routes: Vec<_> = cards
+            .into_iter()
+            .map(|g| {
+                let found = crate::listed(g, "Steam game".into());
+                (found.id, found.licenses, found.claim_url)
+            })
+            .collect();
+        assert_eq!(
+            routes,
+            [
+                ("givee:38".into(), vec!["a/1444570".into()], None),
+                (
+                    "givee:1138".into(),
+                    vec![],
+                    Some("https://givee.club/en/event/1138".into())
+                ),
+                (
+                    "givee:1515".into(),
+                    vec![],
+                    Some("https://givee.club/en/event/1515".into())
+                ),
+            ]
+        );
     }
 }
