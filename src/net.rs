@@ -73,7 +73,7 @@ impl Browser {
         Self::bound_to(HOME)
     }
 
-    fn bound_to(addr: IpAddr) -> Result<Self> {
+    pub(crate) fn bound_to(addr: IpAddr) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;

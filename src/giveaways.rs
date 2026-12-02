@@ -324,22 +324,41 @@ static STEAM_APP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"steam/apps/(\d
 static GIVEE_INSTALL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"\bhref="steam://install/([1-9][0-9]*)""#).unwrap());
 
-pub fn givee_license(body: &str) -> Option<u64> {
+fn givee_license(body: &str) -> Option<u64> {
     if body.contains("Get cdkey") || body.contains("Register entry") {
         return None;
     }
     GIVEE_INSTALL.captures(body)?[1].parse().ok()
 }
 
+fn is_givee_promo(g: &Giveaway) -> bool {
+    g.id.starts_with("givee:")
+        && g.text.contains("event-type-icon-giveaway")
+        && plain(&g.text).contains("Promo instant reward")
+}
+
+pub fn givee_promo_pages(html: &str) -> HashSet<String> {
+    let list = LISTS.iter().find(|list| list.key == "givee").unwrap();
+    parse(list, html)
+        .into_iter()
+        .filter(is_givee_promo)
+        .map(|g| g.url)
+        .collect()
+}
+
+pub fn givee_promo_license(
+    url: &str,
+    event: impl FnOnce(&str) -> anyhow::Result<String>,
+) -> anyhow::Result<Option<u64>> {
+    Ok(givee_license(&event(url)?))
+}
+
 fn resolve_givee_promo(
     g: &mut Giveaway,
     event: impl FnOnce(&str) -> anyhow::Result<String>,
 ) -> anyhow::Result<()> {
-    if g.id.starts_with("givee:")
-        && g.text.contains("event-type-icon-giveaway")
-        && plain(&g.text).contains("Promo instant reward")
-    {
-        g.license_appid = givee_license(&event(&g.url)?);
+    if is_givee_promo(g) {
+        g.license_appid = givee_promo_license(&g.url, event)?;
     }
     Ok(())
 }

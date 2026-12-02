@@ -2276,10 +2276,10 @@ fn listed(g: giveaways::Giveaway, title: String) -> Found {
 
 fn migrate_givee_promos(
     state: &mut State,
-    mut event: impl FnMut(&str) -> Result<String>,
+    mut fetch: impl FnMut(&str) -> Result<String>,
     errors: &mut Vec<String>,
-) -> bool {
-    let before = errors.len();
+) {
+    let mut pages = None;
     for offer in &mut state.offers {
         if !offer.licenses.is_empty()
             || !offer.keys.is_empty()
@@ -2295,22 +2295,55 @@ fn migrate_givee_promos(
         else {
             continue;
         };
-        match event(&page) {
-            Ok(body) => {
-                if let Some(appid) = giveaways::givee_license(&body) {
-                    offer.url = format!("https://store.steampowered.com/app/{appid}/");
-                    offer.claim_url = None;
-                    offer.licenses = vec![format!("a/{appid}")];
-                    offer.signin_site = None;
-                    offer.status = Status::Tracking;
-                    offer.detail = HELD_DETAIL.into();
-                    state.held.entry(offer.id.clone()).or_default().licenses = true;
+        let confirmed = match &pages {
+            Some(pages) => pages,
+            None => match fetch_givee_migration_page(&mut fetch, "https://givee.club/en") {
+                Ok(html) => pages.insert(giveaways::givee_promo_pages(&html)),
+                Err(e) => {
+                    errors.push(format!("Givee.Club: {e:#}"));
+                    return;
                 }
+            },
+        };
+        if !confirmed.contains(&page) {
+            continue;
+        }
+        match giveaways::givee_promo_license(&page, |url| {
+            fetch_givee_migration_page(&mut fetch, url)
+        }) {
+            Ok(Some(appid)) => {
+                offer.url = format!("https://store.steampowered.com/app/{appid}/");
+                offer.claim_url = None;
+                offer.licenses = vec![format!("a/{appid}")];
+                offer.signin_site = None;
+                offer.status = Status::Tracking;
+                offer.detail = HELD_DETAIL.into();
+                state.held.entry(offer.id.clone()).or_default().licenses = true;
             }
+            Ok(None) => {}
             Err(e) => errors.push(format!("{}: {e:#}", offer.id)),
         }
     }
-    errors.len() == before
+}
+
+fn fetch_givee_migration_page(
+    mut fetch: impl FnMut(&str) -> Result<String>,
+    url: &str,
+) -> Result<String> {
+    match fetch(url) {
+        Err(e)
+            if e.downcast_ref::<wreq::Error>().is_some_and(|error| {
+                error.is_timeout()
+                    || error.is_connect()
+                    || error
+                        .status()
+                        .is_some_and(|status| status.is_server_error() || status.as_u16() == 429)
+            }) =>
+        {
+            fetch(url)
+        }
+        result => result,
+    }
 }
 
 /// Schema v4: classifies every waiting Alienware Arena giveaway again, since they were listed as
@@ -2653,8 +2686,9 @@ fn main() -> Result<()> {
     let run_now = now();
     prune_route_cache(&mut state.gamerpower_routes, run_now);
     let mut errors = Vec::new();
-    let givee_migrated = state.schema_version >= 7
-        || migrate_givee_promos(&mut state, |url| browser.get(url, None), &mut errors);
+    if state.schema_version < 7 {
+        migrate_givee_promos(&mut state, |url| browser.get(url, None), &mut errors);
+    }
     // A store switched off claims nothing; its offers are held (`hold_offer`) until it is on again.
     let mut licenses_left = if settings.stores.steam_licenses {
         limits.max_licenses_per_run
@@ -2892,7 +2926,7 @@ fn main() -> Result<()> {
         Some(Err(e)) => errors.push(format!("CheapShark: {e:#}")),
     }
 
-    let mut incomplete = !givee_migrated;
+    let mut incomplete = false;
 
     if run_now.saturating_sub(state.lists_checked) >= limits.list_interval_hours * 3600 {
         let (list, list_errors) = giveaways::scan(
@@ -3806,15 +3840,21 @@ mod tests {
             ..State::default()
         };
         let mut errors = Vec::new();
-        assert!(migrate_givee_promos(
+        migrate_givee_promos(
             &mut state,
-            |url| Ok(if url == promo {
-                r#"<a href="steam://install/1444570">Press this button</a>"#.into()
-            } else {
-                "<button>Get cdkey</button>".into()
-            }),
+            |url| {
+                Ok(if url == promo {
+                    r#"<a href="steam://install/1444570">Press this button</a>"#.into()
+                } else {
+                    assert_eq!(url, "https://givee.club/en");
+                    r#"All active giveaways
+                    <a href="/event/38"><i class="event-platform-steam event-type-icon-giveaway"></i>Promo <span>instant reward</span></a>
+                    <a href="/event/1138"><i class="event-platform-steam event-type-icon-raffle"></i>Raffle <span>chance to win</span></a>"#.into()
+                })
+            },
             &mut errors,
-        ));
+        );
+        assert!(errors.is_empty());
         let rows = parse_runner_rows(&format!(
             r#"[{{"url":"{promo}","status":"needs_you","detail":"hCaptcha at Register entry on givee.club"}}]"#
         ))
@@ -3847,6 +3887,47 @@ mod tests {
         )
         .unwrap();
         assert_eq!(state.offers[0].status, Status::Claimed);
+    }
+
+    #[test]
+    fn givee_migration_does_not_fetch_an_ended_raffle_with_install_prize_text() {
+        let raffle = "https://givee.club/en/event/1515";
+        let mut state = State {
+            offers: vec![runner_offer("givee:1515", raffle, Status::Tracking)],
+            ..State::default()
+        };
+        let mut fetched = Vec::new();
+        migrate_givee_promos(
+            &mut state,
+            |url| {
+                fetched.push(url.to_owned());
+                Ok(if url == raffle {
+                    r#"<a href="steam://install/1444570">Prize</a>"#.into()
+                } else {
+                    "All active giveaways".into()
+                })
+            },
+            &mut Vec::new(),
+        );
+        assert_eq!(fetched, ["https://givee.club/en"]);
+        assert_eq!(state.offers[0].claim_url.as_deref(), Some(raffle));
+        assert!(state.held.is_empty());
+    }
+
+    #[test]
+    fn givee_migration_retries_transient_http_errors_once_but_not_missing_pages() {
+        let (base, requests) = fake_http::serve(|_, target, _| match target {
+            "/gone" => (404, String::new()),
+            _ => (503, String::new()),
+        });
+        let browser = net::Browser::bound_to(std::net::Ipv4Addr::LOCALHOST.into()).unwrap();
+        for path in ["/gone", "/unavailable"] {
+            assert!(
+                fetch_givee_migration_page(|url| browser.get(url, None), &format!("{base}{path}"))
+                    .is_err()
+            );
+        }
+        assert_eq!(requests.lock().unwrap().len(), 3);
     }
 
     fn merge_results(name: &str, results: &str, asf: &Asf, state: &mut State) {
