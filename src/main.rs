@@ -109,9 +109,11 @@ struct State {
     /// Hashes of browser-runner results already applied, so a re-read never overwrites newer state.
     #[serde(default)]
     taskbot_applied: BTreeSet<String>,
-    /// Runner URLs taskbot must visit once more after the schema-8 migration.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    runner_retries: BTreeSet<String>,
+    /// Offer links taskbot must visit once more after the schema-8 migration, as the runner reads
+    /// them from the offer, with when the visit was asked for: only a runner row newer than that
+    /// answers it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    runner_retries: BTreeMap<String, u64>,
     /// Offers a store switch holds (`hold_offer`), by offer id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     held: BTreeMap<String, Held>,
@@ -1966,6 +1968,17 @@ struct TaskbotResult {
     /// The cookie jar whose sign-in the page asked for; a cookie-push of it lets the runner on.
     #[serde(default)]
     signin: Option<String>,
+    /// When the runner wrote the row.
+    #[serde(default)]
+    at: u64,
+}
+
+/// Whether a runner retry is still waiting for the runner's visit to `link`.
+fn retry_pending(retries: &BTreeMap<String, u64>, link: &str) -> Option<u64> {
+    retries
+        .iter()
+        .find(|(url, _)| normalize_url(url) == link)
+        .map(|(_, asked)| *asked)
 }
 
 /// The runner's latest row for each link it has visited, by normalized link.
@@ -2030,6 +2043,11 @@ fn merge_taskbot(
             }
         }
         let link = normalize_url(&r.url);
+        // A row from before the retry was asked for is the outcome being retried.
+        if retry_pending(&state.runner_retries, &link).is_some_and(|asked| r.at < asked) {
+            state.taskbot_applied.insert(mark);
+            continue;
+        }
         let targets: Vec<usize> = state
             .offers
             .iter()
@@ -2083,8 +2101,8 @@ fn merge_taskbot(
                     Vec::new(),
                 ),
             };
+            state.runner_retries.retain(|url, _| normalize_url(url) != link);
             for i in targets {
-                state.runner_retries.remove(&link);
                 let offer = &mut state.offers[i];
                 offer.status = status;
                 offer.detail = detail.clone();
@@ -2106,7 +2124,7 @@ fn merge_taskbot(
 /// enters the Steam game's raffle. "<captcha> on the page" is that step only with no failed
 /// auto-task step after it and no revisit; a captcha before auto-task starts comes with a revisit.
 static LAST_OWNER_STEP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:captcha at Grab key on giveaway\.su|hCaptcha at Register entry on givee\.club|(?:reCAPTCHA|hCaptcha|Cloudflare Turnstile|Arkose|captcha) on the page)$").unwrap()
+    Regex::new(r"^(?:captcha at Grab key on giveaway\.su|hCaptcha at Register entry on givee\.club|(?:reCAPTCHA|hCaptcha|Cloudflare Turnstile|Arkose FunCaptcha|Image CAPTCHA|captcha) on the page)$").unwrap()
 });
 
 /// Whether the offer's current step is the owner's check right before a Steam game, as the runner
@@ -2159,7 +2177,7 @@ fn revisited(o: &Offer, link: &str, row: Option<&TaskbotResult>) -> bool {
 fn sort_owner_list(state: &mut State, runner: &HashMap<String, TaskbotResult>) {
     for o in &mut state.offers {
         let link = normalize_url(o.claim_url.as_deref().unwrap_or(&o.url));
-        if state.runner_retries.contains(&link) {
+        if retry_pending(&state.runner_retries, &link).is_some() {
             continue;
         }
         let row = runner.get(&link);
@@ -2426,7 +2444,8 @@ fn settle_unfinishable_runner_pages(state: &mut State) {
             o.status = status;
             o.detail = why.into();
             o.signin_site = None;
-            state.runner_retries.remove(&normalize_url(link));
+            let link = normalize_url(link);
+            state.runner_retries.retain(|url, _| normalize_url(url) != link);
         }
     }
 }
@@ -2437,10 +2456,13 @@ fn retryable_runner_offer(offer: &Offer) -> bool {
     offer.status == Status::Failed && offer.keys.is_empty() && offer.licenses.is_empty()
 }
 
+/// Gives each failed runner offer still running on its site one more visit, once: only a pass that
+/// read every needed list makes the retries, and that pass completes the migration.
 fn migrate_failed_runner_offers(
     state: &mut State,
     mut fetch: impl FnMut(&str) -> Result<String>,
     errors: &mut Vec<String>,
+    now: u64,
 ) -> bool {
     let needed: BTreeSet<&str> = state
         .offers
@@ -2471,22 +2493,25 @@ fn migrate_failed_runner_offers(
             }
         }
     }
-    retry_failed_runner_offers(state, &running);
+    if complete {
+        retry_failed_runner_offers(state, &running, now);
+    }
     complete
 }
 
-fn retry_failed_runner_offers(state: &mut State, running: &BTreeSet<String>) {
+fn retry_failed_runner_offers(state: &mut State, running: &BTreeSet<String>, now: u64) {
     for offer in state.offers.iter_mut().filter(|o| retryable_runner_offer(o)) {
-        let Some(page) = giveaways::page_of(offer.claim_url.as_deref().unwrap_or(&offer.url)) else {
+        let link = offer.claim_url.as_deref().unwrap_or(&offer.url);
+        let Some(page) = giveaways::page_of(link) else {
             continue;
         };
         if !running.contains(&page) {
             continue;
         }
+        state.runner_retries.insert(link.to_string(), now);
         offer.status = Status::Tracking;
         offer.detail.clear();
         offer.signin_site = None;
-        state.runner_retries.insert(normalize_url(&page));
         state.seen_threads.remove(&offer.id);
         if let Some(thread) = offer.id.strip_prefix("keylol:") {
             state.seen_threads.remove(thread);
@@ -2788,6 +2813,7 @@ fn main() -> Result<()> {
             &mut state,
             |url| browser.get(url, None),
             &mut errors,
+            run_now,
         );
     // A store switched off claims nothing; its offers are held (`hold_offer`) until it is on again.
     let mut licenses_left = if settings.stores.steam_licenses {
@@ -3964,6 +3990,7 @@ mod tests {
                 })
             },
             &mut errors,
+            5_000,
         );
         assert!(complete, "{errors:?}");
         assert!(errors.is_empty());
@@ -3979,10 +4006,10 @@ mod tests {
         );
         assert_eq!(
             state.runner_retries,
-            BTreeSet::from([
-                keyhub.into(),
-                "https://giveaway.su/giveaway/view/2115".into(),
-                givee.into(),
+            BTreeMap::from([
+                (keyhub.into(), 5_000),
+                ("https://giveaway.su/giveaway/view/2115".into(), 5_000),
+                (givee.into(), 5_000),
             ])
         );
         for id in ["keyhub:128", "giveawaysu:2115", "givee:1515"] {
@@ -3998,15 +4025,78 @@ mod tests {
         sort_owner_list(&mut state, &old_rows);
         assert_eq!(state.offers[0].status, Status::Tracking);
 
+        // The row the retry was asked for is older than the ask; it does not settle the offer again.
+        merge_results(
+            "runner-retry-old",
+            &format!(r#"[{{"url":"{keyhub}","status":"failed","detail":"gave up after 6 visits","at":4000}}]"#),
+            &asf_at("http://127.0.0.1:9"),
+            &mut state,
+        );
+        assert_eq!(state.offers[0].status, Status::Tracking);
+        assert!(state.runner_retries.contains_key(keyhub));
+
         merge_results(
             "runner-retry",
-            &format!(r#"[{{"url":"{keyhub}","status":"claimed","detail":"claimed"}}]"#),
+            &format!(r#"[{{"url":"{keyhub}","status":"claimed","detail":"claimed","at":6000}}]"#),
             &asf_at("http://127.0.0.1:9"),
             &mut state,
         );
         assert_eq!(state.offers[0].status, Status::Claimed);
-        assert!(!state.runner_retries.contains(keyhub));
+        assert!(!state.runner_retries.contains_key(keyhub));
         assert_eq!(state.runner_retries.len(), 2);
+    }
+
+    #[test]
+    fn runner_retries_are_made_only_by_the_pass_that_reads_every_list() {
+        let keyhub = "https://key-hub.eu/giveaway/128";
+        let mut state = State {
+            offers: vec![
+                runner_offer("keyhub:128", keyhub, Status::Failed),
+                runner_offer("opquests:411", "https://opquests.com/quests/411", Status::Failed),
+            ],
+            ..State::default()
+        };
+        let keyhub_list = r#"<h2>Active giveaways</h2><div class="card"><a href="/giveaway/128"></a></div><h2>Finished Giveaways</h2>"#;
+        let mut errors = Vec::new();
+        let complete = migrate_failed_runner_offers(
+            &mut state,
+            |url| match url {
+                "https://key-hub.eu/" => Ok(keyhub_list.into()),
+                _ => Ok("<html>Maintenance</html>".into()),
+            },
+            &mut errors,
+            5_000,
+        );
+        assert!(!complete);
+        assert_eq!(state.offers[0].status, Status::Failed);
+        assert!(state.runner_retries.is_empty());
+
+        // OPQuests is read, with no quest the account can take: the migration completes.
+        let complete = migrate_failed_runner_offers(
+            &mut state,
+            |url| match url {
+                "https://key-hub.eu/" => Ok(keyhub_list.into()),
+                _ => Ok(r#"Steam Game Quests<div data-quest-card><a href="https://opquests.com/quests/411"><div class="py-4">Q411</div><div>Required Rank</div><div>Legend</div><div>Available Keys</div><div>0 of 4,313</div></a></div><footer>"#.into()),
+            },
+            &mut errors,
+            6_000,
+        );
+        assert!(complete);
+        assert_eq!(state.offers[0].status, Status::Tracking);
+        assert_eq!(state.offers[1].status, Status::Failed);
+        assert_eq!(state.runner_retries, BTreeMap::from([(keyhub.into(), 6_000)]));
+    }
+
+    #[test]
+    fn every_captcha_the_runner_hands_over_stays_on_the_owner_list() {
+        for detail in [
+            "reCAPTCHA on the page",
+            "Arkose FunCaptcha on the page",
+            "Image CAPTCHA on the page",
+        ] {
+            assert!(LAST_OWNER_STEP.is_match(detail), "{detail}");
+        }
+        assert!(!LAST_OWNER_STEP.is_match("reCAPTCHA on the page; auto-task: Error(603)"));
     }
 
     #[test]
@@ -4030,10 +4120,11 @@ mod tests {
                 })
             },
             &mut errors,
+            5_000,
         );
         assert!(complete, "{errors:?}");
         assert_eq!(state.offers[0].status, Status::Tracking);
-        assert_eq!(state.runner_retries, BTreeSet::from([keyhub.into()]));
+        assert_eq!(state.runner_retries, BTreeMap::from([(keyhub.into(), 5_000)]));
         assert!(!state.seen_threads.contains("999"));
     }
 
@@ -4056,6 +4147,7 @@ mod tests {
                 &mut state,
                 |_| Ok(page.into()),
                 &mut errors,
+                5_000,
             );
             assert!(!complete, "{page}");
             assert_eq!(state.offers[0].status, Status::Failed, "{page}");
