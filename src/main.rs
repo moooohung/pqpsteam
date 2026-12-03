@@ -2118,7 +2118,9 @@ fn merge_taskbot(
                     Vec::new(),
                 ),
             };
-            state.runner_retries.retain(|url, _| runner_key(url) != link);
+            state
+                .runner_retries
+                .retain(|url, _| runner_key(url) != link);
             for i in targets {
                 let offer = &mut state.offers[i];
                 offer.status = status;
@@ -2141,7 +2143,7 @@ fn merge_taskbot(
 /// enters the Steam game's raffle. "<captcha> on the page" is that step only with no failed
 /// auto-task step after it and no revisit; a captcha before auto-task starts comes with a revisit.
 static LAST_OWNER_STEP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:captcha at Grab key on giveaway\.su|hCaptcha at Register entry on givee\.club|(?:reCAPTCHA|hCaptcha|Cloudflare Turnstile|Arkose FunCaptcha|Arkose|Epic Talon|GeeTest|AWS WAF CAPTCHA|DataDome|MTCaptcha|Friendly Captcha|ALTCHA|PerimeterX|Imperva|Kasada|Yandex SmartCaptcha|Tencent Captcha|Alibaba Captcha|Image CAPTCHA|CAPTCHA|captcha|human check) on the page)$").unwrap()
+    Regex::new(r"^(?:captcha at Grab key on giveaway\.su|hCaptcha at Register entry on givee\.club|(?:reCAPTCHA|hCaptcha|Cloudflare(?: Turnstile| check)?|Arkose FunCaptcha|Arkose|Epic Talon|GeeTest|AWS WAF CAPTCHA|DataDome|MTCaptcha|Friendly Captcha|ALTCHA|PerimeterX|Imperva|Kasada|Yandex SmartCaptcha|Tencent Captcha|Alibaba Captcha|Image CAPTCHA|CAPTCHA|captcha|human check) on the page)$").unwrap()
 });
 
 /// Whether the offer's current step is the owner's check right before a Steam game, as the runner
@@ -2322,13 +2324,18 @@ fn runner_key(url: &str) -> String {
 
 /// A giveaway from a runner site's own list, under `title`.
 fn listed(g: giveaways::Giveaway, title: String) -> Found {
-    let (url, claim_url, licenses) = match g.license_appid {
-        Some(appid) => (
+    let (url, claim_url, licenses) = match (g.license_appid, g.appid) {
+        (_, Some(appid)) if g.id.starts_with("keyjoker:") => (
+            format!("https://store.steampowered.com/app/{appid}/"),
+            Some(g.url.clone()),
+            Vec::new(),
+        ),
+        (Some(appid), _) => (
             format!("https://store.steampowered.com/app/{appid}/"),
             None,
             vec![format!("a/{appid}")],
         ),
-        None => (g.url.clone(), Some(g.url), Vec::new()),
+        (None, _) => (g.url.clone(), Some(g.url), Vec::new()),
     };
     Found {
         id: g.id.clone(),
@@ -2496,12 +2503,14 @@ fn settle_unfinishable_runner_pages(state: &mut State) {
             o.detail = why.into();
             o.signin_site = None;
             let link = runner_key(link);
-            state.runner_retries.retain(|url, _| runner_key(url) != link);
+            state
+                .runner_retries
+                .retain(|url, _| runner_key(url) != link);
         }
     }
 }
 
-const RETRY_RUNNER_SITES: [&str; 4] = ["keyhub", "opquests", "giveawaysu", "givee"];
+const RETRY_RUNNER_SITES: [&str; 5] = ["keyhub", "opquests", "giveawaysu", "givee", "gamesforfarm"];
 
 fn retryable_runner_offer(offer: &Offer) -> bool {
     offer.status == Status::Failed && offer.keys.is_empty() && offer.licenses.is_empty()
@@ -2551,7 +2560,11 @@ fn migrate_failed_runner_offers(
 }
 
 fn retry_failed_runner_offers(state: &mut State, running: &BTreeSet<String>, now: u64) {
-    for offer in state.offers.iter_mut().filter(|o| retryable_runner_offer(o)) {
+    for offer in state
+        .offers
+        .iter_mut()
+        .filter(|o| retryable_runner_offer(o))
+    {
         let link = offer.claim_url.as_deref().unwrap_or(&offer.url);
         let Some(page) = giveaways::page_of(link) else {
             continue;
@@ -4011,13 +4024,25 @@ mod tests {
     fn failed_runner_offers_still_running_get_one_fresh_visit() {
         let keyhub = "https://key-hub.eu/giveaway/128";
         let givee = "https://givee.club/en/event/1515";
-        let mut with_key = runner_offer("opquests:411", "https://opquests.com/quests/411", Status::Failed);
+        let mut with_key = runner_offer(
+            "opquests:411",
+            "https://opquests.com/quests/411",
+            Status::Failed,
+        );
         with_key.keys.push("•••••".into());
         let mut state = State {
             offers: vec![
                 runner_offer("keyhub:128", keyhub, Status::Failed),
-                runner_offer("keyhub:13", "https://key-hub.eu/giveaway/13", Status::Failed),
-                runner_offer("giveawaysu:2115", "https://giveaway.su/giveaway/view/2115", Status::Failed),
+                runner_offer(
+                    "keyhub:13",
+                    "https://key-hub.eu/giveaway/13",
+                    Status::Failed,
+                ),
+                runner_offer(
+                    "giveawaysu:2115",
+                    "https://giveaway.su/giveaway/view/2115",
+                    Status::Failed,
+                ),
                 runner_offer("givee:1515", givee, Status::Failed),
                 with_key,
             ],
@@ -4081,7 +4106,9 @@ mod tests {
         // The row the retry was asked for is older than the ask; it does not settle the offer again.
         merge_results(
             "runner-retry-old",
-            &format!(r#"[{{"url":"{keyhub}","status":"failed","detail":"gave up after 6 visits","at":4000}}]"#),
+            &format!(
+                r#"[{{"url":"{keyhub}","status":"failed","detail":"gave up after 6 visits","at":4000}}]"#
+            ),
             &asf_at("http://127.0.0.1:9"),
             &mut state,
         );
@@ -4100,12 +4127,40 @@ mod tests {
     }
 
     #[test]
+    fn still_running_failed_gamesforfarm_offers_get_the_schema_eight_retry() {
+        let page = "https://give.gamesforfarm.com/game?n=209";
+        let mut state = State {
+            offers: vec![runner_offer("gamesforfarm:209", page, Status::Failed)],
+            seen_threads: BTreeSet::from(["gamesforfarm:209".into()]),
+            ..State::default()
+        };
+        let mut errors = Vec::new();
+        let complete = migrate_failed_runner_offers(
+            &mut state,
+            |url| {
+                assert_eq!(url, "https://give.gamesforfarm.com/");
+                Ok(r#"<h2>Active giveaways</h2><div class="razdachi__card"><a class="card-content__title" href="/game?n=209">Puzzles Raccoons</a><img alt="steam"></div><footer>"#.into())
+            },
+            &mut errors,
+            5_000,
+        );
+        assert!(complete, "{errors:?}");
+        assert_eq!(state.offers[0].status, Status::Tracking);
+        assert_eq!(state.runner_retries.get(page), Some(&5_000));
+        assert!(!state.seen_threads.contains("gamesforfarm:209"));
+    }
+
+    #[test]
     fn runner_retries_are_made_only_by_the_pass_that_reads_every_list() {
         let keyhub = "https://key-hub.eu/giveaway/128";
         let mut state = State {
             offers: vec![
                 runner_offer("keyhub:128", keyhub, Status::Failed),
-                runner_offer("opquests:411", "https://opquests.com/quests/411", Status::Failed),
+                runner_offer(
+                    "opquests:411",
+                    "https://opquests.com/quests/411",
+                    Status::Failed,
+                ),
             ],
             ..State::default()
         };
@@ -4127,9 +4182,11 @@ mod tests {
         // OPQuests is read, with no quest the account can take: the migration completes.
         let complete = migrate_failed_runner_offers(
             &mut state,
-            |url| match url {
+            |url| {
+                match url {
                 "https://key-hub.eu/" => Ok(keyhub_list.into()),
                 _ => Ok(r#"Steam Game Quests<div data-quest-card><a href="https://opquests.com/quests/411"><div class="py-4">Q411</div><div>Required Rank</div><div>Legend</div><div>Available Keys</div><div>0 of 4,313</div></a></div><footer>"#.into()),
+            }
             },
             &mut errors,
             6_000,
@@ -4137,7 +4194,10 @@ mod tests {
         assert!(complete);
         assert_eq!(state.offers[0].status, Status::Tracking);
         assert_eq!(state.offers[1].status, Status::Failed);
-        assert_eq!(state.runner_retries, BTreeMap::from([(keyhub.into(), 6_000)]));
+        assert_eq!(
+            state.runner_retries,
+            BTreeMap::from([(keyhub.into(), 6_000)])
+        );
     }
 
     #[test]
@@ -4145,7 +4205,11 @@ mod tests {
         let givee = "https://givee.club/en/event/1515";
         let mut state = State {
             offers: vec![
-                runner_offer("keyhub:13", "https://key-hub.eu/giveaway/13", Status::Failed),
+                runner_offer(
+                    "keyhub:13",
+                    "https://key-hub.eu/giveaway/13",
+                    Status::Failed,
+                ),
                 runner_offer("givee:1515", givee, Status::Failed),
             ],
             ..State::default()
@@ -4165,7 +4229,10 @@ mod tests {
         assert!(complete, "{errors:?}");
         assert_eq!(state.offers[0].status, Status::Failed);
         assert_eq!(state.offers[1].status, Status::Tracking);
-        assert_eq!(state.runner_retries, BTreeMap::from([(givee.into(), 5_000)]));
+        assert_eq!(
+            state.runner_retries,
+            BTreeMap::from([(givee.into(), 5_000)])
+        );
     }
 
     #[test]
@@ -4198,7 +4265,9 @@ mod tests {
         };
         merge_results(
             "retry-key",
-            &format!(r#"[{{"url":"{page}","status":"claimed","key":"Q7RZK-4M2PX-9WBTD","detail":"key","at":4000}}]"#),
+            &format!(
+                r#"[{{"url":"{page}","status":"claimed","key":"Q7RZK-4M2PX-9WBTD","detail":"key","at":4000}}]"#
+            ),
             &fake_asf(Some("OK")),
             &mut state,
         );
@@ -4214,7 +4283,9 @@ mod tests {
         };
         merge_results(
             "retry-same-second",
-            &format!(r#"[{{"url":"{page}","status":"failed","detail":"gave up after 6 visits","at":5000}}]"#),
+            &format!(
+                r#"[{{"url":"{page}","status":"failed","detail":"gave up after 6 visits","at":5000}}]"#
+            ),
             &asf_at("http://127.0.0.1:9"),
             &mut state,
         );
@@ -4274,6 +4345,7 @@ mod tests {
     fn every_captcha_the_runner_hands_over_stays_on_the_owner_list() {
         for detail in [
             "reCAPTCHA on the page",
+            "Cloudflare check on the page",
             "Arkose FunCaptcha on the page",
             "Image CAPTCHA on the page",
             "GeeTest on the page",
@@ -4310,7 +4382,10 @@ mod tests {
         );
         assert!(complete, "{errors:?}");
         assert_eq!(state.offers[0].status, Status::Tracking);
-        assert_eq!(state.runner_retries, BTreeMap::from([(keyhub.into(), 5_000)]));
+        assert_eq!(
+            state.runner_retries,
+            BTreeMap::from([(keyhub.into(), 5_000)])
+        );
         assert!(!state.seen_threads.contains("999"));
     }
 
@@ -4329,12 +4404,8 @@ mod tests {
                 ..State::default()
             };
             let mut errors = Vec::new();
-            let complete = migrate_failed_runner_offers(
-                &mut state,
-                |_| Ok(page.into()),
-                &mut errors,
-                5_000,
-            );
+            let complete =
+                migrate_failed_runner_offers(&mut state, |_| Ok(page.into()), &mut errors, 5_000);
             assert!(!complete, "{page}");
             assert_eq!(state.offers[0].status, Status::Failed, "{page}");
             assert!(state.runner_retries.is_empty(), "{page}");
@@ -4474,10 +4545,26 @@ mod tests {
             (done, state.offers[0].claim_url.clone())
         };
         let kept = Some(promo.to_string());
-        assert_eq!(run("/unavailable", "/gone"), (false, kept.clone()), "list down");
-        assert_eq!(run("/list", "/unavailable"), (false, kept.clone()), "event down");
-        assert_eq!(run("/challenge", "/gone"), (false, kept.clone()), "list challenged");
-        assert_eq!(run("/list", "/challenge"), (false, kept.clone()), "event challenged");
+        assert_eq!(
+            run("/unavailable", "/gone"),
+            (false, kept.clone()),
+            "list down"
+        );
+        assert_eq!(
+            run("/list", "/unavailable"),
+            (false, kept.clone()),
+            "event down"
+        );
+        assert_eq!(
+            run("/challenge", "/gone"),
+            (false, kept.clone()),
+            "list challenged"
+        );
+        assert_eq!(
+            run("/list", "/challenge"),
+            (false, kept.clone()),
+            "event challenged"
+        );
         assert_eq!(run("/list", "/gone"), (true, kept), "event removed");
     }
 
@@ -4748,7 +4835,14 @@ mod tests {
             .collect();
         assert_eq!(
             listed,
-            ["su-key", "givee-entry", "keyhub-key", "gleam-key", "epic", "awa"]
+            [
+                "su-key",
+                "givee-entry",
+                "keyhub-key",
+                "gleam-key",
+                "epic",
+                "awa"
+            ]
         );
         for id in [
             "keyhub-early",
@@ -6541,6 +6635,28 @@ mod tests {
     }
 
     #[test]
+    fn a_keyjoker_listing_keeps_its_steam_identity_and_runner_page() {
+        let f = listed(
+            giveaways::Giveaway {
+                id: "keyjoker:assassin-of-dombardos".into(),
+                source: "KeyJoker",
+                title: "Assassin Of Dombardos".into(),
+                url: "https://www.keyjoker.com/giveaways/assassin-of-dombardos".into(),
+                appid: Some(4546240),
+                license_appid: None,
+                text: "Steam key".into(),
+            },
+            "Assassin Of Dombardos".into(),
+        );
+        assert_eq!(f.url, "https://store.steampowered.com/app/4546240/");
+        assert_eq!(
+            f.claim_url.as_deref(),
+            Some("https://www.keyjoker.com/giveaways/assassin-of-dombardos")
+        );
+        assert!(f.licenses.is_empty(), "the runner, not ASF, earns this key");
+    }
+
+    #[test]
     fn every_runner_page_reaches_the_runner_only_through_the_free_steam_gate() {
         let keyhub_card = |n: u32, image: &str| giveaways::Giveaway {
             id: format!("keyhub:{n}"),
@@ -6727,10 +6843,19 @@ mod tests {
             state.offers[0].status
         };
         let running = "2999-01-01T00:00:00.000Z";
-        assert_eq!(sorted(running, "human check on the page", ""), Status::NeedsYou);
-        assert_eq!(sorted(running, "Epic Talon on the page", ""), Status::NeedsYou);
+        assert_eq!(
+            sorted(running, "human check on the page", ""),
+            Status::NeedsYou
+        );
+        assert_eq!(
+            sorted(running, "Epic Talon on the page", ""),
+            Status::NeedsYou
+        );
         assert_eq!(sorted(running, "checkout captcha", ""), Status::NeedsYou);
-        assert_eq!(sorted(running, "Epic showed a bot check", ""), Status::NeedsYou);
+        assert_eq!(
+            sorted(running, "Epic showed a bot check", ""),
+            Status::NeedsYou
+        );
         assert_eq!(
             sorted("2020-01-01T00:00:00.000Z", "human check on the page", ""),
             Status::Failed
@@ -6769,7 +6894,10 @@ mod tests {
                 {"url":"https://www.key-hub.eu/giveaway/128?ref=keylol","status":"failed","detail":"gave up after 6 visits","at":4000}]"#,
         )
         .unwrap();
-        assert_eq!(rows["https://key-hub.eu/giveaway/128"].status, Status::NeedsYou);
+        assert_eq!(
+            rows["https://key-hub.eu/giveaway/128"].status,
+            Status::NeedsYou
+        );
     }
 
     #[test]
