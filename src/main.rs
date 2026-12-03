@@ -448,7 +448,7 @@ impl DedupKeys {
         Self {
             steam: (licenses.len() == 1).then(|| licenses[0].clone()),
             target: claim_url
-                .map(|c| sites::canonical_external_target(c).unwrap_or_else(|| normalize_url(c)))
+                .map(|c| sites::canonical_external_target(c).unwrap_or_else(|| runner_key(c)))
                 .or_else(|| sites::canonical_external_target(url)),
             title: normalize_offer_title(title),
         }
@@ -1981,13 +1981,18 @@ fn retry_pending(retries: &BTreeMap<String, u64>, link: &str) -> Option<u64> {
         .map(|(_, asked)| *asked)
 }
 
-/// The runner's latest row for each link it has visited, by `runner_key`.
+/// The runner's latest row for each link it has visited, by `runner_key`; of two rows under one
+/// key (an old query link and its listed page), the newer.
 fn parse_runner_rows(raw: &str) -> Result<HashMap<String, TaskbotResult>> {
     let rows: Vec<TaskbotResult> = serde_json::from_str(raw)?;
-    Ok(rows
-        .into_iter()
-        .map(|r| (runner_key(&r.url), r))
-        .collect())
+    let mut latest: HashMap<String, TaskbotResult> = HashMap::new();
+    for r in rows {
+        let key = runner_key(&r.url);
+        if latest.get(&key).is_none_or(|old| old.at <= r.at) {
+            latest.insert(key, r);
+        }
+    }
+    Ok(latest)
 }
 
 /// None while the runner has written no results file.
@@ -2140,8 +2145,16 @@ fn owner_step(o: &Offer, row: Option<&TaskbotResult>) -> bool {
     if sites::is_awa_giveaway(link) {
         return row.is_some_and(|r| step(r) && r.detail == sites::AWA_GIVEAWAY_DETAIL);
     }
+    // The owner finishes a free Epic order the browser runner stopped at a human check.
+    if epic_store_page(link) {
+        return row.is_some_and(|r| step(r) && r.signin.is_none());
+    }
     giveaways::is_key_giveaway(link)
         && row.is_some_and(|r| step(r) && LAST_OWNER_STEP.is_match(&r.detail))
+}
+
+fn epic_store_page(link: &str) -> bool {
+    link.starts_with("https://store.epicgames.com/") && link.contains("p/")
 }
 
 /// Pages taskbot visits on its timer, as its `site` names them.
@@ -2150,7 +2163,7 @@ fn runner_visits(o: &Offer, link: &str) -> bool {
         || giveaways::is_key_giveaway(link)
         || sites::is_awa_giveaway(link)
         || o.id.starts_with("awa:vault:")
-        || link.starts_with("https://store.epicgames.com/") && link.contains("p/")
+        || epic_store_page(link)
         || link
             .strip_prefix("https://assetstore.unity.com/packages/")
             .is_some_and(|p| !p.is_empty())
@@ -2540,7 +2553,7 @@ fn queue_runner_pages(state: &mut State, found: Vec<Found>, sites: &settings::Si
     let mut linked: HashSet<String> = state
         .offers
         .iter()
-        .map(|o| normalize_url(o.claim_url.as_deref().unwrap_or(&o.url)))
+        .map(|o| runner_key(o.claim_url.as_deref().unwrap_or(&o.url)))
         .collect();
     let mut out = Vec::new();
     for mut f in found {
@@ -2571,7 +2584,7 @@ fn queue_runner_pages(state: &mut State, found: Vec<Found>, sites: &settings::Si
                     f.pre_status = Some((status, why.into()));
                 }
             }
-            Ok(()) if !linked.insert(normalize_url(&page)) => {
+            Ok(()) if !linked.insert(runner_key(&page)) => {
                 println!("{}: {page} already listed", f.id);
                 state.seen_threads.insert(match f.origin {
                     Origin::Thread(read) | Origin::Post(read) => read,
@@ -4661,7 +4674,7 @@ mod tests {
                 "epic",
                 "https://store.epicgames.com/en-US/p/some-game",
                 "Epic Talon on the page",
-                true,
+                false,
             ),
             (
                 "awa",
@@ -4706,7 +4719,7 @@ mod tests {
             .collect();
         assert_eq!(
             listed,
-            ["su-key", "givee-entry", "keyhub-key", "gleam-key", "awa"]
+            ["su-key", "givee-entry", "keyhub-key", "gleam-key", "epic", "awa"]
         );
         for id in [
             "keyhub-early",
@@ -4714,7 +4727,6 @@ mod tests {
             "su-tasks",
             "cloudflare",
             "humble",
-            "epic",
             "awa-unseen",
             "signin:epic",
             "fanatical:x",
@@ -6642,6 +6654,35 @@ mod tests {
         for read in ["indiedb:hellward-pilgrimage", "gamerpower:9", "kh1"] {
             assert!(state.seen_threads.contains(read), "{read}");
         }
+    }
+
+    #[test]
+    fn a_runner_page_already_listed_under_a_www_or_query_link_is_not_queued_again() {
+        let mut state = State {
+            offers: vec![runner_offer(
+                "keylol:9",
+                "https://www.key-hub.eu/giveaway/1?ref=keylol",
+                Status::NeedsYou,
+            )],
+            ..State::default()
+        };
+        let run = vec![found(
+            "keyhub:1",
+            "https://key-hub.eu/giveaway/1",
+            Origin::Post("kh1".into()),
+        )];
+        assert!(queue_runner_pages(&mut state, run, &all_sites()).is_empty());
+        assert!(state.seen_threads.contains("kh1"));
+    }
+
+    #[test]
+    fn of_two_runner_rows_for_one_page_the_newer_one_counts() {
+        let rows = parse_runner_rows(
+            r#"[{"url":"https://key-hub.eu/giveaway/128","status":"needs_you","detail":"reCAPTCHA on the page","at":6000},
+                {"url":"https://www.key-hub.eu/giveaway/128?ref=keylol","status":"failed","detail":"gave up after 6 visits","at":4000}]"#,
+        )
+        .unwrap();
+        assert_eq!(rows["https://key-hub.eu/giveaway/128"].status, Status::NeedsYou);
     }
 
     #[test]
