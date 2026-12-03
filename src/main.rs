@@ -2043,8 +2043,11 @@ fn merge_taskbot(
             }
         }
         let link = normalize_url(&r.url);
-        // A row from before the retry was asked for is the outcome being retried.
-        if retry_pending(&state.runner_retries, &link).is_some_and(|asked| r.at < asked) {
+        // A keyless row no newer than the retry's ask is the outcome being retried; a key is
+        // always redeemed.
+        if r.key.is_none()
+            && retry_pending(&state.runner_retries, &link).is_some_and(|asked| r.at <= asked)
+        {
             state.taskbot_applied.insert(mark);
             continue;
         }
@@ -2124,7 +2127,7 @@ fn merge_taskbot(
 /// enters the Steam game's raffle. "<captcha> on the page" is that step only with no failed
 /// auto-task step after it and no revisit; a captcha before auto-task starts comes with a revisit.
 static LAST_OWNER_STEP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:captcha at Grab key on giveaway\.su|hCaptcha at Register entry on givee\.club|(?:reCAPTCHA|hCaptcha|Cloudflare Turnstile|Arkose FunCaptcha|Image CAPTCHA|captcha) on the page)$").unwrap()
+    Regex::new(r"^(?:captcha at Grab key on giveaway\.su|hCaptcha at Register entry on givee\.club|(?:reCAPTCHA|hCaptcha|Cloudflare Turnstile|Arkose FunCaptcha|Arkose|Epic Talon|GeeTest|AWS WAF CAPTCHA|DataDome|MTCaptcha|Friendly Captcha|ALTCHA|PerimeterX|Imperva|Kasada|Yandex SmartCaptcha|Tencent Captcha|Alibaba Captcha|Image CAPTCHA|CAPTCHA|captcha) on the page)$").unwrap()
 });
 
 /// Whether the offer's current step is the owner's check right before a Steam game, as the runner
@@ -2258,11 +2261,17 @@ fn downgrade_state(raw: &str) -> Result<String> {
     Ok(serde_json::to_string_pretty(&state)?)
 }
 
-/// A link as the runner and the state may both write it: no fragment, no trailing slash.
+/// A link as the runner and the state may both write it: no fragment, no trailing slash, and a
+/// SweepWidget giveaway under its `/view/` form, as the runner records it.
 fn normalize_url(url: &str) -> String {
     match reqwest::Url::parse(url.trim()) {
         Ok(mut u) => {
             u.set_fragment(None);
+            if u.host_str() == Some("sweepwidget.com")
+                && let Some(id) = u.path().strip_prefix("/c/").map(str::to_string)
+            {
+                u.set_path(&format!("/view/{id}"));
+            }
             u.as_str().trim_end_matches('/').to_string()
         }
         Err(_) => url.trim().trim_end_matches('/').to_string(),
@@ -2508,7 +2517,9 @@ fn retry_failed_runner_offers(state: &mut State, running: &BTreeSet<String>, now
         if !running.contains(&page) {
             continue;
         }
-        state.runner_retries.insert(link.to_string(), now);
+        // The runner works on the list's own page form (no `www.`, no query).
+        offer.claim_url = Some(page.clone());
+        state.runner_retries.insert(page, now);
         offer.status = Status::Tracking;
         offer.detail.clear();
         offer.signin_site = None;
@@ -4088,11 +4099,108 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_running_list_does_not_hold_back_the_other_sites_retries() {
+        let givee = "https://givee.club/en/event/1515";
+        let mut state = State {
+            offers: vec![
+                runner_offer("keyhub:13", "https://key-hub.eu/giveaway/13", Status::Failed),
+                runner_offer("givee:1515", givee, Status::Failed),
+            ],
+            ..State::default()
+        };
+        let mut errors = Vec::new();
+        let complete = migrate_failed_runner_offers(
+            &mut state,
+            |url| {
+                Ok(match url {
+                    "https://key-hub.eu/" => "<h2>Active giveaways</h2><h2>Finished Giveaways</h2>".into(),
+                    _ => r#"All active giveaways<a href="/event/1515" class="event-card"><i class="event-platform-steam"></i><div class="vertical-align-middle">Cinema Tycoon</div></a><footer>"#.into(),
+                })
+            },
+            &mut errors,
+            5_000,
+        );
+        assert!(complete, "{errors:?}");
+        assert_eq!(state.offers[0].status, Status::Failed);
+        assert_eq!(state.offers[1].status, Status::Tracking);
+        assert_eq!(state.runner_retries, BTreeMap::from([(givee.into(), 5_000)]));
+    }
+
+    #[test]
+    fn a_retried_www_link_is_asked_in_the_form_the_runner_visits() {
+        let mut state = State {
+            offers: vec![runner_offer(
+                "keylol:7",
+                "https://www.key-hub.eu/giveaway/128?ref=keylol",
+                Status::Failed,
+            )],
+            ..State::default()
+        };
+        retry_failed_runner_offers(
+            &mut state,
+            &BTreeSet::from(["https://key-hub.eu/giveaway/128".to_string()]),
+            5_000,
+        );
+        let page = "https://key-hub.eu/giveaway/128";
+        assert_eq!(state.offers[0].claim_url.as_deref(), Some(page));
+        assert_eq!(state.runner_retries, BTreeMap::from([(page.into(), 5_000)]));
+    }
+
+    #[test]
+    fn a_runner_key_written_before_the_retry_ask_is_still_redeemed() {
+        let page = "https://key-hub.eu/giveaway/128";
+        let mut state = State {
+            offers: vec![runner_offer("keyhub:128", page, Status::Tracking)],
+            runner_retries: BTreeMap::from([(page.into(), 5_000)]),
+            ..State::default()
+        };
+        merge_results(
+            "retry-key",
+            &format!(r#"[{{"url":"{page}","status":"claimed","key":"Q7RZK-4M2PX-9WBTD","detail":"key","at":4000}}]"#),
+            &fake_asf(Some("OK")),
+            &mut state,
+        );
+        assert_eq!(state.offers[0].status, Status::Claimed);
+        assert!(state.tried_keys.contains(&key_id("Q7RZK-4M2PX-9WBTD")));
+        assert!(state.runner_retries.is_empty());
+
+        // A keyless row from the ask's own second is the one being retried.
+        let mut state = State {
+            offers: vec![runner_offer("keyhub:128", page, Status::Tracking)],
+            runner_retries: BTreeMap::from([(page.into(), 5_000)]),
+            ..State::default()
+        };
+        merge_results(
+            "retry-same-second",
+            &format!(r#"[{{"url":"{page}","status":"failed","detail":"gave up after 6 visits","at":5000}}]"#),
+            &asf_at("http://127.0.0.1:9"),
+            &mut state,
+        );
+        assert_eq!(state.offers[0].status, Status::Tracking);
+        assert!(state.runner_retries.contains_key(page));
+    }
+
+    #[test]
+    fn a_sweepwidget_c_link_takes_the_runners_view_row() {
+        assert_eq!(
+            normalize_url("https://sweepwidget.com/c/12345"),
+            normalize_url("https://sweepwidget.com/view/12345")
+        );
+        assert_ne!(
+            normalize_url("https://sweepwidget.com/c/12345"),
+            normalize_url("https://sweepwidget.com/view/12346")
+        );
+    }
+
+    #[test]
     fn every_captcha_the_runner_hands_over_stays_on_the_owner_list() {
         for detail in [
             "reCAPTCHA on the page",
             "Arkose FunCaptcha on the page",
             "Image CAPTCHA on the page",
+            "GeeTest on the page",
+            "CAPTCHA on the page",
+            "AWS WAF CAPTCHA on the page",
         ] {
             assert!(LAST_OWNER_STEP.is_match(detail), "{detail}");
         }
@@ -4132,7 +4240,7 @@ mod tests {
     fn runner_retry_migration_stays_open_on_an_unparsed_list() {
         for page in [
             "<html><body>Maintenance</body></html>",
-            "<h2>Active giveaways</h2><h2>Finished Giveaways</h2>",
+            "<h2>Active giveaways</h2><div class=\"card\"><a href=\"/giveaway/128\"></a></div>",
         ] {
             let mut state = State {
                 offers: vec![runner_offer(

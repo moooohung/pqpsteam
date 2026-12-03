@@ -305,15 +305,13 @@ pub fn list_key(page: &str) -> Option<&'static str> {
         .map(|list| list.key)
 }
 
-/// The giveaways the list `key` shows as running, or none when the page is no such list: its
-/// running section is missing or holds no giveaway card at all. A list whose cards all fail its
-/// filter (OPQuests' rank and keys) is read and runs none.
+/// The giveaways the list `key` shows as running, or none when the page is no such list: it lacks
+/// the running section's start or end marker. An empty section, or one whose cards all fail the
+/// list's filter (OPQuests' rank and keys), is read and runs none.
 pub fn running_urls(key: &str, page: &str) -> Option<BTreeSet<String>> {
     let list = LISTS.iter().find(|list| list.key == key)?;
-    let running = crate::between(page, list.running.0, list.running.1);
-    if !list.card.split(running).skip(1).any(|card| list.id.is_match(card)) {
-        return None;
-    }
+    let start = page.find(list.running.0)?;
+    page[start..].find(list.running.1)?;
     Some(parse(list, page).into_iter().map(|g| g.url).collect())
 }
 
