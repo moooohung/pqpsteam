@@ -2164,12 +2164,18 @@ fn owner_step(o: &Offer, row: Option<&TaskbotResult>) -> bool {
             .is_none_or(|ends| now() < ends);
         return running
             && row.is_some_and(|r| {
-                step(r) && r.signin.is_none() && LAST_OWNER_STEP.is_match(&r.detail)
+                step(r)
+                    && r.signin.is_none()
+                    && (EPIC_OWNER_STEPS.contains(&r.detail.as_str())
+                        || LAST_OWNER_STEP.is_match(&r.detail))
             });
     }
     giveaways::is_key_giveaway(link)
         && row.is_some_and(|r| step(r) && LAST_OWNER_STEP.is_match(&r.detail))
 }
+
+/// The bridge's own words for an Epic order stopped at a check only a person passes.
+const EPIC_OWNER_STEPS: [&str; 2] = ["checkout captcha", "Epic showed a bot check"];
 
 fn epic_store_page(link: &str) -> bool {
     link.starts_with("https://store.epicgames.com/") && link.contains("p/")
@@ -6723,6 +6729,8 @@ mod tests {
         let running = "2999-01-01T00:00:00.000Z";
         assert_eq!(sorted(running, "human check on the page", ""), Status::NeedsYou);
         assert_eq!(sorted(running, "Epic Talon on the page", ""), Status::NeedsYou);
+        assert_eq!(sorted(running, "checkout captcha", ""), Status::NeedsYou);
+        assert_eq!(sorted(running, "Epic showed a bot check", ""), Status::NeedsYou);
         assert_eq!(
             sorted("2020-01-01T00:00:00.000Z", "human check on the page", ""),
             Status::Failed
