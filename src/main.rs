@@ -2025,6 +2025,14 @@ fn merge_taskbot(
     let results: Vec<serde_json::Value> =
         serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
     let marks: Vec<String> = results.iter().map(|r| key_id(&r.to_string())).collect();
+    let mut newest: HashMap<String, u64> = HashMap::new();
+    for r in &results {
+        let at = r["at"].as_u64().unwrap_or(0);
+        let last = newest
+            .entry(runner_key(r["url"].as_str().unwrap_or_default()))
+            .or_insert(at);
+        *last = (*last).max(at);
+    }
     // The runner rewrites the whole file; marks of results gone from it are dropped.
     state.taskbot_applied.retain(|m| marks.contains(m));
     for (raw, mark) in results.into_iter().zip(marks) {
@@ -2048,10 +2056,11 @@ fn merge_taskbot(
             }
         }
         let link = runner_key(&r.url);
-        // A keyless row no newer than the retry's ask is the outcome being retried; a key is
-        // always redeemed.
+        // A keyless row older than another row for its page (an old query link beside the listed
+        // page), or no newer than the retry's ask, is outdated; a key is always redeemed.
         if r.key.is_none()
-            && retry_pending(&state.runner_retries, &link).is_some_and(|asked| r.at <= asked)
+            && (newest.get(&link).is_some_and(|last| r.at < *last)
+                || retry_pending(&state.runner_retries, &link).is_some_and(|asked| r.at <= asked))
         {
             state.taskbot_applied.insert(mark);
             continue;
@@ -2132,7 +2141,7 @@ fn merge_taskbot(
 /// enters the Steam game's raffle. "<captcha> on the page" is that step only with no failed
 /// auto-task step after it and no revisit; a captcha before auto-task starts comes with a revisit.
 static LAST_OWNER_STEP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:captcha at Grab key on giveaway\.su|hCaptcha at Register entry on givee\.club|(?:reCAPTCHA|hCaptcha|Cloudflare Turnstile|Arkose FunCaptcha|Arkose|Epic Talon|GeeTest|AWS WAF CAPTCHA|DataDome|MTCaptcha|Friendly Captcha|ALTCHA|PerimeterX|Imperva|Kasada|Yandex SmartCaptcha|Tencent Captcha|Alibaba Captcha|Image CAPTCHA|CAPTCHA|captcha) on the page)$").unwrap()
+    Regex::new(r"^(?:captcha at Grab key on giveaway\.su|hCaptcha at Register entry on givee\.club|(?:reCAPTCHA|hCaptcha|Cloudflare Turnstile|Arkose FunCaptcha|Arkose|Epic Talon|GeeTest|AWS WAF CAPTCHA|DataDome|MTCaptcha|Friendly Captcha|ALTCHA|PerimeterX|Imperva|Kasada|Yandex SmartCaptcha|Tencent Captcha|Alibaba Captcha|Image CAPTCHA|CAPTCHA|captcha|human check) on the page)$").unwrap()
 });
 
 /// Whether the offer's current step is the owner's check right before a Steam game, as the runner
@@ -2145,9 +2154,18 @@ fn owner_step(o: &Offer, row: Option<&TaskbotResult>) -> bool {
     if sites::is_awa_giveaway(link) {
         return row.is_some_and(|r| step(r) && r.detail == sites::AWA_GIVEAWAY_DETAIL);
     }
-    // The owner finishes a free Epic order the browser runner stopped at a human check.
+    // The owner finishes a free Epic order the browser runner stopped at a human check, while the
+    // giveaway runs.
     if epic_store_page(link) {
-        return row.is_some_and(|r| step(r) && r.signin.is_none());
+        let running = o
+            .ends
+            .as_deref()
+            .and_then(sites::parse_iso_utc)
+            .is_none_or(|ends| now() < ends);
+        return running
+            && row.is_some_and(|r| {
+                step(r) && r.signin.is_none() && LAST_OWNER_STEP.is_match(&r.detail)
+            });
     }
     giveaways::is_key_giveaway(link)
         && row.is_some_and(|r| step(r) && LAST_OWNER_STEP.is_match(&r.detail))
@@ -2199,7 +2217,12 @@ fn sort_owner_list(state: &mut State, runner: &HashMap<String, TaskbotResult>) {
         let row = runner.get(&link);
         let retrying = o.status == Status::Failed
             && row.is_some_and(|r| r.status == Status::Failed && r.retry_at.is_some());
+        // An Epic order closed before such stops reached the owner comes back while it runs.
+        let epic_stop = o.status == Status::Failed
+            && epic_store_page(o.claim_url.as_deref().unwrap_or(&o.url))
+            && owner_step(o, row);
         if !(retrying
+            || epic_stop
             || matches!(
                 o.status,
                 Status::NeedsYou | Status::Notified | Status::Tracking
@@ -2214,7 +2237,7 @@ fn sort_owner_list(state: &mut State, runner: &HashMap<String, TaskbotResult>) {
             continue;
         }
         let status = if owner_step(o, row) {
-            if o.status == Status::Tracking {
+            if matches!(o.status, Status::Tracking | Status::Failed) {
                 Status::NeedsYou
             } else {
                 o.status
@@ -6673,6 +6696,62 @@ mod tests {
         )];
         assert!(queue_runner_pages(&mut state, run, &all_sites()).is_empty());
         assert!(state.seen_threads.contains("kh1"));
+    }
+
+    #[test]
+    fn an_epic_order_stopped_at_a_human_check_waits_on_the_owner_while_it_runs() {
+        let page = "https://store.epicgames.com/p/strange-antiquities-e37660";
+        let epic = |ends: &str| {
+            let mut o = runner_offer("epic:strange-antiquities-e37660", page, Status::Failed);
+            o.ends = Some(ends.into());
+            o
+        };
+        let row = |detail: &str, signin: &str| {
+            parse_runner_rows(&format!(
+                r#"[{{"url":"{page}","status":"needs_you","detail":"{detail}","at":4000{signin}}}]"#
+            ))
+            .unwrap()
+        };
+        let sorted = |ends: &str, detail: &str, signin: &str| {
+            let mut state = State {
+                offers: vec![epic(ends)],
+                ..State::default()
+            };
+            sort_owner_list(&mut state, &row(detail, signin));
+            state.offers[0].status
+        };
+        let running = "2999-01-01T00:00:00.000Z";
+        assert_eq!(sorted(running, "human check on the page", ""), Status::NeedsYou);
+        assert_eq!(sorted(running, "Epic Talon on the page", ""), Status::NeedsYou);
+        assert_eq!(
+            sorted("2020-01-01T00:00:00.000Z", "human check on the page", ""),
+            Status::Failed
+        );
+        assert_eq!(
+            sorted(running, "gave up after 6 visits: tasks open", ""),
+            Status::Failed
+        );
+        assert_eq!(
+            sorted(running, "sign in", r#","signin":"epicgames""#),
+            Status::Failed
+        );
+    }
+
+    #[test]
+    fn an_old_query_row_later_in_the_file_does_not_undo_the_newer_page_row() {
+        let page = "https://key-hub.eu/giveaway/128";
+        let mut state = State {
+            offers: vec![runner_offer("keyhub:128", page, Status::Tracking)],
+            ..State::default()
+        };
+        merge_results(
+            "alias-order",
+            r#"[{"url":"https://key-hub.eu/giveaway/128","status":"needs_you","detail":"reCAPTCHA on the page","at":6000},
+                {"url":"https://www.key-hub.eu/giveaway/128?ref=keylol","status":"failed","detail":"gave up after 6 visits","at":4000}]"#,
+            &asf_at("http://127.0.0.1:9"),
+            &mut state,
+        );
+        assert_eq!(state.offers[0].status, Status::NeedsYou);
     }
 
     #[test]
