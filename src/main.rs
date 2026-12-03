@@ -1977,16 +1977,16 @@ struct TaskbotResult {
 fn retry_pending(retries: &BTreeMap<String, u64>, link: &str) -> Option<u64> {
     retries
         .iter()
-        .find(|(url, _)| normalize_url(url) == link)
+        .find(|(url, _)| runner_key(url) == link)
         .map(|(_, asked)| *asked)
 }
 
-/// The runner's latest row for each link it has visited, by normalized link.
+/// The runner's latest row for each link it has visited, by `runner_key`.
 fn parse_runner_rows(raw: &str) -> Result<HashMap<String, TaskbotResult>> {
     let rows: Vec<TaskbotResult> = serde_json::from_str(raw)?;
     Ok(rows
         .into_iter()
-        .map(|r| (normalize_url(&r.url), r))
+        .map(|r| (runner_key(&r.url), r))
         .collect())
 }
 
@@ -2042,7 +2042,7 @@ fn merge_taskbot(
                 ));
             }
         }
-        let link = normalize_url(&r.url);
+        let link = runner_key(&r.url);
         // A keyless row no newer than the retry's ask is the outcome being retried; a key is
         // always redeemed.
         if r.key.is_none()
@@ -2063,8 +2063,8 @@ fn merge_taskbot(
                         | Status::Tracking
                         | Status::Failed
                         | Status::Entered
-                ) && (o.claim_url.as_deref().map(normalize_url).as_ref() == Some(&link)
-                    || normalize_url(&o.url) == link)
+                ) && (o.claim_url.as_deref().map(runner_key).as_ref() == Some(&link)
+                    || runner_key(&o.url) == link)
             })
             .map(|(i, _)| i)
             .collect();
@@ -2104,7 +2104,7 @@ fn merge_taskbot(
                     Vec::new(),
                 ),
             };
-            state.runner_retries.retain(|url, _| normalize_url(url) != link);
+            state.runner_retries.retain(|url, _| runner_key(url) != link);
             for i in targets {
                 let offer = &mut state.offers[i];
                 offer.status = status;
@@ -2179,7 +2179,7 @@ fn revisited(o: &Offer, link: &str, row: Option<&TaskbotResult>) -> bool {
 /// the owner's check lists a tracked offer again. Offers holding a key are left to redemption.
 fn sort_owner_list(state: &mut State, runner: &HashMap<String, TaskbotResult>) {
     for o in &mut state.offers {
-        let link = normalize_url(o.claim_url.as_deref().unwrap_or(&o.url));
+        let link = runner_key(o.claim_url.as_deref().unwrap_or(&o.url));
         if retry_pending(&state.runner_retries, &link).is_some() {
             continue;
         }
@@ -2261,21 +2261,21 @@ fn downgrade_state(raw: &str) -> Result<String> {
     Ok(serde_json::to_string_pretty(&state)?)
 }
 
-/// A link as the runner and the state may both write it: no fragment, no trailing slash, and a
-/// SweepWidget giveaway under its `/view/` form, as the runner records it.
+/// A link as the runner and the state may both write it: no fragment, no trailing slash.
 fn normalize_url(url: &str) -> String {
     match reqwest::Url::parse(url.trim()) {
         Ok(mut u) => {
             u.set_fragment(None);
-            if u.host_str() == Some("sweepwidget.com")
-                && let Some(id) = u.path().strip_prefix("/c/").map(str::to_string)
-            {
-                u.set_path(&format!("/view/{id}"));
-            }
             u.as_str().trim_end_matches('/').to_string()
         }
         Err(_) => url.trim().trim_end_matches('/').to_string(),
     }
+}
+
+/// The key a runner row and an offer share: a runner giveaway page in its listed form (no `www.`,
+/// no query, SweepWidget's `/c/` as `/view/`), any other link normalized.
+fn runner_key(url: &str) -> String {
+    giveaways::page_of(url).map_or_else(|| normalize_url(url), |page| normalize_url(&page))
 }
 
 /// A giveaway from a runner site's own list, under `title`.
@@ -2453,8 +2453,8 @@ fn settle_unfinishable_runner_pages(state: &mut State) {
             o.status = status;
             o.detail = why.into();
             o.signin_site = None;
-            let link = normalize_url(link);
-            state.runner_retries.retain(|url, _| normalize_url(url) != link);
+            let link = runner_key(link);
+            state.runner_retries.retain(|url, _| runner_key(url) != link);
         }
     }
 }
@@ -4181,15 +4181,51 @@ mod tests {
     }
 
     #[test]
-    fn a_sweepwidget_c_link_takes_the_runners_view_row() {
-        assert_eq!(
-            normalize_url("https://sweepwidget.com/c/12345"),
-            normalize_url("https://sweepwidget.com/view/12345")
+    fn a_sweepwidget_c_link_with_a_query_takes_the_runners_view_row() {
+        let mut state = State {
+            offers: vec![runner_offer(
+                "keylol:5",
+                "https://sweepwidget.com/c/98765-abc12?ref=keylol",
+                Status::NeedsYou,
+            )],
+            ..State::default()
+        };
+        merge_results(
+            "sweepwidget-alias",
+            r#"[{"url":"https://sweepwidget.com/view/98765-abc12","status":"claimed","key":"Q7RZK-4M2PX-9WBTD","detail":"key","at":4000}]"#,
+            &fake_asf(Some("OK")),
+            &mut state,
         );
+        assert_eq!(state.offers[0].status, Status::Claimed);
         assert_ne!(
-            normalize_url("https://sweepwidget.com/c/12345"),
-            normalize_url("https://sweepwidget.com/view/12346")
+            runner_key("https://sweepwidget.com/c/98765-abc12"),
+            runner_key("https://sweepwidget.com/view/98765-abc13")
         );
+    }
+
+    #[test]
+    fn a_key_written_under_the_old_query_link_reaches_the_retried_offer() {
+        let mut state = State {
+            offers: vec![runner_offer(
+                "keylol:7",
+                "https://www.key-hub.eu/giveaway/128?ref=keylol",
+                Status::Failed,
+            )],
+            ..State::default()
+        };
+        retry_failed_runner_offers(
+            &mut state,
+            &BTreeSet::from(["https://key-hub.eu/giveaway/128".to_string()]),
+            5_000,
+        );
+        merge_results(
+            "retry-old-link-key",
+            r#"[{"url":"https://www.key-hub.eu/giveaway/128?ref=keylol","status":"claimed","key":"Q7RZK-4M2PX-9WBTD","detail":"key","at":4000}]"#,
+            &fake_asf(Some("OK")),
+            &mut state,
+        );
+        assert_eq!(state.offers[0].status, Status::Claimed);
+        assert!(state.tried_keys.contains(&key_id("Q7RZK-4M2PX-9WBTD")));
     }
 
     #[test]
