@@ -102,28 +102,39 @@ pub fn is_runner_page(url: &str) -> bool {
 }
 
 /// Sites auto-task runs on whose pages come only from posts, as no site list here reads them.
-const POSTED_AUTO_TASK_SITES: [&str; 2] = ["https://gleam.io/", "https://freeanywhere.net/"];
+const POSTED_AUTO_TASK_SITES: [&str; 1] = ["https://gleam.io/"];
 
 /// A page where auto-task's tasks lead to a key: a runner page but a Humble store product, which
-/// the runner claims into the Humble library, or a posted Gleam or FreeAnyWhere page.
+/// the runner claims into the Humble library, or a posted Gleam page.
 pub fn is_key_giveaway(url: &str) -> bool {
-    page_of(url).is_some_and(|page| !page.starts_with(HUMBLE_STORE))
-        || POSTED_AUTO_TASK_SITES
-            .iter()
-            .any(|site| url.starts_with(site))
+    unfinishable(url).is_none()
+        && (page_of(url).is_some_and(|page| !page.starts_with(HUMBLE_STORE))
+            || POSTED_AUTO_TASK_SITES.iter().any(|site| url.starts_with(site)))
 }
 
 const HUMBLE_STORE: &str = "https://www.humblebundle.com/store/";
 const GAMESFORFARM: &str = "https://give.gamesforfarm.com/game?n=";
+const FREERU: &str = "https://freeru.cc/en/games/giveaways/games/";
+const FREEANYWHERE: &str = "https://freeanywhere.net/";
 
-/// The runner pages no runner can finish, with the status and the reason to record. On GamesForFarm
-/// auto-task does not run, and the site's own extension only checks tasks a person did (tried on a
-/// copy of the runner profile, 2026-11-30).
-pub fn unfinishable(page: &str) -> Option<(Status, &'static str)> {
-    page.starts_with(GAMESFORFARM).then_some((
-        Status::Failed,
-        "GamesForFarm: the browser runner cannot finish its giveaways; auto-task does not run there and the GamesForFarm extension only checks tasks a person did",
-    ))
+/// The runner pages no runner can finish, with the status and the reason to record. GamesForFarm's
+/// extension only checks tasks a person did, FreeRu no longer carries auto-task, and FreeAnyWhere
+/// now redirects to GamesForFarm.
+pub fn unfinishable(url: &str) -> Option<(Status, &'static str)> {
+    let page = page_of(url).unwrap_or_else(|| url.to_string());
+    if page.starts_with(GAMESFORFARM) || page.starts_with(FREEANYWHERE) {
+        Some((
+            Status::Failed,
+            "GamesForFarm: the browser runner cannot finish its giveaways; auto-task does not run there and the GamesForFarm extension only checks tasks a person did",
+        ))
+    } else if page.starts_with(FREERU) {
+        Some((
+            Status::Failed,
+            "FreeRu: the browser runner cannot finish its giveaways because the pages no longer carry the auto-task integration",
+        ))
+    } else {
+        None
+    }
 }
 
 static STEAM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)steam|스팀").unwrap());
@@ -190,7 +201,7 @@ struct List {
     /// The running giveaways: from the first marker to the second, or to the page's end.
     running: (&'static str, &'static str),
     /// Starts each giveaway's card.
-    card: &'static str,
+    card: Regex,
     /// The giveaway's id in its card.
     id: Regex,
     /// Its page; `{}` is the id.
@@ -211,7 +222,7 @@ static LISTS: LazyLock<Vec<List>> = LazyLock::new(|| {
             source: "KeyHub",
             url: "https://key-hub.eu/",
             running: ("Active giveaways", "Finished Giveaways"),
-            card: r#"class="card""#,
+            card: re(r#"class="card""#),
             id: re(r#"href="/giveaway/(\d+)""#),
             page: "https://key-hub.eu/giveaway/{}",
             title: None,
@@ -222,10 +233,10 @@ static LISTS: LazyLock<Vec<List>> = LazyLock::new(|| {
             source: "GiveAway.su",
             url: "https://giveaway.su/",
             running: ("All active Steam key giveaways", "<footer"),
-            card: r#"href="/giveaway/view/"#,
+            card: re(r#"href="/giveaway/view/"#),
             id: re(r"^(\d+)"),
             page: "https://giveaway.su/giveaway/view/{}",
-            title: Some(re(r#"vertical-align-middle">([^<]+)<"#)),
+            title: Some(re(r#"vertical-align-middle"[^>]*>\s*([^<]+?)\s*<"#)),
             wanted: None,
         },
         List {
@@ -233,7 +244,7 @@ static LISTS: LazyLock<Vec<List>> = LazyLock::new(|| {
             source: "Givee.Club",
             url: "https://givee.club/en",
             running: ("All active giveaways", "<footer"),
-            card: r#"href="/event/"#,
+            card: re(r#"href="/event/"#),
             id: re(r"^(\d+)"),
             page: "https://givee.club/en/event/{}",
             title: Some(re(r#"vertical-align-middle">([^<]+)<"#)),
@@ -244,7 +255,7 @@ static LISTS: LazyLock<Vec<List>> = LazyLock::new(|| {
             source: "OPQuests",
             url: "https://opquests.com/",
             running: ("Steam Game Quests", "<footer"),
-            card: "data-quest-card",
+            card: re("data-quest-card"),
             id: re(r#"opquests\.com/quests/(\d+)""#),
             page: "https://opquests.com/quests/{}",
             title: Some(re(r#"<div class="py-4">([^<]+)<"#)),
@@ -258,7 +269,7 @@ static LISTS: LazyLock<Vec<List>> = LazyLock::new(|| {
             source: "FreeRu",
             url: "https://freeru.cc/en/games/giveaways/games",
             running: (r#"class="giveaway-card""#, "<footer"),
-            card: r#"class="giveaway-card""#,
+            card: re(r#"class="giveaway-card""#),
             id: re(r#"href="/en/games/giveaways/games/([a-z0-9-]+)""#),
             page: "https://freeru.cc/en/games/giveaways/games/{}",
             title: Some(re(r#"giveaway-card__title"[^>]*>([^<]+)<"#)),
@@ -269,7 +280,7 @@ static LISTS: LazyLock<Vec<List>> = LazyLock::new(|| {
             source: "SweepWidget",
             url: "https://sweepwidget.com/giveaways/",
             running: ("giveaway-grid", "<footer"),
-            card: r#"class="card-title"#,
+            card: re(r#"class="card-title(?:\s[^"]*)?""#),
             id: re(r#"sweepwidget\.com/giveaways/(\d+-[a-z0-9]+)""#),
             page: "https://sweepwidget.com/view/{}",
             title: Some(re(r#"giveaways/\d+-[a-z0-9]+">([^<]+)<"#)),
@@ -278,6 +289,22 @@ static LISTS: LazyLock<Vec<List>> = LazyLock::new(|| {
         },
     ]
 });
+
+pub fn list_url(key: &str) -> Option<&'static str> {
+    LISTS.iter().find(|list| list.key == key).map(|list| list.url)
+}
+
+pub fn list_source(key: &str) -> Option<&'static str> {
+    LISTS.iter().find(|list| list.key == key).map(|list| list.source)
+}
+
+pub fn running_ids(key: &str, page: &str) -> BTreeSet<String> {
+    LISTS
+        .iter()
+        .find(|list| list.key == key)
+        .map(|list| parse(list, page).into_iter().map(|g| g.id).collect())
+        .unwrap_or_default()
+}
 
 /// A link without its scheme, `www.`, query, fragment and trailing slash, lowercased.
 fn bare(url: &str) -> String {
@@ -380,8 +407,8 @@ fn title_text(html: &str) -> String {
 
 fn parse(list: &List, page: &str) -> Vec<Giveaway> {
     let running = crate::between(page, list.running.0, list.running.1);
-    running
-        .split(list.card)
+    list.card
+        .split(running)
         .skip(1)
         .filter(|card| list.wanted.as_ref().is_none_or(|w| w.is_match(card)))
         .filter_map(|card| {
@@ -567,8 +594,9 @@ mod tests {
         );
 
         let giveawaysu = r#"<h1>All active Steam key giveaways</h1>
-            <a href="/giveaway/view/2115" class="giveaway-item"><div class="vertical-align-middle"> Volcanic Blocks </div>
-            <img src="https://steamcdn-a.akamaihd.net/steam/apps/912760/header.jpg?t=1"></a><footer>"#;
+            <a href="/giveaway/view/2115" class="giveaway-item">
+              <div class="giveaway-title"><div class="vertical-align"><div class="vertical-align-middle"> Volcanic Blocks </div></div></div>
+              <img src="https://steamcdn-a.akamaihd.net/steam/apps/912760/header.jpg?t=1"></a><footer>"#;
         let got = parse(list("giveawaysu"), giveawaysu);
         assert_eq!(
             (got[0].title.as_str(), got[0].appid),
@@ -610,7 +638,8 @@ mod tests {
         );
 
         let sweepwidget = r#"<div class="giveaway-grid">
-            <h3 class="card-title text-lg"> <a href="https://sweepwidget.com/giveaways/102434-wfvkh3e9"> 10 Steam keys Giveaway </a></h3>
+            <h3 class="card-title text-lg font-semibold mb-2"> <a href="https://sweepwidget.com/giveaways/102434-wfvkh3e9"> 10 Steam keys Giveaway </a></h3>
+            <h3 class="card-title-extra"> <a href="https://sweepwidget.com/giveaways/103276-abcdefgh"> Not a Steam card title </a></h3>
             <h3 class="card-title text-lg"> <a href="https://sweepwidget.com/giveaways/103277-vtmslewf"> Win a Dyson Airsmooth </a></h3>"#;
         assert_eq!(
             ids(&parse(list("sweepwidget"), sweepwidget)),
@@ -710,18 +739,19 @@ mod tests {
             refusal(for_runner(humble, "X", "PC, Steam", "Game", true)),
             None
         );
-        // No runner finishes a GamesForFarm giveaway, however Steam it is.
-        let gamesforfarm = page(r#"<a href="https://give.gamesforfarm.com/game?n=209">"#).unwrap();
-        assert_eq!(
-            refusal(for_runner(
-                &gamesforfarm,
-                "Puzzles Raccoons",
-                steam_post,
-                "Game",
-                true
-            )),
-            Some(Status::Failed)
-        );
+        // No runner finishes these giveaways, however Steam they are.
+        for unfinishable in [
+            "https://give.gamesforfarm.com/game?n=209",
+            "https://freeru.cc/en/games/giveaways/games/bigrandomsteam",
+        ] {
+            assert_eq!(
+                refusal(for_runner(unfinishable, "Puzzles Raccoons", steam_post, "Game", true)),
+                Some(Status::Failed)
+            );
+        }
+        assert!(!is_key_giveaway("https://freeanywhere.net/222"));
+        assert!(!is_key_giveaway("https://freeru.cc/en/games/giveaways/games/bigrandomsteam"));
+        assert!(unfinishable("https://freeanywhere.net/222").is_some());
     }
 
     #[test]

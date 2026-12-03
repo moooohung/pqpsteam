@@ -31,8 +31,8 @@ use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(crate) const UA: &str = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36";
-// 6: waiting offers carry `signin_site`, which sort_owner_list sets on every run.
-const CURRENT_SCHEMA_VERSION: u32 = 7;
+// 8: failed runner offers confirmed still running get one retry.
+const CURRENT_SCHEMA_VERSION: u32 = 8;
 const ROUTE_CACHE_TTL_SECS: u64 = 14 * 86_400;
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -109,6 +109,9 @@ struct State {
     /// Hashes of browser-runner results already applied, so a re-read never overwrites newer state.
     #[serde(default)]
     taskbot_applied: BTreeSet<String>,
+    /// Failed runner offers given one fresh visit by the schema-8 migration.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    runner_retries: BTreeSet<String>,
     /// Offers a store switch holds (`hold_offer`), by offer id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     held: BTreeMap<String, Held>,
@@ -910,7 +913,7 @@ static BOARDS: LazyLock<Vec<Board>> = LazyLock::new(|| {
             list: "https://quasarzone.com/bbs/qb_saleinfo",
             post: "https://quasarzone.com/bbs/qb_saleinfo/views/{}",
             row: re(
-                r#"(?s)href="/bbs/qb_saleinfo/views/(\d+)" class="subject-link[^"]*">(.*?)</a>"#,
+                r#"(?s)href="/bbs/qb_saleinfo/views/(\d+)"\s+class="subject-link[^"]*"\s*>(.*?)</a>"#,
             ),
             wanted: vec![re(STEAM_WORD), re(FREE_WORD)],
             // From the title, past the deal link, to the end of the post.
@@ -2081,6 +2084,7 @@ fn merge_taskbot(
                 ),
             };
             for i in targets {
+                state.runner_retries.remove(&state.offers[i].id);
                 let offer = &mut state.offers[i];
                 offer.status = status;
                 offer.detail = detail.clone();
@@ -2154,6 +2158,9 @@ fn revisited(o: &Offer, link: &str, row: Option<&TaskbotResult>) -> bool {
 /// the owner's check lists a tracked offer again. Offers holding a key are left to redemption.
 fn sort_owner_list(state: &mut State, runner: &HashMap<String, TaskbotResult>) {
     for o in &mut state.offers {
+        if state.runner_retries.contains(&o.id) {
+            continue;
+        }
         let link = normalize_url(o.claim_url.as_deref().unwrap_or(&o.url));
         let row = runner.get(&link);
         let retrying = o.status == Status::Failed
@@ -2405,17 +2412,58 @@ fn reclassify_awa_giveaways(
 /// Schema v4: a waiting offer on a page no runner can finish gets the refusal `queue_runner_pages`
 /// now records for it, so it leaves the runner's queue and the to-do list.
 fn settle_unfinishable_runner_pages(state: &mut State) {
-    for o in state
-        .offers
-        .iter_mut()
-        .filter(|o| matches!(o.status, Status::NeedsYou | Status::Notified))
-    {
-        if let Some((status, why)) = giveaways::page_of(o.claim_url.as_deref().unwrap_or(&o.url))
-            .and_then(|page| giveaways::unfinishable(&page))
+    for o in state.offers.iter_mut().filter(|o| {
+        matches!(
+            o.status,
+            Status::NeedsYou | Status::Notified | Status::Tracking
+        )
+    }) {
+        if let Some((status, why)) =
+            giveaways::unfinishable(o.claim_url.as_deref().unwrap_or(&o.url))
         {
             o.status = status;
             o.detail = why.into();
+            o.signin_site = None;
+            state.runner_retries.remove(&o.id);
         }
+    }
+}
+
+const RETRY_RUNNER_SITES: [&str; 4] = ["keyhub", "opquests", "giveawaysu", "givee"];
+
+fn migrate_failed_runner_offers(
+    state: &mut State,
+    mut fetch: impl FnMut(&str) -> Result<String>,
+    errors: &mut Vec<String>,
+) -> bool {
+    let mut running = BTreeSet::new();
+    let mut complete = true;
+    for key in RETRY_RUNNER_SITES {
+        let url = giveaways::list_url(key).unwrap();
+        match fetch(url) {
+            Ok(page) => running.extend(giveaways::running_ids(key, &page)),
+            Err(e) => {
+                complete = false;
+                errors.push(format!("{}: {e:#}", giveaways::list_source(key).unwrap()));
+            }
+        }
+    }
+    retry_failed_runner_offers(state, &running);
+    complete
+}
+
+fn retry_failed_runner_offers(state: &mut State, running: &BTreeSet<String>) {
+    for offer in state.offers.iter_mut().filter(|o| {
+        o.status == Status::Failed
+            && o.keys.is_empty()
+            && o.licenses.is_empty()
+            && running.contains(&o.id)
+    }) {
+        offer.status = Status::Tracking;
+        offer.detail.clear();
+        offer.signin_site = None;
+        state.runner_retries.insert(offer.id.clone());
+        state.seen_threads.remove(&offer.id);
     }
 }
 
@@ -2701,6 +2749,15 @@ fn main() -> Result<()> {
     let mut errors = Vec::new();
     let givee_migrated = state.schema_version >= 7
         || migrate_givee_promos(&mut state, |url| browser.get(url, None), &mut errors);
+    if state.schema_version < 8 {
+        settle_unfinishable_runner_pages(&mut state);
+    }
+    let runner_retries_migrated = state.schema_version >= 8
+        || migrate_failed_runner_offers(
+            &mut state,
+            |url| browser.get(url, None),
+            &mut errors,
+        );
     // A store switched off claims nothing; its offers are held (`hold_offer`) until it is on again.
     let mut licenses_left = if settings.stores.steam_licenses {
         limits.max_licenses_per_run
@@ -2938,7 +2995,7 @@ fn main() -> Result<()> {
         Some(Err(e)) => errors.push(format!("CheapShark: {e:#}")),
     }
 
-    let mut incomplete = !givee_migrated;
+    let mut incomplete = !givee_migrated || !runner_retries_migrated;
 
     if run_now.saturating_sub(state.lists_checked) >= limits.list_interval_hours * 3600 {
         let (list, list_errors) = giveaways::scan(
@@ -3838,6 +3895,83 @@ mod tests {
         );
         o.claim_url = Some(url.into());
         o
+    }
+
+    #[test]
+    fn failed_runner_offers_still_running_get_one_fresh_visit() {
+        let keyhub = "https://key-hub.eu/giveaway/128";
+        let givee = "https://givee.club/en/event/1515";
+        let mut with_key = runner_offer("opquests:411", "https://opquests.com/quests/411", Status::Failed);
+        with_key.keys.push("•••••".into());
+        let mut state = State {
+            offers: vec![
+                runner_offer("keyhub:128", keyhub, Status::Failed),
+                runner_offer("keyhub:13", "https://key-hub.eu/giveaway/13", Status::Failed),
+                runner_offer("giveawaysu:2115", "https://giveaway.su/giveaway/view/2115", Status::Failed),
+                runner_offer("givee:1515", givee, Status::Failed),
+                with_key,
+            ],
+            seen_threads: BTreeSet::from([
+                "keyhub:128".into(),
+                "keyhub:13".into(),
+                "giveawaysu:2115".into(),
+                "givee:1515".into(),
+                "opquests:411".into(),
+            ]),
+            ..State::default()
+        };
+        let mut errors = Vec::new();
+        let complete = migrate_failed_runner_offers(
+            &mut state,
+            |url| {
+                Ok(match url {
+                    "https://key-hub.eu/" => r#"<h2>Active giveaways</h2><div class="card"><a href="/giveaway/128"></a></div><h2>Finished Giveaways</h2><div class="card"><a href="/giveaway/13"></a></div>"#.into(),
+                    "https://opquests.com/" => r#"Steam Game Quests<div data-quest-card><a href="https://opquests.com/quests/411"><div class="py-4">Q411</div><div>Required Rank</div><div>New</div><div>Available Keys</div><div>1 of 4,313</div></a></div>"#.into(),
+                    "https://giveaway.su/" => r#"<h1>All active Steam key giveaways</h1><a href="/giveaway/view/2115" class="giveaway-item"><div class="giveaway-title"><div class="vertical-align-middle">Volcanic Blocks</div></div></a><footer>"#.into(),
+                    "https://givee.club/en" => r#"All active giveaways<a href="/event/1515" class="event-card"><i class="event-platform-steam"></i><div class="vertical-align-middle">Cinema Tycoon</div></a><footer>"#.into(),
+                    _ => panic!("unexpected list {url}"),
+                })
+            },
+            &mut errors,
+        );
+        assert!(complete, "{errors:?}");
+        assert!(errors.is_empty());
+        assert_eq!(
+            state.offers.iter().map(|o| o.status).collect::<Vec<_>>(),
+            [
+                Status::Tracking,
+                Status::Failed,
+                Status::Tracking,
+                Status::Tracking,
+                Status::Failed,
+            ]
+        );
+        assert_eq!(
+            state.runner_retries,
+            BTreeSet::from(["keyhub:128".into(), "giveawaysu:2115".into(), "givee:1515".into()])
+        );
+        for id in ["keyhub:128", "giveawaysu:2115", "givee:1515"] {
+            assert!(!state.seen_threads.contains(id), "{id}");
+        }
+        assert!(state.seen_threads.contains("keyhub:13"));
+        assert!(state.seen_threads.contains("opquests:411"));
+
+        let old_rows = parse_runner_rows(&format!(
+            r#"[{{"url":"{keyhub}","status":"failed","detail":"gave up after 6 visits"}}]"#
+        ))
+        .unwrap();
+        sort_owner_list(&mut state, &old_rows);
+        assert_eq!(state.offers[0].status, Status::Tracking);
+
+        merge_results(
+            "runner-retry",
+            &format!(r#"[{{"url":"{keyhub}","status":"claimed","detail":"claimed"}}]"#),
+            &asf_at("http://127.0.0.1:9"),
+            &mut state,
+        );
+        assert_eq!(state.offers[0].status, Status::Claimed);
+        assert!(!state.runner_retries.contains("keyhub:128"));
+        assert_eq!(state.runner_retries.len(), 2);
     }
 
     #[test]
@@ -5305,6 +5439,25 @@ mod tests {
     }
 
     #[test]
+    fn quasarzone_rows_accept_whitespace_between_the_link_and_title_class() {
+        let qz = r#"<a href="/bbs/qb_saleinfo/views/2005300"
+               class="subject-link "> [스팀] Foo (0원 / 무료) </a>
+            <a href="/bbs/qb_saleinfo/views/2005301"     class="subject-link"> [스팀] Bar (무료) </a>
+            <a
+               href="/bbs/qb_saleinfo/views/2005302"
+               class="subject-link"
+            > [스팀] Baz (공짜) </a>"#;
+        assert_eq!(
+            board("quasarzone").rows(qz),
+            vec![
+                ("2005300".to_string(), "[스팀] Foo (0원 / 무료)".to_string()),
+                ("2005301".to_string(), "[스팀] Bar (무료)".to_string()),
+                ("2005302".to_string(), "[스팀] Baz (공짜)".to_string()),
+            ]
+        );
+    }
+
+    #[test]
     fn a_post_is_claimed_from_its_body_and_deal_link_only() {
         let page = r#"<aside><a href="https://store.steampowered.com/app/10/">popular</a></aside>
             <div class="article-body"><table><a href="https://unsafelink.com/https://store.steampowered.com/app/4622110/x/">링크</a></table>
@@ -6417,6 +6570,16 @@ mod tests {
                     Status::Claimed,
                 ),
                 offer(
+                    "freeru:bigrandomsteam",
+                    "https://freeru.cc/en/games/giveaways/games/bigrandomsteam",
+                    Status::Tracking,
+                ),
+                offer(
+                    "freeanywhere:222",
+                    "https://freeanywhere.net/222",
+                    Status::NeedsYou,
+                ),
+                offer(
                     "keyhub:128",
                     "https://key-hub.eu/giveaway/128",
                     Status::NeedsYou,
@@ -6432,6 +6595,8 @@ mod tests {
                 Status::Failed,
                 Status::Failed,
                 Status::Claimed,
+                Status::Failed,
+                Status::Failed,
                 Status::NeedsYou
             ]
         );

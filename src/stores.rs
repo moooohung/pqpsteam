@@ -331,6 +331,12 @@ fn indiegala_outcome(answer: &str) -> (Status, String) {
     }
 }
 
+fn indiegala_owned(page: &str) -> bool {
+    plain(page)
+        .to_ascii_lowercase()
+        .contains("just go to your library")
+}
+
 /// Every freebie on freebies.indiegala.com, added to the IndieGala library.
 pub fn indiegala(dir: &Path, settled: &HashSet<String>) -> StoreRun {
     pass(
@@ -365,10 +371,7 @@ pub fn indiegala(dir: &Path, settled: &HashSet<String>) -> StoreRun {
                     .filter(|t| !t.is_empty())
                     .unwrap_or_else(|| title_from_slug(&slug, '-'));
                 let Some(add) = IG_ADD.find(&page) else {
-                    if page
-                        .to_ascii_lowercase()
-                        .contains("just go to your library")
-                    {
+                    if indiegala_owned(&page) {
                         run.offers.push(Offer::new(
                             id,
                             "IndieGala",
@@ -1467,6 +1470,15 @@ mod tests {
         assert_eq!(indiegala_outcome("ok").0, Status::Claimed);
         assert_eq!(indiegala_outcome("added").0, Status::Owned);
         assert_eq!(indiegala_outcome("").0, Status::Failed);
+    }
+
+    #[test]
+    fn indiegala_owned_page_is_recognized_across_markup_and_whitespace() {
+        assert!(indiegala_owned(
+            r#"<div>Just
+                    <strong>go to your</strong>   library</div>"#
+        ));
+        assert!(!indiegala_owned(r#"<button>ADD TO LIBRARY</button>"#));
     }
 
     #[test]
