@@ -91,6 +91,10 @@ pub struct Sites {
     pub freeru: bool,
     pub sweepwidget: bool,
     pub giveawayhopper: bool,
+    pub grabfreegame: bool,
+    pub bananatic: bool,
+    pub gamesforfarm: bool,
+    pub keyjoker: bool,
     pub freeanywhere: bool,
     pub humble: bool,
     pub alienware_giveaways: bool,
@@ -110,6 +114,10 @@ impl Sites {
             "freeru" => self.freeru,
             "sweepwidget" => self.sweepwidget,
             "giveawayhopper" => self.giveawayhopper,
+            "grabfreegame" => self.grabfreegame,
+            "bananatic" => self.bananatic,
+            "gamesforfarm" => self.gamesforfarm,
+            "keyjoker" => self.keyjoker,
             "freeanywhere" => self.freeanywhere,
             "humble" => self.humble,
             "alienware_giveaways" => self.alienware_giveaways,
@@ -149,6 +157,14 @@ pub fn site_key(url: &str) -> Option<&'static str> {
         "sweepwidget"
     } else if on("giveawayhopper.com") {
         "giveawayhopper"
+    } else if on("grabfreegame.com") {
+        "grabfreegame"
+    } else if on("bananatic.com") {
+        "bananatic"
+    } else if on("gamesforfarm.com") {
+        "gamesforfarm"
+    } else if on("keyjoker.com") {
+        "keyjoker"
     } else if on("freeanywhere.net") {
         "freeanywhere"
     } else if on("humblebundle.com") && path.starts_with("store/") {
@@ -251,6 +267,10 @@ impl Settings {
                 freeru: d.bool("sites.freeru", true),
                 sweepwidget: d.bool("sites.sweepwidget", true),
                 giveawayhopper: d.bool("sites.giveawayhopper", true),
+                grabfreegame: d.bool("sites.grabfreegame", true),
+                bananatic: d.bool("sites.bananatic", true),
+                gamesforfarm: d.bool("sites.gamesforfarm", true),
+                keyjoker: d.bool("sites.keyjoker", true),
                 freeanywhere: d.bool("sites.freeanywhere", true),
                 humble: d.bool("sites.humble", true),
                 alienware_giveaways: d.bool("sites.alienware_giveaways", true),
@@ -338,7 +358,9 @@ mod tests {
             },
             "sites": { "gleam": false, "giveawaysu": false, "givee": false, "keyhub": false, "opquests": false,
                 "opiumpulses": false, "indiedb": false, "freeru": false, "sweepwidget": false,
-                "giveawayhopper": false, "freeanywhere": false, "humble": false, "alienware_giveaways": false },
+                "giveawayhopper": false, "grabfreegame": false, "bananatic": false,
+                "gamesforfarm": false, "keyjoker": false, "freeanywhere": false, "humble": false,
+                "alienware_giveaways": false },
             "runner": { "enabled": false },
             "some_future_group": { "x": 1 }
         })
@@ -395,6 +417,10 @@ mod tests {
             "freeru",
             "sweepwidget",
             "giveawayhopper",
+            "grabfreegame",
+            "bananatic",
+            "gamesforfarm",
+            "keyjoker",
             "freeanywhere",
             "humble",
             "alienware_giveaways",
@@ -490,6 +516,16 @@ mod tests {
             ("freeru", "https://freeru.cc/en/games/giveaways/games/x"),
             ("sweepwidget", "https://sweepwidget.com/view/1-ab"),
             ("giveawayhopper", "https://giveawayhopper.com/c/x"),
+            (
+                "grabfreegame",
+                "https://www.grabfreegame.com/giveaway/my-memory-of-us-steam-free-287/",
+            ),
+            ("bananatic", "https://www.bananatic.com/eu/giveaway/28/"),
+            ("gamesforfarm", "https://give.gamesforfarm.com/game?n=209"),
+            (
+                "keyjoker",
+                "https://www.keyjoker.com/giveaways/assassin-of-dombardos",
+            ),
             ("freeanywhere", "https://freeanywhere.net/game/1"),
             ("humble", "https://www.humblebundle.com/store/x"),
             (

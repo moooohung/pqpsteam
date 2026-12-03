@@ -6659,7 +6659,7 @@ mod tests {
     }
 
     #[test]
-    fn waiting_gamesforfarm_giveaways_leave_the_runner_queue() {
+    fn waiting_gamesforfarm_giveaways_stay_in_the_runner_queue() {
         let offer = |id: &str, url: &str, status: Status| {
             let mut o = Offer::new(
                 id.into(),
@@ -6726,8 +6726,8 @@ mod tests {
         assert_eq!(
             statuses,
             [
-                Status::Failed,
-                Status::Failed,
+                Status::NeedsYou,
+                Status::Notified,
                 Status::Claimed,
                 Status::Failed,
                 Status::Failed,
