@@ -109,7 +109,7 @@ struct State {
     /// Hashes of browser-runner results already applied, so a re-read never overwrites newer state.
     #[serde(default)]
     taskbot_applied: BTreeSet<String>,
-    /// Failed runner offers given one fresh visit by the schema-8 migration.
+    /// Runner URLs taskbot must visit once more after the schema-8 migration.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     runner_retries: BTreeSet<String>,
     /// Offers a store switch holds (`hold_offer`), by offer id.
@@ -2084,7 +2084,7 @@ fn merge_taskbot(
                 ),
             };
             for i in targets {
-                state.runner_retries.remove(&state.offers[i].id);
+                state.runner_retries.remove(&link);
                 let offer = &mut state.offers[i];
                 offer.status = status;
                 offer.detail = detail.clone();
@@ -2158,10 +2158,10 @@ fn revisited(o: &Offer, link: &str, row: Option<&TaskbotResult>) -> bool {
 /// the owner's check lists a tracked offer again. Offers holding a key are left to redemption.
 fn sort_owner_list(state: &mut State, runner: &HashMap<String, TaskbotResult>) {
     for o in &mut state.offers {
-        if state.runner_retries.contains(&o.id) {
+        let link = normalize_url(o.claim_url.as_deref().unwrap_or(&o.url));
+        if state.runner_retries.contains(&link) {
             continue;
         }
-        let link = normalize_url(o.claim_url.as_deref().unwrap_or(&o.url));
         let row = runner.get(&link);
         let retrying = o.status == Status::Failed
             && row.is_some_and(|r| r.status == Status::Failed && r.retry_at.is_some());
@@ -2412,36 +2412,59 @@ fn reclassify_awa_giveaways(
 /// Schema v4: a waiting offer on a page no runner can finish gets the refusal `queue_runner_pages`
 /// now records for it, so it leaves the runner's queue and the to-do list.
 fn settle_unfinishable_runner_pages(state: &mut State) {
-    for o in state.offers.iter_mut().filter(|o| {
-        matches!(
+    for o in state.offers.iter_mut() {
+        if !matches!(
             o.status,
             Status::NeedsYou | Status::Notified | Status::Tracking
-        )
-    }) {
-        if let Some((status, why)) =
-            giveaways::unfinishable(o.claim_url.as_deref().unwrap_or(&o.url))
+        ) || !o.keys.is_empty()
+            || state.held.contains_key(&o.id)
         {
+            continue;
+        }
+        let link = o.claim_url.as_deref().unwrap_or(&o.url);
+        if let Some((status, why)) = giveaways::unfinishable(link) {
             o.status = status;
             o.detail = why.into();
             o.signin_site = None;
-            state.runner_retries.remove(&o.id);
+            state.runner_retries.remove(&normalize_url(link));
         }
     }
 }
 
 const RETRY_RUNNER_SITES: [&str; 4] = ["keyhub", "opquests", "giveawaysu", "givee"];
 
+fn retryable_runner_offer(offer: &Offer) -> bool {
+    offer.status == Status::Failed && offer.keys.is_empty() && offer.licenses.is_empty()
+}
+
 fn migrate_failed_runner_offers(
     state: &mut State,
     mut fetch: impl FnMut(&str) -> Result<String>,
     errors: &mut Vec<String>,
 ) -> bool {
+    let needed: BTreeSet<&str> = state
+        .offers
+        .iter()
+        .filter(|o| retryable_runner_offer(o))
+        .filter_map(|o| giveaways::page_of(o.claim_url.as_deref().unwrap_or(&o.url)))
+        .filter_map(|page| giveaways::list_key(&page))
+        .filter(|key| RETRY_RUNNER_SITES.contains(key))
+        .collect();
     let mut running = BTreeSet::new();
     let mut complete = true;
-    for key in RETRY_RUNNER_SITES {
+    for key in needed {
         let url = giveaways::list_url(key).unwrap();
         match fetch(url) {
-            Ok(page) => running.extend(giveaways::running_ids(key, &page)),
+            Ok(page) => match giveaways::running_urls(key, &page) {
+                Some(urls) => running.extend(urls),
+                None => {
+                    complete = false;
+                    errors.push(format!(
+                        "{}: the giveaway list did not parse",
+                        giveaways::list_source(key).unwrap()
+                    ));
+                }
+            },
             Err(e) => {
                 complete = false;
                 errors.push(format!("{}: {e:#}", giveaways::list_source(key).unwrap()));
@@ -2453,17 +2476,21 @@ fn migrate_failed_runner_offers(
 }
 
 fn retry_failed_runner_offers(state: &mut State, running: &BTreeSet<String>) {
-    for offer in state.offers.iter_mut().filter(|o| {
-        o.status == Status::Failed
-            && o.keys.is_empty()
-            && o.licenses.is_empty()
-            && running.contains(&o.id)
-    }) {
+    for offer in state.offers.iter_mut().filter(|o| retryable_runner_offer(o)) {
+        let Some(page) = giveaways::page_of(offer.claim_url.as_deref().unwrap_or(&offer.url)) else {
+            continue;
+        };
+        if !running.contains(&page) {
+            continue;
+        }
         offer.status = Status::Tracking;
         offer.detail.clear();
         offer.signin_site = None;
-        state.runner_retries.insert(offer.id.clone());
+        state.runner_retries.insert(normalize_url(&page));
         state.seen_threads.remove(&offer.id);
+        if let Some(thread) = offer.id.strip_prefix("keylol:") {
+            state.seen_threads.remove(thread);
+        }
     }
 }
 
@@ -2503,7 +2530,11 @@ fn queue_runner_pages(state: &mut State, found: Vec<Found>, sites: &settings::Si
             &f.offer_type,
             f.from_giveaway_list,
         ) {
-            Err((status, why)) => f.pre_status = Some((status, why.into())),
+            Err((status, why)) => {
+                if f.keys.is_empty() {
+                    f.pre_status = Some((status, why.into()));
+                }
+            }
             Ok(()) if !linked.insert(normalize_url(&page)) => {
                 println!("{}: {page} already listed", f.id);
                 state.seen_threads.insert(match f.origin {
@@ -3948,7 +3979,11 @@ mod tests {
         );
         assert_eq!(
             state.runner_retries,
-            BTreeSet::from(["keyhub:128".into(), "giveawaysu:2115".into(), "givee:1515".into()])
+            BTreeSet::from([
+                keyhub.into(),
+                "https://giveaway.su/giveaway/view/2115".into(),
+                givee.into(),
+            ])
         );
         for id in ["keyhub:128", "giveawaysu:2115", "givee:1515"] {
             assert!(!state.seen_threads.contains(id), "{id}");
@@ -3970,8 +4005,63 @@ mod tests {
             &mut state,
         );
         assert_eq!(state.offers[0].status, Status::Claimed);
-        assert!(!state.runner_retries.contains("keyhub:128"));
+        assert!(!state.runner_retries.contains(keyhub));
         assert_eq!(state.runner_retries.len(), 2);
+    }
+
+    #[test]
+    fn failed_runner_retry_matches_the_claim_url_across_sources() {
+        let keyhub = "https://key-hub.eu/giveaway/128";
+        let mut state = State {
+            offers: vec![runner_offer("keylol:999", keyhub, Status::Failed)],
+            seen_threads: BTreeSet::from(["999".into()]),
+            ..State::default()
+        };
+        let mut errors = Vec::new();
+        let complete = migrate_failed_runner_offers(
+            &mut state,
+            |url| {
+                Ok(match url {
+                    "https://key-hub.eu/" => r#"<h2>Active giveaways</h2><div class="card"><a href="/giveaway/128"></a></div><h2>Finished Giveaways</h2>"#.into(),
+                    "https://opquests.com/" => "Steam Game Quests<footer>".into(),
+                    "https://giveaway.su/" => "All active Steam key giveaways<footer>".into(),
+                    "https://givee.club/en" => "All active giveaways<footer>".into(),
+                    _ => panic!("unexpected list {url}"),
+                })
+            },
+            &mut errors,
+        );
+        assert!(complete, "{errors:?}");
+        assert_eq!(state.offers[0].status, Status::Tracking);
+        assert_eq!(state.runner_retries, BTreeSet::from([keyhub.into()]));
+        assert!(!state.seen_threads.contains("999"));
+    }
+
+    #[test]
+    fn runner_retry_migration_stays_open_on_an_unparsed_list() {
+        for page in [
+            "<html><body>Maintenance</body></html>",
+            "<h2>Active giveaways</h2><h2>Finished Giveaways</h2>",
+        ] {
+            let mut state = State {
+                offers: vec![runner_offer(
+                    "keyhub:128",
+                    "https://key-hub.eu/giveaway/128",
+                    Status::Failed,
+                )],
+                ..State::default()
+            };
+            let mut errors = Vec::new();
+            let complete = migrate_failed_runner_offers(
+                &mut state,
+                |_| Ok(page.into()),
+                &mut errors,
+            );
+            assert!(!complete, "{page}");
+            assert_eq!(state.offers[0].status, Status::Failed, "{page}");
+            assert!(state.runner_retries.is_empty(), "{page}");
+            assert!(!errors.is_empty(), "{page}");
+        }
     }
 
     #[test]
@@ -6249,6 +6339,36 @@ mod tests {
     }
 
     #[test]
+    fn posted_keys_survive_an_unfinishable_runner_page() {
+        for link in [
+            "https://freeru.cc/en/games/giveaways/games/bigrandomsteam",
+            "https://freeanywhere.net/222",
+        ] {
+            let mut post = found("keylol:key", link, Origin::Thread("key".into()));
+            post.keys = vec!["Q7RZK-4M2PX-9WBTD".into()];
+            post.text = format!(r#"Steam key Q7RZK-4M2PX-9WBTD <a href="{link}">giveaway</a>"#);
+            let queued = queue_runner_pages(&mut State::default(), vec![post], &all_sites());
+            assert_eq!(queued.len(), 1, "{link}");
+            assert_eq!(queued[0].keys, ["Q7RZK-4M2PX-9WBTD"], "{link}");
+            assert_eq!(refusal(&queued[0]), None, "{link}");
+            let mut state = State::default();
+            let mut keys_left = 1;
+            let mut limited = false;
+            let redeemed = redeem_keys(
+                &fake_asf(Some("OK")),
+                &mut state,
+                &queued[0].keys,
+                &mut keys_left,
+                &mut limited,
+                false,
+            )
+            .unwrap();
+            assert!(redeemed.granted, "{link}");
+            assert_eq!(keys_left, 0, "{link}");
+        }
+    }
+
+    #[test]
     fn a_runner_page_found_twice_in_one_run_or_already_listed_is_queued_once() {
         let hellward = "https://www.indiedb.com/giveaways/hellward-pilgrimage";
         let mut state = State {
@@ -6552,6 +6672,17 @@ mod tests {
             o.claim_url = Some(url.into());
             o
         };
+        let mut keyed = offer(
+            "freeru:keyed",
+            "https://freeru.cc/en/games/giveaways/games/keyed",
+            Status::Tracking,
+        );
+        keyed.keys.push("•••••".into());
+        let held = offer(
+            "freeanywhere:held",
+            "https://freeanywhere.net/held",
+            Status::NeedsYou,
+        );
         let mut state = State {
             offers: vec![
                 offer(
@@ -6584,7 +6715,10 @@ mod tests {
                     "https://key-hub.eu/giveaway/128",
                     Status::NeedsYou,
                 ),
+                keyed,
+                held.clone(),
             ],
+            held: BTreeMap::from([("freeanywhere:held".into(), Held::default())]),
             ..State::default()
         };
         settle_unfinishable_runner_pages(&mut state);
@@ -6597,9 +6731,13 @@ mod tests {
                 Status::Claimed,
                 Status::Failed,
                 Status::Failed,
-                Status::NeedsYou
+                Status::NeedsYou,
+                Status::Tracking,
+                Status::NeedsYou,
             ]
         );
+        assert_eq!(state.offers[6].keys, ["•••••"]);
+        assert!(state.held.contains_key("freeanywhere:held"));
     }
 
     #[test]

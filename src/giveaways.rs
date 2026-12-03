@@ -298,12 +298,21 @@ pub fn list_source(key: &str) -> Option<&'static str> {
     LISTS.iter().find(|list| list.key == key).map(|list| list.source)
 }
 
-pub fn running_ids(key: &str, page: &str) -> BTreeSet<String> {
+pub fn list_key(page: &str) -> Option<&'static str> {
     LISTS
         .iter()
-        .find(|list| list.key == key)
-        .map(|list| parse(list, page).into_iter().map(|g| g.id).collect())
-        .unwrap_or_default()
+        .find(|list| page.starts_with(list.url.trim_end_matches('/')))
+        .map(|list| list.key)
+}
+
+pub fn running_urls(key: &str, page: &str) -> Option<BTreeSet<String>> {
+    let list = LISTS.iter().find(|list| list.key == key)?;
+    let running = crate::between(page, list.running.0, list.running.1);
+    if running.is_empty() {
+        return None;
+    }
+    let urls: BTreeSet<String> = parse(list, running).into_iter().map(|g| g.url).collect();
+    (!urls.is_empty()).then_some(urls)
 }
 
 /// A link without its scheme, `www.`, query, fragment and trailing slash, lowercased.
