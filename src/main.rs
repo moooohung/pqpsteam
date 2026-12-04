@@ -117,12 +117,23 @@ struct State {
     /// Offers a store switch holds (`hold_offer`), by offer id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     held: BTreeMap<String, Held>,
+    /// Owner-list state temporarily hidden because the offer's site is switched off.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    paused_offers: BTreeMap<String, PausedOffer>,
     /// Steam group ids by lowercased `/groups/<name>`, looked up once (`groups::leave_finished`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     group_ids: BTreeMap<String, u64>,
     /// Free-to-play bases Steam did not grant for a free DLC; their DLCs are asked for directly.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     refused_f2p_bases: BTreeSet<u64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct PausedOffer {
+    status: Status,
+    signin_site: Option<String>,
+    #[serde(default)]
+    runner_at: Option<u64>,
 }
 
 /// A held offer's parts: whether its licenses still wait (its keys wait in the vault), and what
@@ -2286,6 +2297,58 @@ fn sort_owner_list(state: &mut State, runner: &HashMap<String, TaskbotResult>) {
     }
 }
 
+/// A switched-off site keeps its offers and runner rows, but leaves the owner's to-do list. When
+/// switched on again, the saved runner row can put the offer back on that list.
+fn sort_owner_list_with_sites(
+    state: &mut State,
+    runner: &HashMap<String, TaskbotResult>,
+    sites: &settings::Sites,
+) {
+    let offers = std::mem::take(&mut state.offers);
+    let (enabled, mut disabled): (Vec<_>, Vec<_>) = offers
+        .into_iter()
+        .partition(|o| sites.allows(o.claim_url.as_deref().unwrap_or(&o.url)));
+    state.offers = enabled;
+    sort_owner_list(state, runner);
+    for o in &mut state.offers {
+        if let Some(paused) = state.paused_offers.remove(&o.id) {
+            let row = runner.get(&runner_key(o.claim_url.as_deref().unwrap_or(&o.url)));
+            if row.is_some_and(|row| paused.runner_at.is_some_and(|at| row.at > at)) {
+                continue;
+            }
+            if o.status == Status::Tracking
+                || (o.status == Status::Failed
+                    && row.is_some_and(|row| row.status == Status::NeedsYou))
+            {
+                o.status = paused.status;
+                o.signin_site = paused.signin_site;
+            }
+        }
+    }
+    for o in &mut disabled {
+        if matches!(
+            o.status,
+            Status::NeedsYou | Status::Notified | Status::Tracking
+        ) {
+            state
+                .paused_offers
+                .entry(o.id.clone())
+                .or_insert(PausedOffer {
+                    status: o.status,
+                    signin_site: o.signin_site.clone(),
+                    runner_at: Some(
+                        runner
+                            .get(&runner_key(o.claim_url.as_deref().unwrap_or(&o.url)))
+                            .map_or(0, |row| row.at),
+                    ),
+                });
+            o.status = Status::Tracking;
+            o.signin_site = None;
+        }
+    }
+    state.offers.extend(disabled);
+}
+
 /// Offers still in play: waiting, tracked, or an entered raffle before its draw.
 fn in_play(status: Status) -> bool {
     matches!(
@@ -3838,7 +3901,11 @@ fn main() -> Result<()> {
     name_mystery_prizes(&mut state);
     match runner_rows(&args.taskbot_results) {
         Ok(runner) => {
-            sort_owner_list(&mut state, runner.as_ref().unwrap_or(&HashMap::new()));
+            sort_owner_list_with_sites(
+                &mut state,
+                runner.as_ref().unwrap_or(&HashMap::new()),
+                &settings.sites,
+            );
             if let Err(e) = groups::leave_finished(
                 &args.steam_groups,
                 &asf,
@@ -4037,7 +4104,8 @@ mod tests {
             "Random Game".into(),
             "https://givee.club/en/event/996".into(),
             Status::Claimed,
-            "\n<main> Key: 9GC3B-••••• | Status: OK/NoDetail | Items: [1263745, SQUASER 6]\n".into(),
+            "\n<main> Key: 9GC3B-••••• | Status: OK/NoDetail | Items: [1263745, SQUASER 6]\n"
+                .into(),
         );
         let refused = Offer::new(
             "givee:997".into(),
@@ -4056,11 +4124,17 @@ mod tests {
             String::new(),
         );
         won.keys = vec!["9GC3B-•••••".into()];
-        let mut state = State { offers: vec![won, refused, waiting], ..State::default() };
+        let mut state = State {
+            offers: vec![won, refused, waiting],
+            ..State::default()
+        };
         name_mystery_prizes(&mut state);
         name_mystery_prizes(&mut state);
         let titles: Vec<_> = state.offers.iter().map(|o| o.title.as_str()).collect();
-        assert_eq!(titles, ["Random Game: SQUASER 6", "Random Game", "Random Game"]);
+        assert_eq!(
+            titles,
+            ["Random Game: SQUASER 6", "Random Game", "Random Game"]
+        );
     }
 
     fn runner_offer(id: &str, url: &str, status: Status) -> Offer {
@@ -4466,6 +4540,125 @@ mod tests {
             assert_eq!(state.offers[0].status, Status::Failed, "{page}");
             assert!(state.runner_retries.is_empty(), "{page}");
             assert!(!errors.is_empty(), "{page}");
+        }
+    }
+
+    #[test]
+    fn switched_off_site_offers_leave_the_owner_list_and_return_when_enabled() {
+        let offers = [
+            ("bananatic:22", "https://www.bananatic.com/eu/giveaway/22"),
+            ("bananatic:23", "https://www.bananatic.com/eu/giveaway/23"),
+            ("bananatic:26", "https://www.bananatic.com/eu/giveaway/26"),
+            ("bananatic:28", "https://www.bananatic.com/eu/giveaway/28"),
+        ];
+        let urls = offers.map(|(_, url)| url);
+        let rows = parse_runner_rows(
+            &serde_json::to_string(&urls.iter().map(|url| json!({
+                "url": url, "status": "needs_you", "detail": "sign in", "signin": "bananatic"
+            })).collect::<Vec<_>>()).unwrap(),
+        ).unwrap();
+        let mut state = State {
+            offers: offers
+                .into_iter()
+                .map(|(id, url)| {
+                    let mut o = runner_offer(id, url, Status::Tracking);
+                    o.detail = "sign in".into();
+                    o.signin_site = Some("bananatic".into());
+                    o
+                })
+                .collect(),
+            ..State::default()
+        };
+        let mut sites = all_sites();
+        sites.bananatic = false;
+        sort_owner_list_with_sites(&mut state, &rows, &sites);
+        assert!(
+            state
+                .offers
+                .iter()
+                .all(|o| o.status == Status::Tracking && o.signin_site.is_none())
+        );
+        let saved = serde_json::to_string(&state).unwrap();
+        let mut state: State = serde_json::from_str(&saved).unwrap();
+        assert_eq!(state.paused_offers.len(), 4);
+        sites.bananatic = true;
+        sort_owner_list_with_sites(&mut state, &rows, &sites);
+        assert!(
+            state
+                .offers
+                .iter()
+                .all(|o| o.status == Status::Tracking
+                    && o.signin_site.as_deref() == Some("bananatic"))
+        );
+        assert!(state.paused_offers.is_empty());
+
+        state.offers[0].status = Status::Claimed;
+        state.paused_offers.insert(
+            state.offers[0].id.clone(),
+            PausedOffer {
+                status: Status::NeedsYou,
+                signin_site: None,
+                runner_at: None,
+            },
+        );
+        sort_owner_list_with_sites(&mut state, &rows, &sites);
+        assert_eq!(state.offers[0].status, Status::Claimed);
+        assert!(state.paused_offers.is_empty());
+    }
+
+    #[test]
+    fn a_paused_owner_wait_survives_existing_keys_licenses_and_holds() {
+        let page = "https://www.bananatic.com/eu/giveaway/22";
+        let rows = parse_runner_rows(&format!(
+            r#"[{{"url":"{page}","status":"needs_you","detail":"sign in","signin":"bananatic","at":10}}]"#
+        ))
+        .unwrap();
+        let mut offer = runner_offer("bananatic:22", page, Status::Tracking);
+        offer.detail = "sign in".into();
+        offer.signin_site = Some("bananatic".into());
+        offer.keys = vec!["AAAAA-*****".into()];
+        offer.licenses = vec!["app/22".into()];
+        offer.notified_at = Some(9);
+        let mut state = State {
+            offers: vec![offer],
+            held: [("bananatic:22".into(), Held::default())].into(),
+            paused_offers: [(
+                "bananatic:22".into(),
+                serde_json::from_value(json!({
+                    "status": "needs_you", "signin_site": "bananatic"
+                }))
+                .unwrap(),
+            )]
+            .into(),
+            ..State::default()
+        };
+        sort_owner_list_with_sites(&mut state, &rows, &all_sites());
+        let offer = &state.offers[0];
+        assert_eq!(offer.status, Status::NeedsYou);
+        assert_eq!(offer.signin_site.as_deref(), Some("bananatic"));
+        assert_eq!(offer.notified_at, Some(9));
+        assert!(state.paused_offers.is_empty());
+    }
+
+    #[test]
+    fn a_newer_runner_outcome_supersedes_a_paused_owner_wait() {
+        let page = "https://key-hub.eu/giveaway/22";
+        for row in [
+            json!({ "url": page, "status": "failed", "detail": "auto-task did not load", "at": 11, "retry_at": 4_000_000_000u64 }),
+            json!({ "url": page, "status": "needs_you", "detail": "sign in", "signin": "keyhub", "retry_at": 4_000_000_000u64, "at": 11 }),
+        ] {
+            let mut state = State {
+                offers: vec![runner_offer("keyhub:22", page, Status::Notified)],
+                ..State::default()
+            };
+            let mut sites = all_sites();
+            sites.keyhub = false;
+            sort_owner_list_with_sites(&mut state, &HashMap::new(), &sites);
+            let rows = parse_runner_rows(&json!([row]).to_string()).unwrap();
+            sites.keyhub = true;
+            sort_owner_list_with_sites(&mut state, &rows, &sites);
+            assert_eq!(state.offers[0].status, Status::Tracking);
+            assert!(state.paused_offers.is_empty());
         }
     }
 
@@ -6085,6 +6278,7 @@ mod tests {
         assert_eq!(st.offers[0].status, Status::NeedsYou);
         assert!(st.offers[0].claim_url.is_none());
         assert!(st.offers[0].notified_at.is_none());
+        assert!(st.paused_offers.is_empty());
     }
 
     #[test]
