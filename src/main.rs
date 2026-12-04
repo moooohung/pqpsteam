@@ -1295,6 +1295,27 @@ fn redeem_keys(
     Ok(out)
 }
 
+/// The names Steam gave for the items a redeemed key granted (`Items: [1263745, SQUASER 6]`).
+static REDEEMED_ITEM: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"Status: OK\S* \| Items: \[\d+, ([^\]\n]+)\]").unwrap());
+
+/// givee.club's mystery events are all titled "Random Game"; once Steam has taken the key, the
+/// title names the game the key granted, so the received list says what arrived.
+fn name_mystery_prizes(state: &mut State) {
+    for o in &mut state.offers {
+        if !o.id.starts_with("givee:") || o.title != "Random Game" || o.status != Status::Claimed {
+            continue;
+        }
+        let names: Vec<&str> = REDEEMED_ITEM
+            .captures_iter(&o.detail)
+            .map(|c| c.get(1).unwrap().as_str().trim())
+            .collect();
+        if !names.is_empty() {
+            o.title = format!("Random Game: {}", names.join(", "));
+        }
+    }
+}
+
 const REVEALED_KEYS_FILE: &str = "revealed-keys.json";
 
 /// One key pqpsteam took, with the offer it belongs to, so it is redeemed even after its giveaway
@@ -3814,6 +3835,7 @@ fn main() -> Result<()> {
         state.stores_checked = run_now;
     }
 
+    name_mystery_prizes(&mut state);
     match runner_rows(&args.taskbot_results) {
         Ok(runner) => {
             sort_owner_list(&mut state, runner.as_ref().unwrap_or(&HashMap::new()));
@@ -4005,6 +4027,40 @@ mod tests {
             (200, reply.to_string())
         });
         (asf_at(&base), log)
+    }
+
+    #[test]
+    fn a_redeemed_givee_mystery_prize_is_listed_by_the_game_steam_granted() {
+        let mut won = Offer::new(
+            "givee:996".into(),
+            "Givee.Club",
+            "Random Game".into(),
+            "https://givee.club/en/event/996".into(),
+            Status::Claimed,
+            "\n<main> Key: 9GC3B-••••• | Status: OK/NoDetail | Items: [1263745, SQUASER 6]\n".into(),
+        );
+        let refused = Offer::new(
+            "givee:997".into(),
+            "Givee.Club",
+            "Random Game".into(),
+            "https://givee.club/en/event/997".into(),
+            Status::Failed,
+            "<main> Key: ABCDE-••••• | Status: DuplicateActivationCode/NoDetail | Items: [1, Other]".into(),
+        );
+        let waiting = Offer::new(
+            "givee:1138".into(),
+            "Givee.Club",
+            "Random Game".into(),
+            "https://givee.club/en/event/1138".into(),
+            Status::NeedsYou,
+            String::new(),
+        );
+        won.keys = vec!["9GC3B-•••••".into()];
+        let mut state = State { offers: vec![won, refused, waiting], ..State::default() };
+        name_mystery_prizes(&mut state);
+        name_mystery_prizes(&mut state);
+        let titles: Vec<_> = state.offers.iter().map(|o| o.title.as_str()).collect();
+        assert_eq!(titles, ["Random Game: SQUASER 6", "Random Game", "Random Game"]);
     }
 
     fn runner_offer(id: &str, url: &str, status: Status) -> Offer {
