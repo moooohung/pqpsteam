@@ -1,0 +1,14 @@
+[Unit]
+Description=Read new SteamGifts orphan-key comments in the signed-in browser
+After=network-online.target pqpsteam-steamgifts-keys.socket
+Requires=pqpsteam-steamgifts-keys.socket
+
+[Service]
+Type=oneshot
+User=taskbot
+Group=taskbot
+WorkingDirectory=/var/lib/taskbot
+Environment=HOME=/var/lib/taskbot
+UMask=0027
+ExecStart=/usr/local/bin/taskbot-runner --poll-steamgifts-orphan-keys --output-socket /run/pqpsteam/steamgifts-keys.sock
+TimeoutStartSec=3min
