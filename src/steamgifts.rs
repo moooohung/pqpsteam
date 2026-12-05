@@ -2211,6 +2211,21 @@ mod tests {
     }
 
     #[test]
+    fn the_consumer_accepts_the_live_reply_summary_and_extracts_its_key() {
+        let raw = RunnerComment {
+            id: "7lhybXh".into(),
+            html: include_str!("../tests/fixtures/steamgifts/live-reply-summary.html").into(),
+        };
+        let parsed = parse_comment(&raw, 123).unwrap();
+        assert_eq!(parsed.id, "7lhybXh");
+        assert_eq!(parsed.text, "ABCDE-FGHIJ-KLMNO");
+        assert!(!parsed.deleted);
+        let candidates = solve(&parsed.text, &parsed.author);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].key, "ABCDE-FGHIJ-KLMNO");
+    }
+
+    #[test]
     fn a_plain_key_is_redeemed_once_and_never_written_to_state_or_logs() {
         let (snapshot, state_path, vault_path) = paths("plain");
         let key = "ABCDE-FGHIJ-KLMNO";
