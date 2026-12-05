@@ -592,24 +592,29 @@ fn parse_indiedb(xml: &str, now: u64) -> Vec<Giveaway> {
         .collect()
 }
 
-/// The giveaways one list hands on this pass: not listed before, not for a game the account owns,
-/// and at most a few.
+/// The giveaways one list hands on this pass: not listed before and at most a few. Owned games
+/// stay eligible because their keys can still be given away. Free licenses are filtered later.
 /// The runner opens every link in a full browser, and the site sees each of those visits, so a
 /// pass takes at most `per_site` new giveaways of a site.
 fn pick(
     found: Vec<Giveaway>,
     seen: &BTreeSet<String>,
-    owned: &HashSet<u64>,
     per_site: usize,
 ) -> impl Iterator<Item = Giveaway> {
     found
         .into_iter()
-        .filter(move |g| !seen.contains(&g.id) && !g.appid.is_some_and(|a| owned.contains(&a)))
+        .filter(move |g| !seen.contains(&g.id))
         .take(per_site)
 }
 
 fn keyjoker_appid(page: &str) -> Option<u64> {
     KEYJOKER_STEAM_APP.captures(page)?[1].parse().ok()
+}
+
+fn keyjoker_pick(mut found: Vec<Giveaway>, owned: &HashSet<u64>, per_site: usize) -> Vec<Giveaway> {
+    found.sort_by_key(|g| g.appid.is_some_and(|appid| owned.contains(&appid)));
+    found.truncate(per_site);
+    found
 }
 
 fn scan_keyjoker(
@@ -642,15 +647,9 @@ fn scan_keyjoker(
                 continue;
             }
         }
-        if g.appid.is_some_and(|appid| owned.contains(&appid)) {
-            continue;
-        }
         out.push(g);
-        if out.len() == per_site {
-            break;
-        }
     }
-    out
+    keyjoker_pick(out, owned, per_site)
 }
 
 /// Reads once the list of each site switched on in `sites`.
@@ -670,7 +669,7 @@ pub fn scan(
                 let found = if list.key == "keyjoker" {
                     scan_keyjoker(found, browser, list, seen, owned, per_site, &mut errors)
                 } else {
-                    pick(found, seen, owned, per_site).collect()
+                    pick(found, seen, per_site).collect()
                 };
                 for mut g in found {
                     if let Err(e) = resolve_givee_promo(&mut g, |url| {
@@ -687,7 +686,7 @@ pub fn scan(
     }
     if sites.indiedb {
         match browser.get(INDIEDB_RSS, None) {
-            Ok(xml) => out.extend(pick(parse_indiedb(&xml, now), seen, owned, per_site)),
+            Ok(xml) => out.extend(pick(parse_indiedb(&xml, now), seen, per_site)),
             Err(e) => errors.push(format!("IndieDB: {e:#}")),
         }
     }
@@ -1104,7 +1103,7 @@ Each key will give you:
     }
 
     #[test]
-    fn a_pass_hands_on_a_few_new_unowned_giveaways_per_site() {
+    fn a_pass_hands_on_new_key_giveaways_including_owned_games_but_skips_owned_free_licenses() {
         let giveaway = |n: u32, appid: Option<u64>| Giveaway {
             id: format!("keyhub:{n}"),
             source: "KeyHub",
@@ -1127,12 +1126,41 @@ Each key will give you:
         };
         let seen = BTreeSet::from(["keyhub:1".to_string()]);
         let owned = HashSet::from([440]);
-        let got: Vec<Giveaway> = pick(found(), &seen, &owned, 3).collect();
-        assert_eq!(ids(&got), ["keyhub:2", "keyhub:4", "keyhub:5"]);
+        let got: Vec<Giveaway> = pick(found(), &seen, 3).collect();
+        assert_eq!(ids(&got), ["keyhub:2", "keyhub:3", "keyhub:4"]);
         // `pqpsteam.limits.new_giveaways_per_site` sets the count; 0 lists none.
-        let got: Vec<Giveaway> = pick(found(), &seen, &owned, 4).collect();
-        assert_eq!(ids(&got), ["keyhub:2", "keyhub:4", "keyhub:5", "keyhub:6"]);
-        assert_eq!(pick(found(), &seen, &owned, 0).count(), 0);
+        let got: Vec<Giveaway> = pick(found(), &seen, 4).collect();
+        assert_eq!(ids(&got), ["keyhub:2", "keyhub:3", "keyhub:4", "keyhub:5"]);
+        assert_eq!(pick(found(), &seen, 0).count(), 0);
+        let mut free_license = giveaway(8, Some(440));
+        free_license.license_appid = Some(440);
+        let listed = crate::listed(free_license, "Owned free game".into());
+        assert!(crate::unowned(&listed.licenses, &owned).is_empty());
+        let key_giveaway = giveaway(9, Some(440));
+        let listed = crate::listed(key_giveaway, "Owned game key".into());
+        assert!(listed.licenses.is_empty());
+    }
+
+    #[test]
+    fn keyjoker_spends_its_limited_slots_on_unowned_games_before_owned_key_giveaways() {
+        let giveaway = |n, appid| Giveaway {
+            id: format!("keyjoker:{n}"),
+            source: "KeyJoker",
+            title: String::new(),
+            url: format!("https://www.keyjoker.com/giveaways/{n}"),
+            appid: Some(appid),
+            license_appid: None,
+            text: String::new(),
+        };
+        let found = vec![giveaway(1, 440), giveaway(2, 20), giveaway(3, 30)];
+        let got = keyjoker_pick(found, &HashSet::from([440]), 2);
+        assert_eq!(ids(&got), ["keyjoker:2", "keyjoker:3"]);
+        let got = keyjoker_pick(
+            vec![giveaway(1, 440), giveaway(2, 20)],
+            &HashSet::from([440]),
+            2,
+        );
+        assert_eq!(ids(&got), ["keyjoker:2", "keyjoker:1"]);
     }
 
     #[test]

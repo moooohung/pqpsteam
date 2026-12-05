@@ -315,19 +315,6 @@ pub fn parse_fanatical_product(
         };
     }
 
-    if let Some(app_id) = doc
-        .get("steam")
-        .and_then(|s| s.get("id"))
-        .and_then(|v| v.as_u64())
-        && owned.contains(&app_id)
-    {
-        return SiteClassification {
-            status: Status::Owned,
-            detail: format!("이미 보유 중 (app/{app_id})"),
-            claim_url: Some(claim_url),
-        };
-    }
-
     if let Some(excluded) = doc.get("regions_excluded").and_then(|v| v.as_array())
         && excluded.iter().any(|r| {
             r.get("code")
@@ -382,6 +369,33 @@ pub fn parse_fanatical_product(
         };
     }
 
+    // Only a zero price in every listed currency shows the offer is free; a missing, empty or
+    // unrecognized price never leads to a free-checkout prompt.
+    let free = doc
+        .get("currentPrice")
+        .and_then(|v| v.as_object())
+        .is_some_and(|prices| !prices.is_empty() && prices.values().all(|v| v.as_u64() == Some(0)));
+    if !free {
+        return SiteClassification {
+            status: Status::Tracking,
+            detail: "Fanatical 가격 확인 불가 · 무료 여부 다시 확인".into(),
+            claim_url: Some(claim_url),
+        };
+    }
+
+    if let Some(app_id) = doc
+        .get("steam")
+        .and_then(|s| s.get("id"))
+        .and_then(|v| v.as_u64())
+        && owned.contains(&app_id)
+    {
+        return SiteClassification {
+            status: Status::NeedsYou,
+            detail: format!("이미 보유 중(app/{app_id}) · 키 수령 확인"),
+            claim_url: Some(claim_url),
+        };
+    }
+
     SiteClassification {
         status: Status::NeedsYou,
         detail: "Fanatical 한국 활성화 가능 · Turnstile/Steam 연동 확인 필요".into(),
@@ -395,12 +409,23 @@ pub fn inspect_fanatical(
     owned: &HashSet<u64>,
     now_unix: u64,
 ) -> SiteClassification {
-    let Some(slug) = extract_fanatical_slug(url) else {
-        return SiteClassification {
+    match fanatical_product(http, url) {
+        Ok(doc) => parse_fanatical_product(&doc, owned, now_unix, url.to_string()),
+        Err(detail) => SiteClassification {
             status: Status::NeedsYou,
-            detail: "Fanatical 로그인·Turnstile 확인 필요".into(),
+            detail,
             claim_url: Some(url.to_string()),
-        };
+        },
+    }
+}
+
+/// Fanatical's product record for `url`, or the owner-facing reason it could not be read.
+pub fn fanatical_product(
+    http: &reqwest::blocking::Client,
+    url: &str,
+) -> std::result::Result<serde_json::Value, String> {
+    let Some(slug) = extract_fanatical_slug(url) else {
+        return Err("Fanatical 로그인·Turnstile 확인 필요".into());
     };
     let api_url = format!("https://www.fanatical.com/api/products-group/{slug}/en");
     let mut last_status: Option<u16> = None;
@@ -435,24 +460,13 @@ pub fn inspect_fanatical(
     }
 
     let Some(resp) = resp_ok else {
-        let detail = match last_status {
+        return Err(match last_status {
             Some(code) => format!("Fanatical API {code} · 직접 확인 필요"),
             None => "Fanatical API 조회 실패 · 직접 확인 필요".into(),
-        };
-        return SiteClassification {
-            status: Status::NeedsYou,
-            detail,
-            claim_url: Some(url.to_string()),
-        };
+        });
     };
-    let Ok(doc) = resp.json::<serde_json::Value>() else {
-        return SiteClassification {
-            status: Status::NeedsYou,
-            detail: "Fanatical 응답 파싱 실패 · 직접 확인 필요".into(),
-            claim_url: Some(url.to_string()),
-        };
-    };
-    parse_fanatical_product(&doc, owned, now_unix, url.to_string())
+    resp.json::<serde_json::Value>()
+        .map_err(|_| "Fanatical 응답 파싱 실패 · 직접 확인 필요".into())
 }
 
 // ------------------------------------------------------------------ DungeonLoot
@@ -1282,7 +1296,8 @@ mod tests {
             1_700_000_000,
             "https://www.fanatical.com/en/game/x".into(),
         );
-        assert_eq!(res4.status, Status::Owned);
+        assert_eq!(res4.status, Status::NeedsYou);
+        assert!(res4.detail.contains("키 수령 확인"));
 
         let expired: serde_json::Value = serde_json::from_str(
             r#"{
@@ -1302,6 +1317,47 @@ mod tests {
             "https://www.fanatical.com/en/game/x".into(),
         );
         assert_eq!(res5.status, Status::NotFree);
+    }
+
+    #[test]
+    fn owned_fanatical_game_never_prompts_checkout_before_eligibility_checks() {
+        let base = r#"{"drm":{"steam":true},"steam":{"id":999},"regions_excluded":[],"regions_included":[],"currentPrice":{"USD":0},"availability":{"valid_until":"2099-12-31T23:59:00.000Z"}}"#;
+        let owned = HashSet::from([999]);
+        let url = "https://www.fanatical.com/en/game/x".to_string();
+        for (patch, expected) in [
+            (r#""currentPrice":{"USD":100}"#, Status::NotFree),
+            // No positive evidence of a zero price: never the free-checkout prompt.
+            (r#""currentPrice":{}"#, Status::Tracking),
+            (r#""currentPrice":{"USD":"0"}"#, Status::Tracking),
+            (r#""currentPrice":{"USD":0,"EUR":null}"#, Status::Tracking),
+            (r#""listPrice":{"USD":0}"#, Status::Tracking),
+            (
+                r#""availability":{"valid_until":"2020-01-01T00:00:00.000Z"}"#,
+                Status::NotFree,
+            ),
+            (
+                r#""regions_excluded":[{"code":"KR"}]"#,
+                Status::RegionLocked,
+            ),
+            (
+                r#""regions_included":[{"code":"US"}]"#,
+                Status::RegionLocked,
+            ),
+        ] {
+            let raw = base.replacen(r#""currentPrice":{"USD":0}"#, patch, 1);
+            let raw = if patch.starts_with("\"availability") {
+                base.replacen(
+                    r#""availability":{"valid_until":"2099-12-31T23:59:00.000Z"}"#,
+                    patch,
+                    1,
+                )
+            } else {
+                raw
+            };
+            let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let result = parse_fanatical_product(&doc, &owned, 1_700_000_000, url.clone());
+            assert_eq!(result.status, expected, "{patch}");
+        }
     }
 
     #[test]
