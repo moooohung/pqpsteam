@@ -151,6 +151,10 @@ impl Stash {
     }
 
     pub fn record(&mut self, offer: &Offer, key: &str, answer: &str, now: u64) -> Result<bool> {
+        // An orphan key is public in the thread, so anyone may take it before a giveaway would.
+        if offer.id.starts_with(crate::steamgifts::OFFER_PREFIX) {
+            return Ok(false);
+        }
         let hash = key_id(key);
         if self.keys.contains_key(&hash) {
             return Ok(false);
@@ -724,6 +728,31 @@ mod tests {
                 .record(&offer, "Q7RZK-4M2PX-9WBTD", answer, 8)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_public_orphan_key_is_never_stashed_for_a_giveaway() {
+        let path = std::env::temp_dir().join(format!("stash-orphan-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut stash = Stash::load(&path).unwrap();
+        let offer = Offer::new(
+            format!("{}Goflp5g:1a2b3c4d", crate::steamgifts::OFFER_PREFIX),
+            "SteamGifts",
+            "orphan".into(),
+            "https://www.steamgifts.com/go/comment/Goflp5g".into(),
+            Status::NeedsYou,
+            String::new(),
+        );
+        let answer = "<main> Key: Q7RZK-4M2PX-9WBTD | Status: Fail/AlreadyPurchased | Items: [113572, Conclusion]";
+        assert!(
+            !stash
+                .record(&offer, "Q7RZK-4M2PX-9WBTD", answer, 7)
+                .unwrap()
+        );
+        let mut offers = Vec::new();
+        stash.sync_public(&mut offers);
+        assert!(offers.is_empty());
+        assert!(!path.exists());
     }
 
     #[test]

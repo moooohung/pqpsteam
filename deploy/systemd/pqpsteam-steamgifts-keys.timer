@@ -1,0 +1,15 @@
+[Unit]
+Description=Watch the SteamGifts orphan-key thread every 30 minutes
+
+[Timer]
+Unit=taskbot-steamgifts-keys.service
+OnBootSec=30min
+OnUnitInactiveSec=30min
+RandomizedDelaySec=30min
+FixedRandomDelay=no
+AccuracySec=1sec
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+

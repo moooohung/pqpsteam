@@ -20,6 +20,7 @@ mod net;
 mod notify;
 mod settings;
 mod sites;
+mod steamgifts;
 mod stores;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -111,6 +112,12 @@ struct State {
     /// Hashes of browser-runner results already applied, so a re-read never overwrites newer state.
     #[serde(default)]
     taskbot_applied: BTreeSet<String>,
+    /// SteamGifts orphan-thread comments already read, by public permalink id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    steamgifts_comments: BTreeMap<String, steamgifts::CommentSeen>,
+    /// SHA-256 of every SteamGifts key sent to ASF, including failed and rate-limited attempts.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    steamgifts_attempted_keys: BTreeSet<String>,
     /// Offer links taskbot must visit once more after the schema-8 migration, as the runner reads
     /// them from the offer, with when the visit was asked for: only a runner row newer than that
     /// answers it.
@@ -2868,6 +2875,8 @@ struct Args {
     dry_run: bool,
     cookies: PathBuf,
     taskbot_results: PathBuf,
+    steamgifts_snapshot: PathBuf,
+    steamgifts_stdin: bool,
     steam_groups: PathBuf,
     settings: PathBuf,
     command: Command,
@@ -2876,6 +2885,8 @@ struct Args {
 enum Command {
     Hunt,
     AliExpressDaily,
+    /// Consumes only the SteamGifts orphan-key snapshot, for the dedicated near-real-time timer.
+    SteamGiftsKeys,
     ImportFgc(PathBuf),
     EpicLogin,
     /// Claims the free offer on one Epic store page, such as a free-to-play game.
@@ -2900,6 +2911,8 @@ where
         dry_run: false,
         cookies: PathBuf::from("/etc/pqpsteam/cookies"),
         taskbot_results: PathBuf::from("/var/lib/taskbot/results.json"),
+        steamgifts_snapshot: PathBuf::from(steamgifts::DEFAULT_SNAPSHOT),
+        steamgifts_stdin: false,
         steam_groups: PathBuf::from("/var/lib/taskbot/steam-groups.json"),
         settings: PathBuf::from(settings::PATH),
         command: Command::Hunt,
@@ -2933,6 +2946,14 @@ where
             "--taskbot-results" => {
                 args.taskbot_results = it.next().context("--taskbot-results needs a path")?.into()
             }
+            "--steamgifts-snapshot" => {
+                args.steamgifts_snapshot = it
+                    .next()
+                    .context("--steamgifts-snapshot needs a path")?
+                    .into()
+            }
+            "--steamgifts-stdin" => args.steamgifts_stdin = true,
+            "steamgifts-keys" => args.command = Command::SteamGiftsKeys,
             "--steam-groups" => {
                 args.steam_groups = it.next().context("--steam-groups needs a path")?.into()
             }
@@ -3014,6 +3035,60 @@ fn main() -> Result<()> {
     match &args.command {
         Command::Hunt => {}
         Command::AliExpressDaily => return run_aliexpress_daily(args),
+        Command::SteamGiftsKeys => {
+            let settings = settings::Settings::load(&args.settings);
+            if !settings.enabled {
+                println!("disabled in settings");
+                return Ok(());
+            }
+            let mut state = load_state(&args.state)?;
+            let asf = Asf::from_config(&args.asf_config, args.ipc.clone(), args.bot.clone())?;
+            let mut vault = steamgifts::Vault::load(&state_dir.join(steamgifts::KEYS_FILE))?;
+            let mut keys_left = if settings.stores.steam_keys {
+                settings.limits.max_keys_per_run
+            } else {
+                0
+            };
+            let mut key_rate_limited = false;
+            let report = if args.steamgifts_stdin {
+                steamgifts::consume_stdin(
+                    &asf,
+                    &mut state,
+                    &args.state,
+                    &mut vault,
+                    &mut keys_left,
+                    &mut key_rate_limited,
+                    args.dry_run,
+                )?
+            } else {
+                steamgifts::consume(
+                    &args.steamgifts_snapshot,
+                    &asf,
+                    &mut state,
+                    &args.state,
+                    &mut vault,
+                    &mut keys_left,
+                    &mut key_rate_limited,
+                    args.dry_run,
+                )?
+            };
+            if !args.dry_run {
+                save_state(&args.state, &state)?;
+            }
+            println!(
+                "SteamGifts orphan keys: {} comments, {} changed, {} queued, {} attempted{}",
+                report.comments,
+                report.changed,
+                report.queued,
+                report.attempted,
+                if report.rate_limited {
+                    " (rate limited)"
+                } else {
+                    ""
+                }
+            );
+            return Ok(());
+        }
         Command::DowngradeState(out) => {
             let raw = std::fs::read_to_string(&args.state)
                 .with_context(|| format!("reading {}", args.state.display()))?;
@@ -3063,6 +3138,7 @@ fn main() -> Result<()> {
     }
     let limits = settings.limits;
     let mut vault = KeyVault::load(&state_dir.join(REVEALED_KEYS_FILE))?;
+    let mut steamgifts_vault = steamgifts::Vault::load(&state_dir.join(steamgifts::KEYS_FILE))?;
     let accounts = sites::load_accounts(args.accounts_file.as_deref())?;
     let asf = Asf::from_config(&args.asf_config, args.ipc.clone(), args.bot.clone())?;
     let http = net::home()
@@ -3121,7 +3197,19 @@ fn main() -> Result<()> {
         0
     };
     let mut key_rate_limited = false;
-    // Kept keys go first: their stock is already spent.
+    if let Err(e) = steamgifts::consume(
+        &args.steamgifts_snapshot,
+        &asf,
+        &mut state,
+        &args.state,
+        &mut steamgifts_vault,
+        &mut keys_left,
+        &mut key_rate_limited,
+        args.dry_run,
+    ) {
+        errors.push(format!("SteamGifts orphan keys: {e:#}"));
+    }
+    // Other kept keys follow; their stock is already spent.
     if let Err(e) = settle_kept_keys(
         &asf,
         &mut state,
