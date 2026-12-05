@@ -63,6 +63,21 @@ static PAGES: LazyLock<Vec<(Regex, &'static str, &'static [&'static str])>> = La
             &[],
         ),
         (
+            r"https?://(?:www\.)?grabfreegame\.com/giveaway/([a-z0-9-]+-\d+)/?",
+            "https://www.grabfreegame.com/giveaway/",
+            &[],
+        ),
+        (
+            r"https?://(?:www\.)?bananatic\.com/(?:[a-z]{2}/)?giveaway/(\d+)/?",
+            "https://www.bananatic.com/eu/giveaway/",
+            &[],
+        ),
+        (
+            r"https?://(?:www\.)?keyjoker\.com/giveaways/([a-z0-9-]+)/?",
+            "https://www.keyjoker.com/giveaways/",
+            &[],
+        ),
+        (
             r"https?://give\.gamesforfarm\.com/game\?n=(\d+)",
             "https://give.gamesforfarm.com/game?n=",
             &[],
@@ -102,31 +117,63 @@ pub fn is_runner_page(url: &str) -> bool {
 }
 
 /// Sites auto-task runs on whose pages come only from posts, as no site list here reads them.
-const POSTED_AUTO_TASK_SITES: [&str; 2] = ["https://gleam.io/", "https://freeanywhere.net/"];
+const POSTED_AUTO_TASK_SITES: [&str; 1] = ["https://gleam.io/"];
 
 /// A page where auto-task's tasks lead to a key: a runner page but a Humble store product, which
-/// the runner claims into the Humble library, or a posted Gleam or FreeAnyWhere page.
+/// the runner claims into the Humble library, or a posted Gleam page.
 pub fn is_key_giveaway(url: &str) -> bool {
-    page_of(url).is_some_and(|page| !page.starts_with(HUMBLE_STORE))
-        || POSTED_AUTO_TASK_SITES
-            .iter()
-            .any(|site| url.starts_with(site))
+    unfinishable(url).is_none()
+        && (page_of(url).is_some_and(|page| !page.starts_with(HUMBLE_STORE))
+            || POSTED_AUTO_TASK_SITES
+                .iter()
+                .any(|site| url.starts_with(site)))
 }
 
 const HUMBLE_STORE: &str = "https://www.humblebundle.com/store/";
-const GAMESFORFARM: &str = "https://give.gamesforfarm.com/game?n=";
+const FREERU: &str = "https://freeru.cc/en/games/giveaways/games/";
+const FREEANYWHERE: &str = "https://freeanywhere.net/";
 
-/// The runner pages no runner can finish, with the status and the reason to record. On GamesForFarm
-/// auto-task does not run, and the site's own extension only checks tasks a person did (tried on a
-/// copy of the runner profile, 2026-11-30).
-pub fn unfinishable(page: &str) -> Option<(Status, &'static str)> {
-    page.starts_with(GAMESFORFARM).then_some((
-        Status::Failed,
-        "GamesForFarm: the browser runner cannot finish its giveaways; auto-task does not run there and the GamesForFarm extension only checks tasks a person did",
-    ))
+/// The runner pages no runner can finish, with the status and the reason to record. FreeRu no
+/// longer carries auto-task, and FreeAnyWhere now redirects to GamesForFarm.
+pub fn unfinishable(url: &str) -> Option<(Status, &'static str)> {
+    let page = page_of(url).unwrap_or_else(|| url.to_string());
+    if page.starts_with(FREEANYWHERE) {
+        Some((
+            Status::Failed,
+            "FreeAnyWhere: the browser runner cannot finish its giveaways because the site redirects to GamesForFarm",
+        ))
+    } else if page.starts_with(FREERU) {
+        Some((
+            Status::Failed,
+            "FreeRu: the browser runner cannot finish its giveaways because the pages no longer carry the auto-task integration",
+        ))
+    } else {
+        None
+    }
 }
 
 static STEAM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)steam|스팀").unwrap());
+// Steam and key within one phrase: GrabFreeGame's own cards read "STEAM game Gorky 17 Key GLOBAL".
+static STEAM_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:\bsteam\b|스팀)(?:[ \t:\-]+[\w'.]+){0,4}?[ \t:\-]*(?:\bkeys?\b|키)")
+        .unwrap()
+});
+static NEGATION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:no|not|without|never)\b").unwrap());
+static NO_STEAM_KEY_BEFORE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:no|not|without|never)\s+(?:an?\s+|any\s+)?$").unwrap());
+static NO_STEAM_KEY_AFTER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*(?:is\s+|are\s+)?not\s+(?:required|needed|necessary)\b").unwrap()
+});
+
+/// Whether `text` names a Steam key as something given, not one it says is not needed.
+fn names_steam_key(text: &str) -> bool {
+    STEAM_KEY.find_iter(text).any(|m| {
+        !NEGATION.is_match(m.as_str())
+            && !NO_STEAM_KEY_BEFORE.is_match(&text[..m.start()])
+            && !NO_STEAM_KEY_AFTER.is_match(&text[m.end()..])
+    })
+}
 static FREE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)free|giveaway|免费|限免|喜加一|무료|공짜|나눔|100\s*%").unwrap()
 });
@@ -143,9 +190,10 @@ pub fn names_steam(title: &str, text: &str) -> bool {
 
 /// Whether runner page `page` may go to the runner: only a free Steam game or DLC key on a page a
 /// runner can finish does. Its announcement (`title` and `text`) names Steam and says nothing of
-/// another platform, it is no GamerPower "Other" giveaway (`kind`), and a Humble store page, which
-/// sells as much as it gives, is announced as free in `title` or comes from a giveaway list. A
-/// refusal is the status and the reason to record.
+/// another platform. GrabFreeGame also lists codes redeemed inside other games, so there Steam
+/// must name the prize as a key. It is no GamerPower "Other" giveaway (`kind`), and a Humble store
+/// page, which sells as much as it gives, is announced as free in `title` or comes from a giveaway
+/// list. A refusal is the status and the reason to record.
 pub fn for_runner(
     page: &str,
     title: &str,
@@ -156,7 +204,11 @@ pub fn for_runner(
     if let Some(refusal) = unfinishable(page) {
         return Err(refusal);
     }
-    if !names_steam(title, text) || kind.eq_ignore_ascii_case("other") {
+    if !names_steam(title, text)
+        || (page.starts_with("https://www.grabfreegame.com/")
+            && !names_steam_key(&format!("{title}\n{text}")))
+        || kind.eq_ignore_ascii_case("other")
+    {
         return Err((Status::NotSteam, NOT_CONFIRMED_STEAM));
     }
     if page.starts_with(HUMBLE_STORE) && !from_giveaway_list && !FREE.is_match(title) {
@@ -187,10 +239,12 @@ struct List {
     key: &'static str,
     source: &'static str,
     url: &'static str,
+    /// A separate page listing only running giveaways, when the main list also carries old ones.
+    active: Option<&'static str>,
     /// The running giveaways: from the first marker to the second, or to the page's end.
     running: (&'static str, &'static str),
     /// Starts each giveaway's card.
-    card: &'static str,
+    card: Regex,
     /// The giveaway's id in its card.
     id: Regex,
     /// Its page; `{}` is the id.
@@ -198,6 +252,12 @@ struct List {
     title: Option<Regex>,
     /// A card is taken only when this matches it.
     wanted: Option<Regex>,
+}
+
+impl List {
+    fn running_url(&self) -> &'static str {
+        self.active.unwrap_or(self.url)
+    }
 }
 
 /// Opium Pulses shows signed-out visitors an empty list, GiveawayHopper and SweepWidget's own
@@ -210,8 +270,9 @@ static LISTS: LazyLock<Vec<List>> = LazyLock::new(|| {
             key: "keyhub",
             source: "KeyHub",
             url: "https://key-hub.eu/",
+            active: None,
             running: ("Active giveaways", "Finished Giveaways"),
-            card: r#"class="card""#,
+            card: re(r#"class="card""#),
             id: re(r#"href="/giveaway/(\d+)""#),
             page: "https://key-hub.eu/giveaway/{}",
             title: None,
@@ -221,19 +282,21 @@ static LISTS: LazyLock<Vec<List>> = LazyLock::new(|| {
             key: "giveawaysu",
             source: "GiveAway.su",
             url: "https://giveaway.su/",
+            active: None,
             running: ("All active Steam key giveaways", "<footer"),
-            card: r#"href="/giveaway/view/"#,
+            card: re(r#"href="/giveaway/view/"#),
             id: re(r"^(\d+)"),
             page: "https://giveaway.su/giveaway/view/{}",
-            title: Some(re(r#"vertical-align-middle">([^<]+)<"#)),
+            title: Some(re(r#"vertical-align-middle"[^>]*>\s*([^<]+?)\s*<"#)),
             wanted: None,
         },
         List {
             key: "givee",
             source: "Givee.Club",
             url: "https://givee.club/en",
+            active: None,
             running: ("All active giveaways", "<footer"),
-            card: r#"href="/event/"#,
+            card: re(r#"href="/event/"#),
             id: re(r"^(\d+)"),
             page: "https://givee.club/en/event/{}",
             title: Some(re(r#"vertical-align-middle">([^<]+)<"#)),
@@ -243,8 +306,9 @@ static LISTS: LazyLock<Vec<List>> = LazyLock::new(|| {
             key: "opquests",
             source: "OPQuests",
             url: "https://opquests.com/",
+            active: None,
             running: ("Steam Game Quests", "<footer"),
-            card: "data-quest-card",
+            card: re("data-quest-card"),
             id: re(r#"opquests\.com/quests/(\d+)""#),
             page: "https://opquests.com/quests/{}",
             title: Some(re(r#"<div class="py-4">([^<]+)<"#)),
@@ -254,11 +318,60 @@ static LISTS: LazyLock<Vec<List>> = LazyLock::new(|| {
             )),
         },
         List {
+            key: "grabfreegame",
+            source: "GrabFreeGame",
+            url: "https://www.grabfreegame.com/",
+            active: Some("https://www.grabfreegame.com/active/"),
+            running: ("<ul class=\"giveaways\">", "<footer"),
+            card: re(r#"<li(?:\s[^>]*)?>"#),
+            id: re(r#"href="https://www\.grabfreegame\.com/giveaway/([a-z0-9-]+-\d+)/""#),
+            page: "https://www.grabfreegame.com/giveaway/{}",
+            title: Some(re(r#"<span class="name">([^<]+)</span>"#)),
+            wanted: Some(re("keys left")),
+        },
+        List {
+            key: "bananatic",
+            source: "Bananatic",
+            url: "https://www.bananatic.com/eu/giveaway/",
+            active: None,
+            running: ("<ul class=\"giveaways\">", "<footer"),
+            card: re(r#"<li(?:\s[^>]*)?>"#),
+            id: re(r#"href="https://www\.bananatic\.com/eu/giveaway/(\d+)/""#),
+            page: "https://www.bananatic.com/eu/giveaway/{}",
+            title: Some(re(r#"<span class="name">([^<]+)</span>"#)),
+            wanted: Some(re("keys left")),
+        },
+        List {
+            key: "gamesforfarm",
+            source: "GamesForFarm",
+            url: "https://give.gamesforfarm.com/",
+            active: None,
+            running: ("Active giveaways", "<footer"),
+            card: re(r#"class="razdachi__card"#),
+            id: re(r#"href="/game\?n=(\d+)""#),
+            page: "https://give.gamesforfarm.com/game?n={}",
+            title: Some(re(r#"class="card-content__title">([^<]+)</a>"#)),
+            wanted: Some(re(r#"alt="steam""#)),
+        },
+        List {
+            key: "keyjoker",
+            source: "KeyJoker",
+            url: "https://www.keyjoker.com/",
+            active: None,
+            running: ("Instant Steam Key Giveaways", "<footer"),
+            card: re(r#"class="card game-card mb-4""#),
+            id: re(r#"href="https://www\.keyjoker\.com/giveaways/([a-z0-9-]+)""#),
+            page: "https://www.keyjoker.com/giveaways/{}",
+            title: Some(re(r#"class="card-header">([^<]+)</h5>"#)),
+            wanted: None,
+        },
+        List {
             key: "freeru",
             source: "FreeRu",
             url: "https://freeru.cc/en/games/giveaways/games",
+            active: None,
             running: (r#"class="giveaway-card""#, "<footer"),
-            card: r#"class="giveaway-card""#,
+            card: re(r#"class="giveaway-card""#),
             id: re(r#"href="/en/games/giveaways/games/([a-z0-9-]+)""#),
             page: "https://freeru.cc/en/games/giveaways/games/{}",
             title: Some(re(r#"giveaway-card__title"[^>]*>([^<]+)<"#)),
@@ -268,8 +381,9 @@ static LISTS: LazyLock<Vec<List>> = LazyLock::new(|| {
             key: "sweepwidget",
             source: "SweepWidget",
             url: "https://sweepwidget.com/giveaways/",
+            active: None,
             running: ("giveaway-grid", "<footer"),
-            card: r#"class="card-title"#,
+            card: re(r#"class="card-title(?:\s[^"]*)?""#),
             id: re(r#"sweepwidget\.com/giveaways/(\d+-[a-z0-9]+)""#),
             page: "https://sweepwidget.com/view/{}",
             title: Some(re(r#"giveaways/\d+-[a-z0-9]+">([^<]+)<"#)),
@@ -278,6 +392,37 @@ static LISTS: LazyLock<Vec<List>> = LazyLock::new(|| {
         },
     ]
 });
+
+pub fn list_url(key: &str) -> Option<&'static str> {
+    LISTS
+        .iter()
+        .find(|list| list.key == key)
+        .map(List::running_url)
+}
+
+pub fn list_source(key: &str) -> Option<&'static str> {
+    LISTS
+        .iter()
+        .find(|list| list.key == key)
+        .map(|list| list.source)
+}
+
+pub fn list_key(page: &str) -> Option<&'static str> {
+    LISTS
+        .iter()
+        .find(|list| page.starts_with(list.url.trim_end_matches('/')))
+        .map(|list| list.key)
+}
+
+/// The giveaways the list `key` shows as running, or none when the page is no such list: it lacks
+/// the running section's start or end marker. An empty section, or one whose cards all fail the
+/// list's filter (OPQuests' rank and keys), is read and runs none.
+pub fn running_urls(key: &str, page: &str) -> Option<BTreeSet<String>> {
+    let list = LISTS.iter().find(|list| list.key == key)?;
+    let start = page.find(list.running.0)?;
+    page[start..].find(list.running.1)?;
+    Some(parse(list, page).into_iter().map(|g| g.url).collect())
+}
 
 /// A link without its scheme, `www.`, query, fragment and trailing slash, lowercased.
 fn bare(url: &str) -> String {
@@ -293,7 +438,8 @@ fn bare(url: &str) -> String {
 static LISTED_PAGES: LazyLock<HashSet<String>> = LazyLock::new(|| {
     let lists: HashSet<String> = LISTS
         .iter()
-        .map(|l| bare(l.url))
+        .flat_map(|l| [l.url, l.running_url()])
+        .map(bare)
         .chain([bare("https://www.indiedb.com/giveaways")])
         .collect();
     let beside = PAGES.iter().flat_map(|(_, page, site_pages)| {
@@ -321,6 +467,8 @@ static RSS_DESCRIPTION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<description>(.*?)</description>").unwrap());
 
 static STEAM_APP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"steam/apps/(\d+)/").unwrap());
+static KEYJOKER_STEAM_APP: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"store\.steampowered\.com/app/(\d+)").unwrap());
 static GIVEE_INSTALL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"\bhref="steam://install/([1-9][0-9]*)""#).unwrap());
 
@@ -380,8 +528,8 @@ fn title_text(html: &str) -> String {
 
 fn parse(list: &List, page: &str) -> Vec<Giveaway> {
     let running = crate::between(page, list.running.0, list.running.1);
-    running
-        .split(list.card)
+    list.card
+        .split(running)
         .skip(1)
         .filter(|card| list.wanted.as_ref().is_none_or(|w| w.is_match(card)))
         .filter_map(|card| {
@@ -444,20 +592,64 @@ fn parse_indiedb(xml: &str, now: u64) -> Vec<Giveaway> {
         .collect()
 }
 
-/// The giveaways one list hands on this pass: not listed before, not for a game the account owns,
-/// and at most a few.
+/// The giveaways one list hands on this pass: not listed before and at most a few. Owned games
+/// stay eligible because their keys can still be given away. Free licenses are filtered later.
 /// The runner opens every link in a full browser, and the site sees each of those visits, so a
 /// pass takes at most `per_site` new giveaways of a site.
 fn pick(
     found: Vec<Giveaway>,
     seen: &BTreeSet<String>,
-    owned: &HashSet<u64>,
     per_site: usize,
 ) -> impl Iterator<Item = Giveaway> {
     found
         .into_iter()
-        .filter(move |g| !seen.contains(&g.id) && !g.appid.is_some_and(|a| owned.contains(&a)))
+        .filter(move |g| !seen.contains(&g.id))
         .take(per_site)
+}
+
+fn keyjoker_appid(page: &str) -> Option<u64> {
+    KEYJOKER_STEAM_APP.captures(page)?[1].parse().ok()
+}
+
+fn keyjoker_pick(mut found: Vec<Giveaway>, owned: &HashSet<u64>, per_site: usize) -> Vec<Giveaway> {
+    found.sort_by_key(|g| g.appid.is_some_and(|appid| owned.contains(&appid)));
+    found.truncate(per_site);
+    found
+}
+
+fn scan_keyjoker(
+    found: Vec<Giveaway>,
+    browser: &Browser,
+    list: &List,
+    seen: &BTreeSet<String>,
+    owned: &HashSet<u64>,
+    per_site: usize,
+    errors: &mut Vec<String>,
+) -> Vec<Giveaway> {
+    let mut out = Vec::new();
+    if per_site == 0 {
+        return out;
+    }
+    for mut g in found {
+        if seen.contains(&g.id) {
+            continue;
+        }
+        match browser.get(&g.url, Some(list.url)) {
+            Ok(page) => match keyjoker_appid(&page) {
+                Some(appid) => g.appid = Some(appid),
+                None => {
+                    errors.push(format!("{}: the giveaway page named no Steam app", g.id));
+                    continue;
+                }
+            },
+            Err(e) => {
+                errors.push(format!("{}: {e:#}", g.id));
+                continue;
+            }
+        }
+        out.push(g);
+    }
+    keyjoker_pick(out, owned, per_site)
 }
 
 /// Reads once the list of each site switched on in `sites`.
@@ -471,12 +663,18 @@ pub fn scan(
 ) -> (Vec<Giveaway>, Vec<String>) {
     let (mut out, mut errors) = (Vec::new(), Vec::new());
     for list in LISTS.iter().filter(|l| sites.get(l.key)) {
-        match browser.get(list.url, None) {
+        match browser.get(list.running_url(), None) {
             Ok(page) => {
-                for mut g in pick(parse(list, &page), seen, owned, per_site) {
-                    if let Err(e) =
-                        resolve_givee_promo(&mut g, |url| browser.get(url, Some(list.url)))
-                    {
+                let found = parse(list, &page);
+                let found = if list.key == "keyjoker" {
+                    scan_keyjoker(found, browser, list, seen, owned, per_site, &mut errors)
+                } else {
+                    pick(found, seen, per_site).collect()
+                };
+                for mut g in found {
+                    if let Err(e) = resolve_givee_promo(&mut g, |url| {
+                        browser.get(url, Some(list.running_url()))
+                    }) {
                         errors.push(format!("{}: {e:#}", g.id));
                         continue;
                     }
@@ -488,7 +686,7 @@ pub fn scan(
     }
     if sites.indiedb {
         match browser.get(INDIEDB_RSS, None) {
-            Ok(xml) => out.extend(pick(parse_indiedb(&xml, now), seen, owned, per_site)),
+            Ok(xml) => out.extend(pick(parse_indiedb(&xml, now), seen, per_site)),
             Err(e) => errors.push(format!("IndieDB: {e:#}")),
         }
     }
@@ -530,6 +728,23 @@ mod tests {
             page("https://www.humblebundle.com/store/x-game?hmb_source=gamerpower").as_deref(),
             Some("https://www.humblebundle.com/store/x-game")
         );
+        assert_eq!(
+            page("https://www.grabfreegame.com/giveaway/my-memory-of-us-steam-free-287/")
+                .as_deref(),
+            Some("https://www.grabfreegame.com/giveaway/my-memory-of-us-steam-free-287")
+        );
+        assert_eq!(
+            page("https://www.bananatic.com/de/giveaway/28/").as_deref(),
+            Some("https://www.bananatic.com/eu/giveaway/28")
+        );
+        assert_eq!(
+            page("https://www.keyjoker.com/giveaways/assassin-of-dombardos").as_deref(),
+            Some("https://www.keyjoker.com/giveaways/assassin-of-dombardos")
+        );
+        assert_eq!(
+            page("https://give.gamesforfarm.com/game?n=209").as_deref(),
+            Some("https://give.gamesforfarm.com/game?n=209")
+        );
         for not_a_giveaway in [
             "https://www.humblebundle.com/store/search?sort=discount",
             "https://www.humblebundle.com/store/api/search",
@@ -567,8 +782,9 @@ mod tests {
         );
 
         let giveawaysu = r#"<h1>All active Steam key giveaways</h1>
-            <a href="/giveaway/view/2115" class="giveaway-item"><div class="vertical-align-middle"> Volcanic Blocks </div>
-            <img src="https://steamcdn-a.akamaihd.net/steam/apps/912760/header.jpg?t=1"></a><footer>"#;
+            <a href="/giveaway/view/2115" class="giveaway-item">
+              <div class="giveaway-title"><div class="vertical-align"><div class="vertical-align-middle"> Volcanic Blocks </div></div></div>
+              <img src="https://steamcdn-a.akamaihd.net/steam/apps/912760/header.jpg?t=1"></a><footer>"#;
         let got = parse(list("giveawaysu"), giveawaysu);
         assert_eq!(
             (got[0].title.as_str(), got[0].appid),
@@ -610,12 +826,116 @@ mod tests {
         );
 
         let sweepwidget = r#"<div class="giveaway-grid">
-            <h3 class="card-title text-lg"> <a href="https://sweepwidget.com/giveaways/102434-wfvkh3e9"> 10 Steam keys Giveaway </a></h3>
+            <h3 class="card-title text-lg font-semibold mb-2"> <a href="https://sweepwidget.com/giveaways/102434-wfvkh3e9"> 10 Steam keys Giveaway </a></h3>
+            <h3 class="card-title-extra"> <a href="https://sweepwidget.com/giveaways/103276-abcdefgh"> Not a Steam card title </a></h3>
             <h3 class="card-title text-lg"> <a href="https://sweepwidget.com/giveaways/103277-vtmslewf"> Win a Dyson Airsmooth </a></h3>"#;
         assert_eq!(
             ids(&parse(list("sweepwidget"), sweepwidget)),
             ["sweepwidget:102434-wfvkh3e9"]
         );
+
+        let grabfreegame = r#"<ul class="giveaways"><li><span class="name">My Memory of Us STEAM FREE</span><p>Pick up STEAM game My Memory of Us GLOBAL</p><span class="left">keys left <b>12</b></span><a href="https://www.grabfreegame.com/giveaway/my-memory-of-us-steam-free-287/">Enter</a></li><li class="complete"><span class="name">Old Steam game</span><span class="left">Ended</span><a href="https://www.grabfreegame.com/giveaway/old-steam-game-1/">Enter</a></li></ul><footer>"#;
+        let got = parse(list("grabfreegame"), grabfreegame);
+        assert_eq!(ids(&got), ["grabfreegame:my-memory-of-us-steam-free-287"]);
+        assert_eq!(got[0].title, "My Memory of Us STEAM FREE");
+
+        let bananatic = r#"<ul class="giveaways"><li><span class="name">Deponia: The Complete Journey</span><p>Finish 3 simple quests and get Deponia: The Complete Journey - Steam Key</p><span class="left">keys left <b>97</b></span><a href="https://www.bananatic.com/eu/giveaway/28/">Enter</a></li><li class="complete"><span class="name">Old game</span><span class="left">Ended</span><a href="https://www.bananatic.com/eu/giveaway/27/">Enter</a></li></ul><footer>"#;
+        let got = parse(list("bananatic"), bananatic);
+        assert_eq!(ids(&got), ["bananatic:28"]);
+        assert_eq!(got[0].url, "https://www.bananatic.com/eu/giveaway/28");
+
+        let gamesforfarm = r#"<h2>Active giveaways</h2><div class="razdachi__card "><div class="razdachi__card-content"><a href="/game?n=209" class="card-content__title">Puzzles Raccoons</a><div class="card-content__platforms"><img src="/assets/images/icons-2/steam.png" alt="steam"></div></div></div><div class="razdachi__card "><a href="/game?n=208" class="card-content__title">Browser game</a><img src="/assets/images/icons-2/site.png" alt="site"></div><footer>"#;
+        let got = parse(list("gamesforfarm"), gamesforfarm);
+        assert_eq!(ids(&got), ["gamesforfarm:209"]);
+        assert_eq!(got[0].url, "https://give.gamesforfarm.com/game?n=209");
+
+        let keyjoker = r#"<h1>Instant Steam Key Giveaways</h1><div class="card game-card mb-4"><h5 class="card-header">Assassin Of Dombardos</h5><div class="card-body"><a href="https://www.keyjoker.com/giveaways/assassin-of-dombardos"><img src="game.jpg"></a></div></div><footer>"#;
+        let got = parse(list("keyjoker"), keyjoker);
+        assert_eq!(ids(&got), ["keyjoker:assassin-of-dombardos"]);
+        assert_eq!(
+            got[0].url,
+            "https://www.keyjoker.com/giveaways/assassin-of-dombardos"
+        );
+    }
+
+    #[test]
+    fn grabfreegame_reads_the_active_list_and_only_steam_key_cards_reach_the_runner() {
+        let active = "https://www.grabfreegame.com/active/";
+        assert_eq!(list_url("grabfreegame"), Some(active));
+        assert!(is_listed_site_page("https://www.grabfreegame.com/"));
+        assert!(is_listed_site_page(active));
+        let html = r#"<ul class="giveaways">
+            <li><span class="name">Active Steam Key Game</span><p>Pick up a Steam key</p><span class="left">keys left <b>12</b></span><a href="https://www.grabfreegame.com/giveaway/active-steam-key-game-278/">Enter</a></li>
+            <li><span class="name">Free DLC Codes For Clash Mutants Vs Pirates</span><p>An in-game code</p><span class="left">keys left <b>1398</b></span><a href="https://www.grabfreegame.com/giveaway/free-dlc-codes-for-clash-mutants-vs-pirates-279/">Enter</a></li></ul><footer>"#;
+        let got = parse(list("grabfreegame"), html);
+        assert_eq!(
+            ids(&got),
+            [
+                "grabfreegame:active-steam-key-game-278",
+                "grabfreegame:free-dlc-codes-for-clash-mutants-vs-pirates-279",
+            ]
+        );
+        let verdicts: Vec<_> = got
+            .iter()
+            .map(|g| for_runner(&g.url, &g.title, &g.text, "", true))
+            .collect();
+        assert!(verdicts[0].is_ok());
+        assert_eq!(verdicts[1].unwrap_err().0, Status::NotSteam);
+        let running = running_urls("grabfreegame", html).unwrap();
+        assert!(!running.contains(
+            "https://www.grabfreegame.com/giveaway/used-keys-included-no-replacements-free-god-vs-zombies-steam-keys-162"
+        ));
+
+        // https://www.grabfreegame.com/active/ and the linked card, fetched 2026-12-04.
+        let live_card = r#"<ul class="giveaways">
+            <li><span class="name">Free DLC Codes For Clash Mutants Vs Pirates</span><p>Free Clash Mutants Vs Pirates DLC Codes
+
+Download and open the game and click the redeem code button, put your gift code, and enjoy!
+Clash: Mutants vs Pirates - Third-Person MOBA Blending Sci-fi and
+Fantasy announced Today!
+
+Each key will give you:
+1- Cute Soldier Avatar
+2-50 Orbs
+3- 300 Gold
+4- &quot;Pro noob&quot; Title</p><span class="left">keys left <b>1398</b></span><a href="https://www.grabfreegame.com/giveaway/free-dlc-codes-for-clash-mutants-vs-pirates-279/">Enter</a></li></ul><footer>"#;
+        let got = parse(list("grabfreegame"), live_card);
+        assert_eq!(
+            ids(&got),
+            ["grabfreegame:free-dlc-codes-for-clash-mutants-vs-pirates-279"]
+        );
+        let verdict = for_runner(&got[0].url, &got[0].title, &got[0].text, "", true);
+        assert_eq!(verdict.unwrap_err().0, Status::NotSteam);
+        let steam_mention = format!("{}\n<p>Available on Steam</p>", got[0].text);
+        let verdict = for_runner(&got[0].url, &got[0].title, &steam_mention, "", true);
+        assert_eq!(verdict.unwrap_err().0, Status::NotSteam);
+
+        // GrabFreeGame's own card wording for a Steam key (its ended "Gorky 17" giveaway).
+        let card = "https://www.grabfreegame.com/giveaway/free-gorky-17-steam-key-100/";
+        assert!(for_runner(card, "STEAM game Gorky 17 Key GLOBAL", "", "", true).is_ok());
+        assert!(for_runner(card, "Free Steam Key", "", "", true).is_ok());
+        for negated in [
+            "Free skin for Steam players, no Steam key required",
+            "Free skin for Steam players no Steam key required",
+            "Mobile gift code, Steam key not required",
+        ] {
+            assert_eq!(
+                for_runner(card, negated, "", "", true).unwrap_err().0,
+                Status::NotSteam,
+                "{negated}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_keyjoker_page_names_the_steam_app_the_account_must_not_own() {
+        assert_eq!(
+            keyjoker_appid(
+                r#"<a href="https://store.steampowered.com/app/4546240/">View this game on Steam</a>"#
+            ),
+            Some(4546240)
+        );
+        assert_eq!(keyjoker_appid("<h1>No Steam link</h1>"), None);
     }
 
     #[test]
@@ -656,7 +976,7 @@ mod tests {
     fn only_a_free_steam_key_goes_to_the_runner() {
         let keyhub = "https://key-hub.eu/giveaway/128";
         let steam_post =
-            r#"《X》 <a href="https://store.steampowered.com/app/10/">Steam</a> key-hub.eu"#;
+            r#"《X》 <a href="https://store.steampowered.com/app/10/">Steam key</a> key-hub.eu"#;
         let refusal = |verdict: std::result::Result<(), (Status, &str)>| verdict.err().map(|r| r.0);
         assert_eq!(
             refusal(for_runner(keyhub, "KeyHub送X", steam_post, "", false)),
@@ -710,18 +1030,43 @@ mod tests {
             refusal(for_runner(humble, "X", "PC, Steam", "Game", true)),
             None
         );
-        // No runner finishes a GamesForFarm giveaway, however Steam it is.
-        let gamesforfarm = page(r#"<a href="https://give.gamesforfarm.com/game?n=209">"#).unwrap();
-        assert_eq!(
-            refusal(for_runner(
-                &gamesforfarm,
-                "Puzzles Raccoons",
-                steam_post,
-                "Game",
-                true
-            )),
-            Some(Status::Failed)
-        );
+        for runner_page in [
+            "https://www.grabfreegame.com/giveaway/my-memory-of-us-steam-free-287/",
+            "https://www.bananatic.com/eu/giveaway/28/",
+            "https://give.gamesforfarm.com/game?n=209",
+            "https://www.keyjoker.com/giveaways/assassin-of-dombardos",
+        ] {
+            assert_eq!(
+                refusal(for_runner(
+                    runner_page,
+                    "Steam game",
+                    steam_post,
+                    "Game",
+                    true
+                )),
+                None,
+                "{runner_page}"
+            );
+        }
+        // No runner finishes these giveaways, however Steam they are.
+        for unfinishable in ["https://freeru.cc/en/games/giveaways/games/bigrandomsteam"] {
+            assert_eq!(
+                refusal(for_runner(
+                    unfinishable,
+                    "Puzzles Raccoons",
+                    steam_post,
+                    "Game",
+                    true
+                )),
+                Some(Status::Failed)
+            );
+        }
+        assert!(is_key_giveaway("https://give.gamesforfarm.com/game?n=209"));
+        assert!(!is_key_giveaway("https://freeanywhere.net/222"));
+        assert!(!is_key_giveaway(
+            "https://freeru.cc/en/games/giveaways/games/bigrandomsteam"
+        ));
+        assert!(unfinishable("https://freeanywhere.net/222").is_some());
     }
 
     #[test]
@@ -758,7 +1103,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pass_hands_on_a_few_new_unowned_giveaways_per_site() {
+    fn a_pass_hands_on_new_key_giveaways_including_owned_games_but_skips_owned_free_licenses() {
         let giveaway = |n: u32, appid: Option<u64>| Giveaway {
             id: format!("keyhub:{n}"),
             source: "KeyHub",
@@ -781,12 +1126,41 @@ mod tests {
         };
         let seen = BTreeSet::from(["keyhub:1".to_string()]);
         let owned = HashSet::from([440]);
-        let got: Vec<Giveaway> = pick(found(), &seen, &owned, 3).collect();
-        assert_eq!(ids(&got), ["keyhub:2", "keyhub:4", "keyhub:5"]);
+        let got: Vec<Giveaway> = pick(found(), &seen, 3).collect();
+        assert_eq!(ids(&got), ["keyhub:2", "keyhub:3", "keyhub:4"]);
         // `pqpsteam.limits.new_giveaways_per_site` sets the count; 0 lists none.
-        let got: Vec<Giveaway> = pick(found(), &seen, &owned, 4).collect();
-        assert_eq!(ids(&got), ["keyhub:2", "keyhub:4", "keyhub:5", "keyhub:6"]);
-        assert_eq!(pick(found(), &seen, &owned, 0).count(), 0);
+        let got: Vec<Giveaway> = pick(found(), &seen, 4).collect();
+        assert_eq!(ids(&got), ["keyhub:2", "keyhub:3", "keyhub:4", "keyhub:5"]);
+        assert_eq!(pick(found(), &seen, 0).count(), 0);
+        let mut free_license = giveaway(8, Some(440));
+        free_license.license_appid = Some(440);
+        let listed = crate::listed(free_license, "Owned free game".into());
+        assert!(crate::unowned(&listed.licenses, &owned).is_empty());
+        let key_giveaway = giveaway(9, Some(440));
+        let listed = crate::listed(key_giveaway, "Owned game key".into());
+        assert!(listed.licenses.is_empty());
+    }
+
+    #[test]
+    fn keyjoker_spends_its_limited_slots_on_unowned_games_before_owned_key_giveaways() {
+        let giveaway = |n, appid| Giveaway {
+            id: format!("keyjoker:{n}"),
+            source: "KeyJoker",
+            title: String::new(),
+            url: format!("https://www.keyjoker.com/giveaways/{n}"),
+            appid: Some(appid),
+            license_appid: None,
+            text: String::new(),
+        };
+        let found = vec![giveaway(1, 440), giveaway(2, 20), giveaway(3, 30)];
+        let got = keyjoker_pick(found, &HashSet::from([440]), 2);
+        assert_eq!(ids(&got), ["keyjoker:2", "keyjoker:3"]);
+        let got = keyjoker_pick(
+            vec![giveaway(1, 440), giveaway(2, 20)],
+            &HashSet::from([440]),
+            2,
+        );
+        assert_eq!(ids(&got), ["keyjoker:2", "keyjoker:1"]);
     }
 
     #[test]

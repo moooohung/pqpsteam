@@ -81,6 +81,16 @@ impl Session {
         Ok(Some(Self { http, jar, cookies }))
     }
 
+    pub(crate) fn get_bytes(&self, url: &str) -> Result<Vec<u8>> {
+        Ok(self
+            .http
+            .get(url)
+            .send()?
+            .error_for_status()?
+            .bytes()?
+            .to_vec())
+    }
+
     fn cookie(&self, name: &str) -> Option<&str> {
         self.cookies
             .iter()
@@ -331,6 +341,12 @@ fn indiegala_outcome(answer: &str) -> (Status, String) {
     }
 }
 
+fn indiegala_owned(page: &str) -> bool {
+    plain(page)
+        .to_ascii_lowercase()
+        .contains("just go to your library")
+}
+
 /// Every freebie on freebies.indiegala.com, added to the IndieGala library.
 pub fn indiegala(dir: &Path, settled: &HashSet<String>) -> StoreRun {
     pass(
@@ -365,10 +381,7 @@ pub fn indiegala(dir: &Path, settled: &HashSet<String>) -> StoreRun {
                     .filter(|t| !t.is_empty())
                     .unwrap_or_else(|| title_from_slug(&slug, '-'));
                 let Some(add) = IG_ADD.find(&page) else {
-                    if page
-                        .to_ascii_lowercase()
-                        .contains("just go to your library")
-                    {
+                    if indiegala_owned(&page) {
                         run.offers.push(Offer::new(
                             id,
                             "IndieGala",
@@ -419,6 +432,10 @@ const COIN_ASAC: &str = "2E2280406IM61M8MG1F2FB";
 const COIN_PLAY_CODE: &str = "COIN_CHANNEL_2.0";
 const SIGN_LIST: &str = "mtop.aliexpress.coin.channel.sign.list";
 const SIGN_EXECUTE: &str = "mtop.aliexpress.coin.channel.sign.execute";
+// coin-index/2.3.88/index.js reads data.result.manualReceivePrizeList from this query and
+// receives an offered prize with prizeRecordId and playCode.
+const SIGN_MODEL_QUERY_LIST: &str = "mtop.aliexpress.social.interactive.sign.model.query.list";
+const SIGN_RECEIVE_PRIZE: &str = "mtop.aliexpress.social.interactive.sign.user.receive.prize";
 
 /// How AliExpress's mtop gateway answered one call.
 #[derive(Debug, PartialEq)]
@@ -535,13 +552,26 @@ struct CoinDay {
     done: bool,
 }
 
-fn coin_today(data: &Value) -> Option<CoinDay> {
-    let list = if data["data"].is_object() {
+/// The extra manual prize the coin page offers after check-in. Its status values are the page's
+/// `waitReceive`, `received` and `restrictedReceive`.
+#[derive(Debug, PartialEq)]
+struct CoinBonus {
+    date: u64,
+    prize_record_id: String,
+}
+
+fn coin_list(data: &Value) -> &Value {
+    if data["data"].is_object() {
         &data["data"]
-    } else {
+    } else if data["result"].is_object() {
         &data["result"]
-    };
-    let today = list["signQuerySequenceNodeList"][0]["dailySignNodeList"]
+    } else {
+        data
+    }
+}
+
+fn coin_today(data: &Value) -> Option<CoinDay> {
+    let today = coin_list(data)["signQuerySequenceNodeList"][0]["dailySignNodeList"]
         .as_array()?
         .iter()
         .find(|day| day["calendarDayDistance"] == 0)?;
@@ -555,6 +585,58 @@ fn coin_today(data: &Value) -> Option<CoinDay> {
     })
 }
 
+#[cfg(test)]
+fn coin_tomorrow_start(data: &Value) -> Option<u64> {
+    coin_list(data)["tomorrowStartMills"].as_u64()
+}
+
+fn coin_bonus(data: &Value, date: u64, now_millis: u64) -> Option<CoinBonus> {
+    let bonus = data["result"]["manualReceivePrizeList"]
+        .as_array()?
+        .first()?;
+    (bonus["prizeRecordStatus"] == "waitReceive"
+        && bonus["useEndTime"]
+            .as_u64()
+            .is_some_and(|end| end > now_millis))
+    .then(|| {
+        let prize_record_id = bonus["prizeRecordId"].as_str()?;
+        (!prize_record_id.is_empty()).then(|| CoinBonus {
+            date,
+            prize_record_id: prize_record_id.to_string(),
+        })
+    })?
+}
+
+/// The zone of `deploy/pqpsteam-aliexpress.timer`.
+pub const COIN_RESET_ZONE: &str = "America/Los_Angeles";
+
+/// Whether the account's next reset, as the sign model query reports it, is a midnight in the
+/// timer's zone on its own date, so daylight saving is taken from that date.
+fn coin_reset_matches_la(data: &Value) -> Option<bool> {
+    let reset = i64::try_from(coin_list(data)["tomorrowStartMills"].as_u64()?).ok()?;
+    let at = jiff::Timestamp::from_millisecond(reset)
+        .ok()?
+        .in_tz(COIN_RESET_ZONE)
+        .ok()?;
+    Some(at.time() == jiff::civil::Time::midnight())
+}
+
+fn verify_coin_reset(data: &Value) {
+    let reset = coin_list(data)["tomorrowStartMills"].as_u64();
+    let local = coin_list(data)["useLocalZone"].as_bool();
+    match coin_reset_matches_la(data) {
+        Some(true) => println!(
+            "AliExpress reset: tomorrowStartMills={reset:?}, useLocalZone={local:?} is midnight in {COIN_RESET_ZONE}"
+        ),
+        Some(false) => eprintln!(
+            "AliExpress reset: tomorrowStartMills={reset:?}, useLocalZone={local:?} is not midnight in {COIN_RESET_ZONE}; adjust deploy/pqpsteam-aliexpress.timer"
+        ),
+        None => eprintln!(
+            "AliExpress reset: the sign model query carried no usable tomorrowStartMills ({reset:?}); the {COIN_RESET_ZONE} timer stays unverified"
+        ),
+    }
+}
+
 /// An AliExpress answer only the owner can clear, such as a lost sign-in or a slider, in the
 /// browser the jar came from.
 fn coin_check(reason: &str) -> Offer {
@@ -566,9 +648,10 @@ fn coin_check(reason: &str) -> Offer {
     offer
 }
 
-/// AliExpress's daily check-in coins, collected when today's check-in is still open; with
-/// `claim` off it only says what it would collect.
-pub fn aliexpress(dir: &Path, settled: &HashSet<String>, claim: bool) -> StoreRun {
+/// AliExpress's daily check-in coins, collected when today's check-in is still open. `claim` is
+/// asked right before each request that collects; while it says no, the pass only says what it
+/// would collect.
+pub fn aliexpress(dir: &Path, settled: &HashSet<String>, claim: &dyn Fn() -> bool) -> StoreRun {
     pass("aliexpress", "AliExpress", COIN_PAGE, dir, |s, run| {
         aliexpress_pass(s, ACS, settled, claim, run)
     })
@@ -578,7 +661,7 @@ fn aliexpress_pass(
     s: &Session,
     acs: &str,
     settled: &HashSet<String>,
-    claim: bool,
+    claim: &dyn Fn() -> bool,
     run: &mut StoreRun,
 ) -> Result<()> {
     let list = || {
@@ -589,55 +672,119 @@ fn aliexpress_pass(
             &json!({ "playCode": COIN_PLAY_CODE, "asac": COIN_ASAC, "from": "" }),
         )
     };
-    let day = match list()? {
-        Ok(data) => coin_today(&data).context("AliExpress 출석 목록에 오늘이 없음")?,
+    let first = match list()? {
+        Ok(data) => data,
         Err(reason) => {
             run.offers.push(coin_check(&reason));
             return Ok(());
         }
     };
+    let day = coin_today(&first).context("AliExpress 출석 목록에 오늘이 없음")?;
     let id = format!("aliexpress:{}", day.date);
-    if settled.contains(&id) {
+    if !settled.contains(&id) {
+        let (status, detail) = if day.done {
+            (Status::Owned, "오늘 출석은 이미 끝남".to_string())
+        } else if !claim() {
+            println!(
+                "AliExpress would check in for {} coins ({}); not claiming in this pass",
+                day.coins, day.date
+            );
+            return Ok(());
+        } else {
+            let signed_at = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+            let data = json!({ "playCode": COIN_PLAY_CODE, "signTimeMills": signed_at, "asac": COIN_ASAC });
+            if let Err(reason) = mtop(s, acs, SIGN_EXECUTE, &data)? {
+                run.offers.push(coin_check(&reason));
+                return Ok(());
+            }
+            // The check-in went through, so the day is settled whatever the list says next: a
+            // confirmation that fails must never lead to a second check-in.
+            let detail = match list() {
+                Ok(Ok(data)) if coin_today(&data).is_some_and(|d| d.date == day.date && d.done) => {
+                    "출석 완료".to_string()
+                }
+                Ok(Ok(_)) => "출석 요청 성공 · 목록에는 아직 출석이 안 보임".to_string(),
+                Ok(Err(reason)) => {
+                    run.offers.push(coin_check(&reason));
+                    format!("출석 요청 성공 · 목록 확인 응답 '{reason}'")
+                }
+                Err(e) => format!("출석 요청 성공 · 목록 확인 실패: {e:#}"),
+            };
+            (Status::Claimed, detail)
+        };
+        run.offers.push(Offer::new(
+            id,
+            "AliExpress",
+            format!("AliExpress 출석 코인 {}개", day.coins),
+            COIN_PAGE.into(),
+            status,
+            detail,
+        ));
+    }
+
+    if run
+        .offers
+        .iter()
+        .any(|offer| offer.id == "signin:aliexpress")
+    {
         return Ok(());
     }
-    let (status, detail) = if day.done {
-        (Status::Owned, "오늘 출석은 이미 끝남".to_string())
-    } else if !claim {
-        println!(
-            "dry run: AliExpress would check in for {} coins ({})",
-            day.coins, day.date
-        );
+    let bonus_id = format!("aliexpress:bonus:{}", day.date);
+    if settled.contains(&bonus_id) {
         return Ok(());
-    } else {
-        let signed_at = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
-        let data =
-            json!({ "playCode": COIN_PLAY_CODE, "signTimeMills": signed_at, "asac": COIN_ASAC });
-        if let Err(reason) = mtop(s, acs, SIGN_EXECUTE, &data)? {
+    }
+    let model = mtop(
+        s,
+        acs,
+        SIGN_MODEL_QUERY_LIST,
+        &json!({
+            "playCode": COIN_PLAY_CODE,
+            "currency": "USD",
+            "locale": "en_US",
+            "aeCurrency": "USD",
+            "aeRegion": "US",
+            "channelFrom": "unkown",
+            "aeLocale": "en_US",
+            "_lang": "en_US",
+            "_currency": "USD",
+            "asac": COIN_ASAC
+        }),
+    )?;
+    let model = match model {
+        Ok(data) => data,
+        Err(reason) => {
             run.offers.push(coin_check(&reason));
             return Ok(());
         }
-        // The check-in went through, so the day is settled whatever the list says next: a
-        // confirmation that fails must never lead to a second check-in.
-        let detail = match list() {
-            Ok(Ok(data)) if coin_today(&data).is_some_and(|d| d.date == day.date && d.done) => {
-                "출석 완료".to_string()
-            }
-            Ok(Ok(_)) => "출석 요청 성공 · 목록에는 아직 출석이 안 보임".to_string(),
-            Ok(Err(reason)) => {
-                run.offers.push(coin_check(&reason));
-                format!("출석 요청 성공 · 목록 확인 응답 '{reason}'")
-            }
-            Err(e) => format!("출석 요청 성공 · 목록 확인 실패: {e:#}"),
-        };
-        (Status::Claimed, detail)
     };
+    verify_coin_reset(&model);
+    let now_millis = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+    let Some(bonus) = coin_bonus(&model, day.date, now_millis) else {
+        return Ok(());
+    };
+    if !claim() {
+        println!(
+            "AliExpress would receive bonus prize {}; not claiming in this pass",
+            bonus.prize_record_id
+        );
+        return Ok(());
+    }
+    if let Err(reason) = mtop(
+        s,
+        acs,
+        SIGN_RECEIVE_PRIZE,
+        &json!({ "prizeRecordId": bonus.prize_record_id, "playCode": COIN_PLAY_CODE }),
+    )? {
+        run.offers.push(coin_check(&reason));
+        return Ok(());
+    }
     run.offers.push(Offer::new(
-        id,
+        bonus_id,
         "AliExpress",
-        format!("AliExpress 출석 코인 {}개", day.coins),
+        "AliExpress 추가 출석 보상".into(),
         COIN_PAGE.into(),
-        status,
-        detail,
+        Status::Claimed,
+        "추가 출석 보상 요청 성공".into(),
     ));
     Ok(())
 }
@@ -1470,6 +1617,15 @@ mod tests {
     }
 
     #[test]
+    fn indiegala_owned_page_is_recognized_across_markup_and_whitespace() {
+        assert!(indiegala_owned(
+            r#"<div>Just
+                    <strong>go to your</strong>   library</div>"#
+        ));
+        assert!(!indiegala_owned(r#"<button>ADD TO LIBRARY</button>"#));
+    }
+
+    #[test]
     fn exported_token_cookie_is_decoded_and_keys_are_found_in_fanatical_answers() {
         assert_eq!(percent_decode("Bearer%20abc%2Edef"), "Bearer abc.def");
         let answer = json!({ "data": { "status": "revealed", "key": "Q7RZK-4M2PX-9WBTD" } });
@@ -1547,7 +1703,7 @@ mod tests {
     #[test]
     fn a_store_whose_jar_was_never_pushed_asks_the_owner_to_sign_in() {
         let dir = std::env::temp_dir().join(format!("pqpsteam-no-jars-{}", std::process::id()));
-        let ali = aliexpress(&dir, &HashSet::new(), true);
+        let ali = aliexpress(&dir, &HashSet::new(), &|| true);
         let unity = unity(&dir, &HashSet::new());
         for (run, id) in [(ali, "signin:aliexpress"), (unity, "signin:unity")] {
             assert!(run.errors.is_empty(), "{:?}", run.errors);
@@ -1566,18 +1722,37 @@ mod tests {
             .unwrap_or_default()
     }
 
-    fn coin_list(today_done: bool) -> String {
+    fn coin_list_shape(today_done: bool) -> String {
         let day = |distance: i64, date: u64, done: bool| {
             json!({ "calendarDayDistance": distance, "signResultList": [{
                 "signDate": date, "signSuccess": done, "prizeInfoList": [{ "prizeAmount": 40 }] }] })
         };
-        let list = json!({ "signQuerySequenceNodeList": [{ "dailySignNodeList": [
-            day(-1, 20261128, true),
-            day(0, 20261129, today_done),
-            day(1, 20261130, false),
-        ] }] });
+        let list = json!({
+            "signQuerySequenceNodeList": [{ "dailySignNodeList": [
+                day(-1, 20261128, true),
+                day(0, 20261129, today_done),
+                day(1, 20261130, false),
+            ] }]
+        });
         json!({ "ret": ["SUCCESS::调用成功"], "data": { "data": list, "success": true } })
             .to_string()
+    }
+
+    fn coin_model_shape(bonus_status: Option<&str>, bonus_end: u64) -> String {
+        let result = json!({
+            "tomorrowStartMills": 1796112000000_u64,
+            "useLocalZone": false,
+            "manualReceivePrizeList": bonus_status.map(|status| json!([{
+                "prizeRecordId": "bonus-record-1", "prizeRecordStatus": status,
+                "useEndTime": bonus_end
+            }])).unwrap_or_else(|| json!([]))
+        });
+        json!({ "ret": ["SUCCESS::调用成功"], "data": { "result": result, "success": true } })
+            .to_string()
+    }
+
+    fn coin_list(today_done: bool) -> String {
+        coin_list_shape(today_done)
     }
 
     /// An mtop gateway for the coin page: it refuses calls not signed with the session's token and
@@ -1612,6 +1787,16 @@ mod tests {
                         .to_string(),
                 );
             }
+            if path.contains("sign.user.receive.prize") {
+                return (
+                    200,
+                    json!({ "ret": ["SUCCESS::调用成功"], "data": { "success": true } })
+                        .to_string(),
+                );
+            }
+            if path.contains("sign.model.query.list") {
+                return (200, coin_model_shape(None, 0));
+            }
             (200, coin_list(signed.load(Ordering::SeqCst)))
         })
     }
@@ -1629,7 +1814,7 @@ mod tests {
             &[("_m_h5_tk", &format!("{MTOP_TOKEN}_1796000000000"))],
         );
         let mut run = StoreRun::default();
-        if let Err(e) = aliexpress_pass(&s, gateway, settled, claim, &mut run) {
+        if let Err(e) = aliexpress_pass(&s, gateway, settled, &|| claim, &mut run) {
             run.errors.push(format!("{e:#}"));
         }
         run
@@ -1648,6 +1833,30 @@ mod tests {
             .count()
     }
 
+    fn receives(requests: &std::sync::Mutex<Vec<String>>) -> usize {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.contains("sign.user.receive.prize"))
+            .count()
+    }
+
+    fn model_queries(requests: &std::sync::Mutex<Vec<String>>) -> usize {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.contains("sign.model.query.list"))
+            .count()
+    }
+
+    fn coin_form_json(request: &str) -> Value {
+        let body = request.splitn(3, ' ').nth(2).unwrap_or_default();
+        let data = body.strip_prefix("data=").unwrap_or(body);
+        serde_json::from_str(&percent_decode(data)).unwrap()
+    }
+
     #[test]
     fn aliexpress_checks_in_once_and_confirms_it_on_the_list() {
         let (gateway, requests) = coin_gateway(false, |_, _| None);
@@ -1658,6 +1867,236 @@ mod tests {
         assert_eq!(run.offers[0].status, Status::Claimed);
         assert!(run.offers[0].title.contains("40"));
         assert_eq!(executes(&requests), 1);
+    }
+
+    #[test]
+    fn aliexpress_reads_the_coin_pages_reset_and_manual_prize_shape() {
+        let list: Value = serde_json::from_str(&coin_list_shape(true)).unwrap();
+        let Mtop::Done(list) = mtop_answer(&list) else {
+            panic!("check-in list was not successful");
+        };
+        assert!(coin_bonus(&list, 20261129, 1_796_000_000_000).is_none());
+        let open: Value =
+            serde_json::from_str(&coin_model_shape(Some("waitReceive"), 4_000_000_000_000))
+                .unwrap();
+        let Mtop::Done(open) = mtop_answer(&open) else {
+            panic!("sign model query was not successful");
+        };
+        assert_eq!(coin_tomorrow_start(&open), Some(1796112000000));
+        assert_eq!(
+            coin_bonus(&open, 20261129, 1_796_000_000_000),
+            Some(CoinBonus {
+                date: 20261129,
+                prize_record_id: "bonus-record-1".into(),
+            })
+        );
+        for (status, end) in [
+            ("received", 4_000_000_000_000),
+            ("restrictedReceive", 4_000_000_000_000),
+            ("waitReceive", 1_796_000_000_000),
+        ] {
+            let closed: Value = serde_json::from_str(&coin_model_shape(Some(status), end)).unwrap();
+            let Mtop::Done(closed) = mtop_answer(&closed) else {
+                panic!("check-in list was not successful");
+            };
+            assert_eq!(coin_bonus(&closed, 20261129, 1_796_000_000_000), None);
+        }
+    }
+
+    #[test]
+    fn aliexpress_reset_is_checked_against_the_account_timestamp() {
+        // Instants and their Los Angeles wall times come from .NET's Pacific Standard Time zone.
+        for (reset, expected) in [
+            // 2026-12-02 08:00 UTC = 00:00 PST
+            (1796198400000_u64, true),
+            // 2026-07-02 07:00 UTC = 00:00 PDT
+            (1782975600000_u64, true),
+            // 2026-12-02 07:00 UTC = 23:00 PST the day before
+            (1796194800000_u64, false),
+            // 2026-07-02 08:00 UTC = 01:00 PDT
+            (1782979200000_u64, false),
+            // 2026-12-01 06:00 UTC = 22:00 PST the day before
+            (1796104800000_u64, false),
+        ] {
+            let data = json!({ "result": { "tomorrowStartMills": reset, "useLocalZone": false } });
+            assert_eq!(
+                coin_reset_matches_la(&data),
+                Some(expected),
+                "reset={reset}"
+            );
+        }
+        assert_eq!(coin_reset_matches_la(&json!({ "result": {} })), None);
+    }
+
+    #[test]
+    fn aliexpress_asks_for_permission_again_after_each_answer_that_precedes_a_claim() {
+        // `crossed` turns on once the gateway has answered `at`: the pass reached the reset while
+        // that request was out, so the regular hunt's permission now says no.
+        let run_crossing = |at: &'static str| {
+            let crossed = Arc::new(AtomicBool::new(false));
+            let flag = crossed.clone();
+            let (gateway, requests) = coin_gateway(false, move |path, signed| {
+                if path.contains(at) {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                if path.contains("sign.list") {
+                    Some((200, coin_list_shape(signed)))
+                } else if path.contains("sign.model.query.list") {
+                    let bonus = signed.then_some("waitReceive");
+                    Some((200, coin_model_shape(bonus, 4_000_000_000_000)))
+                } else {
+                    None
+                }
+            });
+            let s = session(
+                &gateway,
+                &[("_m_h5_tk", &format!("{MTOP_TOKEN}_1796000000000"))],
+            );
+            let mut run = StoreRun::default();
+            aliexpress_pass(
+                &s,
+                &gateway,
+                &HashSet::new(),
+                &|| !crossed.load(Ordering::SeqCst),
+                &mut run,
+            )
+            .unwrap();
+            (executes(&requests), receives(&requests))
+        };
+        assert_eq!(run_crossing("sign.list"), (0, 0));
+        assert_eq!(run_crossing("sign.model.query.list"), (1, 0));
+    }
+
+    #[test]
+    fn aliexpress_receives_the_post_check_in_bonus_once_per_day() {
+        let (gateway, requests) = coin_gateway(false, |path, signed| {
+            if path.contains("sign.list") {
+                Some((200, coin_list_shape(signed)))
+            } else if path.contains("sign.model.query.list") {
+                let bonus = signed.then_some("waitReceive");
+                Some((200, coin_model_shape(bonus, 4_000_000_000_000)))
+            } else {
+                None
+            }
+        });
+        let first = coin_run(&gateway, true);
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+        assert_eq!(first.offers.len(), 2);
+        assert_eq!(first.offers[0].id, "aliexpress:20261129");
+        assert_eq!(first.offers[1].id, "aliexpress:bonus:20261129");
+        assert_eq!(first.offers[1].status, Status::Claimed);
+        assert_eq!(executes(&requests), 1);
+        assert_eq!(model_queries(&requests), 1);
+        assert_eq!(receives(&requests), 1);
+        assert!(requests.lock().unwrap().iter().any(|r| {
+            if !r.contains("sign.model.query.list") {
+                return false;
+            }
+            let request = coin_form_json(r);
+            request["playCode"] == "COIN_CHANNEL_2.0"
+                && request["asac"] == COIN_ASAC
+                && request["channelFrom"] == "unkown"
+                && request["aeLocale"] == "en_US"
+        }));
+        assert!(requests.lock().unwrap().iter().any(|r| {
+            if !r.contains("sign.user.receive.prize") {
+                return false;
+            }
+            let request = coin_form_json(r);
+            request["prizeRecordId"] == "bonus-record-1"
+                && request["playCode"] == "COIN_CHANNEL_2.0"
+        }));
+
+        let mut state = crate::State::default();
+        for offer in first.offers {
+            crate::record(&mut state, offer);
+        }
+        let later = coin_run_with(&gateway, &crate::settled(&state), true);
+        assert!(later.errors.is_empty(), "{:?}", later.errors);
+        assert!(later.offers.is_empty());
+        assert_eq!(executes(&requests), 1);
+        assert_eq!(model_queries(&requests), 1);
+        assert_eq!(receives(&requests), 1);
+    }
+
+    #[test]
+    fn aliexpress_bonus_is_claimed_only_while_wait_receive_and_unexpired() {
+        for (status, end, expected) in [
+            (Some("waitReceive"), 4_000_000_000_000, 1),
+            (Some("received"), 4_000_000_000_000, 0),
+            (Some("restrictedReceive"), 4_000_000_000_000, 0),
+            (Some("waitReceive"), 1_796_000_000_000, 0),
+            (None, 0, 0),
+        ] {
+            let (gateway, requests) = coin_gateway(true, move |path, _| {
+                if path.contains("sign.list") {
+                    Some((200, coin_list_shape(true)))
+                } else {
+                    (path.contains("sign.model.query.list"))
+                        .then(|| (200, coin_model_shape(status, end)))
+                }
+            });
+            let run = coin_run(&gateway, true);
+            assert!(run.errors.is_empty(), "{status:?}: {:?}", run.errors);
+            assert_eq!(receives(&requests), expected, "{status:?}");
+            assert_eq!(executes(&requests), 0);
+        }
+    }
+
+    #[test]
+    fn aliexpress_bonus_refusal_waits_for_the_owner() {
+        let (gateway, requests) = coin_gateway(true, |path, _| {
+            if path.contains("sign.user.receive.prize") {
+                Some(mtop_ret("FAIL_BIZ_RISK_CONTROL::风控拦截"))
+            } else if path.contains("sign.model.query.list") {
+                Some((
+                    200,
+                    coin_model_shape(Some("waitReceive"), 4_000_000_000_000),
+                ))
+            } else {
+                Some((200, coin_list_shape(true)))
+            }
+        });
+        let run = coin_run(&gateway, true);
+        assert!(run.errors.is_empty(), "{:?}", run.errors);
+        assert_eq!(run.offers.len(), 2);
+        assert_eq!(run.offers[0].id, "aliexpress:20261129");
+        assert_eq!(run.offers[0].status, Status::Owned);
+        assert_eq!(run.offers[1].id, "signin:aliexpress");
+        assert_eq!(run.offers[1].status, Status::NeedsYou);
+        assert_eq!(receives(&requests), 1);
+    }
+
+    #[test]
+    fn aliexpress_confirmation_that_needs_the_owner_stops_before_the_bonus_query() {
+        for answer in [
+            mtop_ret("FAIL_BIZ_RISK_CONTROL::风控拦截"),
+            mtop_ret("FAIL_SYS_SESSION_EXPIRED::Session过期"),
+            (200, "<html>Please slide to verify</html>".into()),
+        ] {
+            let (gateway, requests) = coin_gateway(false, move |path, signed| {
+                if path.contains("sign.list") && signed {
+                    Some(answer.clone())
+                } else if path.contains("sign.model.query.list") {
+                    Some((
+                        200,
+                        coin_model_shape(Some("waitReceive"), 4_000_000_000_000),
+                    ))
+                } else {
+                    None
+                }
+            });
+            let run = coin_run(&gateway, true);
+            assert!(run.errors.is_empty(), "{:?}", run.errors);
+            assert_eq!(run.offers.len(), 2);
+            assert_eq!(run.offers[0].id, "signin:aliexpress");
+            assert_eq!(run.offers[0].status, Status::NeedsYou);
+            assert_eq!(run.offers[1].id, "aliexpress:20261129");
+            assert_eq!(run.offers[1].status, Status::Claimed);
+            assert_eq!(executes(&requests), 1);
+            assert_eq!(model_queries(&requests), 0);
+            assert_eq!(receives(&requests), 0);
+        }
     }
 
     #[test]
