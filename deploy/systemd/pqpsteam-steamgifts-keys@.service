@@ -1,0 +1,22 @@
+[Unit]
+Description=Redeem confident Steam keys from one SteamGifts orphan-key snapshot
+After=network-online.target asf.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=asf
+SupplementaryGroups=taskbot
+ExecStart=/usr/bin/flock --nonblock --conflict-exit-code 0 /var/lib/pqpsteam/pqpsteam.lock /usr/local/bin/pqpsteam steamgifts-keys --steamgifts-stdin
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+StateDirectory=pqpsteam
+StateDirectoryMode=0755
+UMask=0022
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadOnlyPaths=/opt/asf/config
+LoadCredential=accounts:/etc/pqpsteam/accounts.json

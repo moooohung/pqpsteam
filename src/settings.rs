@@ -13,6 +13,7 @@ pub struct Settings {
     pub enabled: bool,
     pub hunt_interval_minutes: u64,
     pub notify_discord: bool,
+    pub create_owned_key_giveaways: bool,
     pub sources: Sources,
     pub stores: Stores,
     pub sites: Sites,
@@ -230,6 +231,7 @@ impl Settings {
             enabled: d.bool("pqpsteam.enabled", true),
             hunt_interval_minutes: d.int("pqpsteam.hunt_interval_minutes", 30, 30, 1440),
             notify_discord: d.bool("pqpsteam.notify_discord", false),
+            create_owned_key_giveaways: d.bool("pqpsteam.stash.create_owned_key_giveaways", false),
             sources: Sources {
                 gamerpower: d.bool("pqpsteam.sources.gamerpower", true),
                 keylol: d.bool("pqpsteam.sources.keylol", true),
@@ -346,6 +348,7 @@ mod tests {
             "schema_version": 1,
             "pqpsteam": {
                 "enabled": false, "hunt_interval_minutes": 120, "notify_discord": true,
+                "stash": { "create_owned_key_giveaways": true },
                 "sources": { "gamerpower": false, "keylol": false, "dcinside": false, "ruliweb": false,
                     "quasarzone": false, "arca": false, "clien": false, "dungeonloot": false,
                     "steam_specials": false, "indiegamebundles": false, "cheapshark": false },
@@ -367,12 +370,18 @@ mod tests {
     }
 
     #[test]
+    fn owned_key_giveaway_creation_is_opt_in() {
+        assert!(!Settings::default().create_owned_key_giveaways);
+    }
+
+    #[test]
     fn every_field_is_read_from_the_file() {
         let (s, fell_back) = Settings::from_doc(&changed());
         assert!(fell_back.is_empty(), "{fell_back:?}");
         assert!(!s.enabled);
         assert_eq!(s.hunt_interval_minutes, 120);
         assert!(s.notify_discord);
+        assert!(s.create_owned_key_giveaways);
         let off = |b: bool| !b;
         let so = s.sources;
         for (id, v) in [
