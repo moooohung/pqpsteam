@@ -15,6 +15,7 @@ mod epic;
 mod fgc;
 mod giveaways;
 mod groups;
+mod key_stash;
 mod net;
 mod notify;
 mod settings;
@@ -32,8 +33,8 @@ use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(crate) const UA: &str = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36";
-// 8: failed runner offers confirmed still running get one retry.
-const CURRENT_SCHEMA_VERSION: u32 = 8;
+// 9: owned Fanatical games requeue for their keys; owned-key giveaways stay eligible.
+const CURRENT_SCHEMA_VERSION: u32 = 9;
 const ROUTE_CACHE_TTL_SECS: u64 = 14 * 86_400;
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -130,6 +131,9 @@ struct State {
     /// Free-to-play bases Steam did not grant for a free DLC; their DLCs are asked for directly.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     refused_f2p_bases: BTreeSet<u64>,
+    /// Owner-only keys, excluded from every serialization of this dashboard state.
+    #[serde(skip)]
+    stash: key_stash::Stash,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -483,6 +487,7 @@ struct DedupKeys {
     steam: Option<String>,
     target: Option<String>,
     title: Option<String>,
+    licensed: bool,
 }
 
 impl DedupKeys {
@@ -493,6 +498,7 @@ impl DedupKeys {
                 .map(|c| sites::canonical_external_target(c).unwrap_or_else(|| runner_key(c)))
                 .or_else(|| sites::canonical_external_target(url)),
             title: normalize_offer_title(title),
+            licensed: !licenses.is_empty(),
         }
     }
 
@@ -501,11 +507,14 @@ impl DedupKeys {
     }
 
     /// Two offers claimed on different pages are different giveaways, even under one title.
+    /// A title alone never joins a Steam license to a giveaway that hands out a key, whether or not
+    /// its key is known yet: owning the license does not make the key giveaway the same offer.
     fn shared_with(&self, other: &Self) -> bool {
         let same = |a: &Option<String>, b: &Option<String>| a.is_some() && a == b;
         same(&self.steam, &other.steam)
             || same(&self.target, &other.target)
             || (same(&self.title, &other.title)
+                && self.licensed == other.licensed
                 && (self.target.is_none() || other.target.is_none()))
     }
 }
@@ -579,12 +588,15 @@ fn merge_offer_pair(existing: &mut Offer, mut incoming: Offer) {
     }
 }
 
+fn dedup_compatible(existing: &Offer, incoming: &Offer) -> bool {
+    DedupKeys::of_offer(existing).shared_with(&DedupKeys::of_offer(incoming))
+}
+
 fn upsert_offer(offers: &mut Vec<Offer>, incoming: Offer) {
-    let inc_keys = DedupKeys::of_offer(&incoming);
     if !awaits_dungeonloot_account(&incoming)
-        && let Some(idx) = offers.iter().position(|cur| {
-            !awaits_dungeonloot_account(cur) && DedupKeys::of_offer(cur).shared_with(&inc_keys)
-        })
+        && let Some(idx) = offers
+            .iter()
+            .position(|cur| !awaits_dungeonloot_account(cur) && dedup_compatible(cur, &incoming))
     {
         merge_offer_pair(&mut offers[idx], incoming);
         return;
@@ -1307,6 +1319,7 @@ impl Redeemed {
 fn redeem_keys(
     asf: &Asf,
     state: &mut State,
+    offer: &Offer,
     fresh_keys: &[String],
     keys_left: &mut usize,
     key_rate_limited: &mut bool,
@@ -1334,7 +1347,10 @@ fn redeem_keys(
             .unwrap_or_default();
         match status.as_str() {
             "OK" => out.granted = true,
-            "AlreadyPurchased" => out.owned = true,
+            "AlreadyPurchased" => {
+                out.owned = true;
+                state.stash.record(offer, key, &answer, now())?;
+            }
             "RateLimited" => {
                 *key_rate_limited = true;
                 out.retry = true;
@@ -1628,9 +1644,18 @@ fn settle_kept_keys(
         let (status, detail) = if state.tried_keys.contains(&key_id(&kept.key)) {
             (Status::Owned, "보관한 키는 이미 Steam에 등록함".to_string())
         } else {
+            let source = Offer::new(
+                id.clone(),
+                &kept.source,
+                kept.title.clone(),
+                kept.url.clone(),
+                Status::NeedsYou,
+                String::new(),
+            );
             let redeemed = redeem_keys(
                 asf,
                 state,
+                &source,
                 std::slice::from_ref(&kept.key),
                 keys_left,
                 key_rate_limited,
@@ -1726,14 +1751,9 @@ fn settle_fanatical(
         };
         let (status, detail, keys) = match key {
             None => {
-                let class = sites::inspect_fanatical(http, &url, owned, run_now);
-                let detail = if class.status == Status::NeedsYou {
-                    "Fanatical 무료 결제(장바구니)는 직접 · 주문이 끝나면 키를 Steam에 자동 등록"
-                        .into()
-                } else {
-                    class.detail
-                };
-                (class.status, detail, Vec::new())
+                let product = sites::fanatical_product(http, &url);
+                let (status, detail) = fanatical_unordered(product, owned, run_now, &url);
+                (status, detail, Vec::new())
             }
             Some(Err(why)) => (
                 Status::NeedsYou,
@@ -1750,9 +1770,11 @@ fn settle_fanatical(
                         "같은 Fanatical 키를 이미 Steam에 등록함".to_string(),
                     )
                 } else {
+                    let source = state.offers[i].clone();
                     let redeemed = redeem_keys(
                         asf,
                         state,
+                        &source,
                         std::slice::from_ref(&key),
                         keys_left,
                         key_rate_limited,
@@ -1890,6 +1912,7 @@ fn settle_alienware(
             let redeemed = redeem_keys(
                 asf,
                 state,
+                &base_offer,
                 std::slice::from_ref(&item.key),
                 keys_left,
                 key_rate_limited,
@@ -2166,9 +2189,11 @@ fn merge_taskbot(
                     vec![mask(&key)],
                 ),
                 Some(key) => {
+                    let source = state.offers[targets[0]].clone();
                     let redeemed = redeem_keys(
                         asf,
                         state,
+                        &source,
                         std::slice::from_ref(&key),
                         keys_left,
                         key_rate_limited,
@@ -2447,6 +2472,36 @@ fn normalize_url(url: &str) -> String {
 /// no query, SweepWidget's `/c/` as `/view/`), any other link normalized.
 fn runner_key(url: &str) -> String {
     giveaways::page_of(url).map_or_else(|| normalize_url(url), |page| normalize_url(&page))
+}
+
+/// What a Fanatical giveaway with no order yet waits on. The free checkout is asked for only after
+/// the product read confirmed it free; a failed read keeps its own reason.
+fn fanatical_unordered(
+    product: std::result::Result<serde_json::Value, String>,
+    owned: &HashSet<u64>,
+    now: u64,
+    url: &str,
+) -> (Status, String) {
+    match product {
+        Err(why) => (Status::NeedsYou, why),
+        Ok(doc) => {
+            let class = sites::parse_fanatical_product(&doc, owned, now, url.to_string());
+            if class.status == Status::NeedsYou {
+                (
+                    Status::NeedsYou,
+                    "Fanatical 무료 결제(장바구니)는 직접 · 주문이 끝나면 키를 Steam에 자동 등록"
+                        .into(),
+                )
+            } else {
+                (class.status, class.detail)
+            }
+        }
+    }
+}
+
+/// Whether SteamGifts key jobs may exist: pqpsteam, Steam keys and owned-key creation all on.
+fn creates_owned_key_giveaways(settings: &settings::Settings) -> bool {
+    settings.enabled && settings.stores.steam_keys && settings.create_owned_key_giveaways
 }
 
 /// A giveaway from a runner site's own list, under `title`.
@@ -2989,11 +3044,16 @@ fn main() -> Result<()> {
         }
     }
     let settings = settings::Settings::load(&args.settings);
+    // Before any early exit: with a switch off, no job may wait for the runner.
+    if !creates_owned_key_giveaways(&settings) && !args.dry_run {
+        key_stash::withdraw_jobs(state_dir)?;
+    }
     if !settings.enabled {
         println!("disabled in settings");
         return Ok(());
     }
     let mut state = load_state(&args.state)?;
+    state.stash = key_stash::Stash::load(&state_dir.join(key_stash::FILE))?;
     if settings.hunt_too_soon(state.last_run, now()) {
         println!(
             "hunt interval {} min in settings: not due yet",
@@ -3033,6 +3093,14 @@ fn main() -> Result<()> {
         || migrate_givee_promos(&mut state, |url| browser.get(url, None), &mut errors);
     if state.schema_version < 8 {
         settle_unfinishable_runner_pages(&mut state);
+    }
+    if state.schema_version < 9 {
+        for offer in &mut state.offers {
+            if offer.source == "Fanatical" && offer.status == Status::Owned {
+                offer.status = Status::NeedsYou;
+                offer.detail = "이미 보유 중 · 키 수령 확인".into();
+            }
+        }
     }
     let runner_retries_migrated = state.schema_version >= 8
         || migrate_failed_runner_offers(
@@ -3451,9 +3519,11 @@ fn main() -> Result<()> {
         }
         for (idx, key) in pending_redemptions {
             if !state.tried_keys.contains(&key_id(&key)) {
+                let source = state.offers[idx].clone();
                 let redeemed = redeem_keys(
                     &asf,
                     &mut state,
+                    &source,
                     std::slice::from_ref(&key),
                     &mut keys_left,
                     &mut key_rate_limited,
@@ -3558,11 +3628,25 @@ fn main() -> Result<()> {
 
         // Cross-source pre-claim dedup: avoid redundant ASF/API work when the same game or external
         // giveaway URL is already tracked from another feed or board.
-        let f_keys = DedupKeys::of(&f.title, &f.url, f.claim_url.as_deref(), &f.licenses);
+        let incoming = Offer {
+            id: f.id.clone(),
+            source: f.source.into(),
+            title: f.title.clone(),
+            url: f.url.clone(),
+            claim_url: f.claim_url.clone(),
+            ends: f.ends.clone(),
+            licenses: f.licenses.clone(),
+            keys: f.keys.iter().map(|key| mask(key)).collect(),
+            status: Status::NeedsYou,
+            detail: String::new(),
+            first_seen: run_now,
+            notified_at: None,
+            signin_site: None,
+        };
         if let Some(match_idx) = state
             .offers
             .iter()
-            .position(|o| DedupKeys::of_offer(o).shared_with(&f_keys))
+            .position(|o| dedup_compatible(o, &incoming))
         {
             let cur_status = state.offers[match_idx].status;
             if matches!(
@@ -3596,21 +3680,7 @@ fn main() -> Result<()> {
             }
         }
 
-        let mut offer = Offer {
-            id: f.id.clone(),
-            source: f.source.into(),
-            title: f.title.clone(),
-            url: f.url.clone(),
-            claim_url: f.claim_url.clone(),
-            ends: f.ends.clone(),
-            licenses: f.licenses.clone(),
-            keys: f.keys.iter().map(|k| mask(k)).collect(),
-            status: Status::NeedsYou,
-            detail: String::new(),
-            first_seen: run_now,
-            notified_at: None,
-            signin_site: None,
-        };
+        let mut offer = incoming;
 
         if let Some((st, det)) = f.pre_status.take() {
             offer.status = st;
@@ -3735,6 +3805,7 @@ fn main() -> Result<()> {
             let redeemed = redeem_keys(
                 &asf,
                 &mut state,
+                &offer,
                 &fresh_keys,
                 &mut keys_left,
                 &mut key_rate_limited,
@@ -3850,6 +3921,26 @@ fn main() -> Result<()> {
         args.dry_run,
     ) {
         errors.push(format!("브라우저 러너 결과: {e:#}"));
+    }
+    state.stash.sync_public(&mut state.offers);
+    if settings.stores.steam_keys && !args.dry_run {
+        let session = match stores::Session::load(&args.cookies, "steamgifts") {
+            Ok(session) => session,
+            Err(e) => {
+                errors.push(format!("Steam session: {e:#}"));
+                None
+            }
+        };
+        if let Err(e) = key_stash::watch(
+            &mut state.stash,
+            &mut state.offers,
+            state_dir,
+            session.as_ref(),
+            now(),
+            settings.create_owned_key_giveaways,
+        ) {
+            errors.push(format!("SteamGifts key jobs: {e:#}"));
+        }
     }
 
     if args.dry_run {
@@ -4952,6 +5043,43 @@ mod tests {
     }
 
     #[test]
+    fn already_purchased_is_owned_and_stashed_without_exposing_the_key_in_state() {
+        let path =
+            std::env::temp_dir().join(format!("already-purchased-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let source = runner_offer(
+            "keylol:owned-key",
+            "https://keylol.com/t9-1-1",
+            Status::NeedsYou,
+        );
+        let mut state = State::default();
+        state.stash = key_stash::Stash::load(&path).unwrap();
+        let (mut left, mut limited) = (1, false);
+        let redeemed = redeem_keys(
+            &fake_asf(Some("AlreadyPurchased")),
+            &mut state,
+            &source,
+            &["Q7RZK-4M2PX-9WBTD".into()],
+            &mut left,
+            &mut limited,
+            false,
+        )
+        .unwrap();
+        assert!(redeemed.owned);
+        assert_eq!(redeemed.status(), Status::Owned);
+        assert!(state.tried_keys.contains(&key_id("Q7RZK-4M2PX-9WBTD")));
+        state.stash.sync_public(&mut state.offers);
+        let public = serde_json::to_string(&state).unwrap();
+        assert!(!public.contains("Q7RZK-4M2PX-9WBTD"));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("Q7RZK-4M2PX-9WBTD")
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn a_steamgifts_win_becomes_one_offer_whose_key_steam_takes() {
         let won = |at| {
             json!([{ "url": "https://www.steamgifts.com/giveaway/AbC12/game", "status": "claimed", "key": "Q7RZK-4M2PX-9WBTD", "detail": "Game", "at": at }])
@@ -5520,6 +5648,81 @@ mod tests {
     }
 
     #[test]
+    fn an_owned_fanatical_game_without_a_completed_order_waits_on_the_real_checkout_action() {
+        let (proxy, _) = fake_http::serve(|_, _, _| {
+            (
+                200,
+                json!({ "drm": { "steam": true }, "steam": { "id": 999 }, "currentPrice": { "USD": 0 } })
+                    .to_string(),
+            )
+        });
+        let fanatical = stores::Fanatical::fake(&proxy, Vec::new());
+        let mut state = State {
+            offers: vec![Offer::new(
+                "fanatical:owned".into(),
+                "Fanatical",
+                "Owned Game".into(),
+                "https://www.fanatical.com/en/game/owned".into(),
+                Status::NeedsYou,
+                String::new(),
+            )],
+            ..State::default()
+        };
+        let path =
+            std::env::temp_dir().join(format!("fanatical-owned-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        // The product read goes through a proxy that refuses it, as a Fanatical outage would.
+        let (refusing, _) = fake_http::serve(|_, _, _| (502, String::new()));
+        let http = reqwest::blocking::Client::builder()
+            .proxy(reqwest::Proxy::all(&refusing).unwrap())
+            .build()
+            .unwrap();
+        let (mut left, mut limited) = (1, false);
+        settle_fanatical(
+            &fanatical,
+            &fake_asf(Some("OK")),
+            &http,
+            &HashSet::from([999]),
+            &mut state,
+            &mut KeyVault::load(&path).unwrap(),
+            &mut left,
+            &mut limited,
+            0,
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(state.offers[0].status, Status::NeedsYou);
+        assert!(!state.offers[0].detail.contains("무료 결제"));
+        assert!(state.offers[0].detail.contains("직접 확인 필요"));
+        assert_eq!(left, 1);
+    }
+
+    #[test]
+    fn the_free_checkout_is_asked_for_only_after_a_read_confirmed_a_zero_price() {
+        let url = "https://www.fanatical.com/en/game/owned";
+        let owned = HashSet::from([999]);
+        let product = |price: serde_json::Value| {
+            json!({ "drm": { "steam": true }, "steam": { "id": 999 }, "regions_excluded": [],
+                    "regions_included": [], "currentPrice": price })
+        };
+        let (status, detail) =
+            fanatical_unordered(Ok(product(json!({ "USD": 0 }))), &owned, 0, url);
+        assert_eq!(status, Status::NeedsYou);
+        assert!(detail.contains("무료 결제"));
+        let (status, detail) = fanatical_unordered(Ok(product(json!({}))), &owned, 0, url);
+        assert_eq!(status, Status::Tracking);
+        assert!(!detail.contains("무료 결제"));
+        let (status, detail) = fanatical_unordered(
+            Err("Fanatical API 503 · 직접 확인 필요".into()),
+            &owned,
+            0,
+            url,
+        );
+        assert_eq!(status, Status::NeedsYou);
+        assert_eq!(detail, "Fanatical API 503 · 직접 확인 필요");
+    }
+
+    #[test]
     fn a_key_fanatical_already_revealed_is_read_from_the_order_and_redeemed_without_another_reveal()
     {
         let (proxy, requests) = fake_http::serve(|_, _, _| (502, String::new()));
@@ -5530,7 +5733,7 @@ mod tests {
                 "order".into(),
                 json!({ "_id": "p", "iid": "i", "name": "Astronarch", "slug": "astronarch",
                         "type": "game", "giveaway": true, "status": "revealed",
-                        "key": "Q7RZK-4M2PX-9WBTD", "serialId": "s" }),
+                        "steam": { "id": 999 }, "key": "Q7RZK-4M2PX-9WBTD", "serialId": "s" }),
             )],
         );
         let mut state = State {
@@ -5552,7 +5755,7 @@ mod tests {
             &fanatical,
             &fake_asf(Some("OK")),
             &reqwest::blocking::Client::new(),
-            &HashSet::new(),
+            &HashSet::from([999]),
             &mut state,
             &mut KeyVault::load(&path).unwrap(),
             &mut keys_left,
@@ -7145,9 +7348,11 @@ mod tests {
             let mut state = State::default();
             let mut keys_left = 1;
             let mut limited = false;
+            let source = runner_offer("keylol:key", link, Status::NeedsYou);
             let redeemed = redeem_keys(
                 &fake_asf(Some("OK")),
                 &mut state,
+                &source,
                 &queued[0].keys,
                 &mut keys_left,
                 &mut limited,
@@ -7808,6 +8013,53 @@ mod tests {
         prune_route_cache(&mut routes, t0 + ROUTE_CACHE_TTL_SECS + 10);
         assert_eq!(routes.len(), 1);
         assert!(routes.contains_key(open));
+    }
+
+    #[test]
+    fn a_key_giveaway_survives_an_owned_license_with_the_same_title() {
+        let license = Offer {
+            id: "keylol:owned".into(),
+            source: "Keylol".into(),
+            title: "Conclusion".into(),
+            url: "https://keylol.com/t1-1-1".into(),
+            claim_url: None,
+            ends: None,
+            licenses: vec!["a/440".into()],
+            keys: Vec::new(),
+            status: Status::Owned,
+            detail: "owned".into(),
+            first_seen: 100,
+            notified_at: None,
+            signin_site: None,
+        };
+        // As `listed` hands a key giveaway on before its key is collected: no license, no key yet.
+        let giveaway = Offer {
+            id: "keyhub:key".into(),
+            source: "KeyHub".into(),
+            title: "Conclusion".into(),
+            url: "https://key-hub.eu/giveaway/999".into(),
+            claim_url: Some("https://key-hub.eu/giveaway/999".into()),
+            ends: None,
+            licenses: Vec::new(),
+            keys: Vec::new(),
+            status: Status::NeedsYou,
+            detail: String::new(),
+            first_seen: 101,
+            notified_at: None,
+            signin_site: None,
+        };
+        assert!(!dedup_compatible(&license, &giveaway));
+        assert!(!dedup_compatible(&giveaway, &license));
+        for offers in [
+            vec![license.clone(), giveaway.clone()],
+            vec![giveaway.clone(), license.clone()],
+        ] {
+            let mut offers = offers;
+            deduplicate_offers(&mut offers);
+            assert_eq!(offers.len(), 2);
+            assert!(offers.iter().any(|offer| offer.id == giveaway.id));
+            assert!(offers.iter().any(|offer| offer.id == license.id));
+        }
     }
 
     #[test]
