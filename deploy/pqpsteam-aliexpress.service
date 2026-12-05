@@ -1,0 +1,19 @@
+[Unit]
+Description=pqpsteam: AliExpress daily check-in and bonus
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=asf
+SupplementaryGroups=taskbot
+ExecStart=/usr/local/libexec/pqpsteam-aliexpress-daily
+StateDirectory=pqpsteam
+StateDirectoryMode=0755
+UMask=0022
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadOnlyPaths=/opt/asf/config
+LoadCredential=accounts:/etc/pqpsteam/accounts.json
