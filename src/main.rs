@@ -190,6 +190,33 @@ fn store_pass(on: bool, pass: impl FnOnce() -> StoreRun) -> StoreRun {
     if on { pass() } else { StoreRun::default() }
 }
 
+// The dedicated pass starts 2 to 5 minutes after the reset (RandomizedDelaySec in
+// deploy/pqpsteam-aliexpress.timer) and may then wait up to 10 minutes for the state lock
+// (deploy/pqpsteam-aliexpress-daily.sh), so regular hunts leave AliExpress to it for 15 minutes.
+const ALIEXPRESS_DEDICATED_WINDOW_SECS: i64 = 15 * 60;
+
+/// Whether `now` (Unix seconds) falls in the dedicated pass's window after the coin page's
+/// midnight reset. A time the zone database cannot place counts as inside it.
+fn aliexpress_dedicated_window(now: u64) -> bool {
+    let since_midnight = || -> Result<i64, jiff::Error> {
+        let at = jiff::Timestamp::from_second(now as i64)?.in_tz(stores::COIN_RESET_ZONE)?;
+        Ok(at.duration_since(&at.start_of_day()?).as_secs())
+    };
+    !matches!(since_midnight(), Ok(secs) if secs >= ALIEXPRESS_DEDICATED_WINDOW_SECS)
+}
+
+/// Whether a regular hunt asks AliExpress, in its store pass or between passes. Its own list says
+/// whether today is open, and settled state prevents a second claim after a successful run.
+fn regular_aliexpress(enabled: bool, owner_waits: bool, now: u64) -> bool {
+    enabled && !owner_waits && !aliexpress_dedicated_window(now)
+}
+
+/// A new request to AliExpress starts its check afresh, so a check it raises again dates from now
+/// and waits for another jar push.
+fn reask_aliexpress(state: &mut State) {
+    state.offers.retain(|o| o.id != ALIEXPRESS_CHECK);
+}
+
 /// Offers a store pass leaves alone: they are already in the library.
 fn settled(state: &State) -> HashSet<String> {
     state
@@ -230,10 +257,10 @@ fn signed_in_again(state: &State, stores: &settings::Stores, cookies: &Path) -> 
 }
 
 /// The store pass about to run asks each switched-on store again, so their sign-in items go; a
-/// switched-off store's item stays, and so does AliExpress's while it waits for its jar.
-fn clear_signins(state: &mut State, stores: &settings::Stores, ali_waits: bool) {
+/// switched-off store's item stays, and so does AliExpress's while this pass does not ask it.
+fn clear_signins(state: &mut State, stores: &settings::Stores, ali_skipped: bool) {
     state.offers.retain(|o| match o.id.strip_prefix("signin:") {
-        Some(store) => !stores.signs_in(store) || (ali_waits && o.id == ALIEXPRESS_CHECK),
+        Some(store) => !stores.signs_in(store) || (ali_skipped && o.id == ALIEXPRESS_CHECK),
         None => true,
     });
 }
@@ -2777,6 +2804,7 @@ struct Args {
 
 enum Command {
     Hunt,
+    AliExpressDaily,
     ImportFgc(PathBuf),
     EpicLogin,
     /// Claims the free offer on one Epic store page, such as a free-to-play game.
@@ -2838,6 +2866,7 @@ where
                 args.steam_groups = it.next().context("--steam-groups needs a path")?.into()
             }
             "--settings" => args.settings = it.next().context("--settings needs a path")?.into(),
+            "aliexpress-daily" => args.command = Command::AliExpressDaily,
             "epic-login" => args.command = Command::EpicLogin,
             "epic-claim" => {
                 args.command =
@@ -2875,6 +2904,36 @@ fn save_state(path: &Path, state: &State) -> Result<()> {
     Ok(())
 }
 
+fn run_aliexpress_daily(args: Args) -> Result<()> {
+    let settings = settings::Settings::load(&args.settings);
+    if !settings.enabled || !settings.stores.aliexpress {
+        println!("AliExpress daily pass disabled in settings");
+        return Ok(());
+    }
+    let mut state = load_state(&args.state)?;
+    if aliexpress_waits(&state, &args.cookies) {
+        println!("AliExpress: waiting for the owner to clear the check and push the jar again");
+        return Ok(());
+    }
+    reask_aliexpress(&mut state);
+    let done = settled(&state);
+    let run = stores::aliexpress(&args.cookies, &done, &|| !args.dry_run);
+    for error in &run.errors {
+        eprintln!("{error}");
+    }
+    state
+        .last_errors
+        .retain(|error| !error.starts_with("AliExpress:"));
+    state.last_errors.extend(run.errors);
+    for offer in run.offers {
+        record(&mut state, offer);
+    }
+    if !args.dry_run {
+        save_state(&args.state, &state)?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args = parse_args()?;
     let state_dir = args
@@ -2883,6 +2942,7 @@ fn main() -> Result<()> {
         .context("--state needs a parent directory")?;
     match &args.command {
         Command::Hunt => {}
+        Command::AliExpressDaily => return run_aliexpress_daily(args),
         Command::DowngradeState(out) => {
             let raw = std::fs::read_to_string(&args.state)
                 .with_context(|| format!("reading {}", args.state.display()))?;
@@ -3784,7 +3844,7 @@ fn main() -> Result<()> {
         let stores = settings.stores;
         for run in [
             store_pass(stores.aliexpress, || {
-                stores::aliexpress(&args.cookies, &done, false)
+                stores::aliexpress(&args.cookies, &done, &|| false)
             }),
             store_pass(stores.unity, || stores::unity(&args.cookies, &done)),
         ] {
@@ -3812,90 +3872,104 @@ fn main() -> Result<()> {
             Ok(Err(signin)) => record(&mut state, signin),
             Err(e) => errors.push(format!("Alienware Arena: {e:#}")),
         }
-    } else if run_now.saturating_sub(state.stores_checked) >= limits.store_interval_hours * 3600
-        || signed_in_again(&state, &settings.stores, &args.cookies)
-    {
+    } else {
         let ali_waits = aliexpress_waits(&state, &args.cookies);
-        clear_signins(&mut state, &settings.stores, ali_waits);
-        let done = settled(&state);
-        let stores = settings.stores;
-        let runs = [
-            store_pass(stores.epic, || {
-                epic::hunt(
-                    &state_dir.join(epic::DEVICE_AUTH_FILE),
-                    &done,
-                    stores.epic_mobile,
-                )
-            }),
-            store_pass(stores.gog, || {
-                stores::gog(
-                    &args.cookies,
-                    &state_dir.join(stores::GOG_NEWSLETTERS_FILE),
-                    &done,
-                )
-            }),
-            store_pass(stores.indiegala, || stores::indiegala(&args.cookies, &done)),
-            if ali_waits {
-                println!(
-                    "AliExpress: waiting for the owner to clear the check and push the jar again"
-                );
-                StoreRun::default()
-            } else {
-                store_pass(stores.aliexpress, || {
-                    stores::aliexpress(&args.cookies, &done, true)
-                })
-            },
-            store_pass(stores.unity, || stores::unity(&args.cookies, &done)),
-        ];
-        for run in runs {
+        // Read at the request itself: the stores before it can carry a hunt past midnight.
+        let ali_enabled = settings.stores.aliexpress;
+        let ali_asked = || regular_aliexpress(ali_enabled, ali_waits, now());
+        if run_now.saturating_sub(state.stores_checked) >= limits.store_interval_hours * 3600
+            || signed_in_again(&state, &settings.stores, &args.cookies)
+        {
+            clear_signins(&mut state, &settings.stores, ali_waits);
+            let done = settled(&state);
+            let stores = settings.stores;
+            let runs = [
+                store_pass(stores.epic, || {
+                    epic::hunt(
+                        &state_dir.join(epic::DEVICE_AUTH_FILE),
+                        &done,
+                        stores.epic_mobile,
+                    )
+                }),
+                store_pass(stores.gog, || {
+                    stores::gog(
+                        &args.cookies,
+                        &state_dir.join(stores::GOG_NEWSLETTERS_FILE),
+                        &done,
+                    )
+                }),
+                store_pass(stores.indiegala, || stores::indiegala(&args.cookies, &done)),
+                if ali_asked() {
+                    stores::aliexpress(&args.cookies, &done, &ali_asked)
+                } else {
+                    if ali_waits {
+                        println!(
+                            "AliExpress: waiting for the owner to clear the check and push the jar again"
+                        );
+                    } else if stores.aliexpress {
+                        println!("AliExpress: left to the dedicated pass after the reset");
+                    }
+                    StoreRun::default()
+                },
+                store_pass(stores.unity, || stores::unity(&args.cookies, &done)),
+            ];
+            for run in runs {
+                errors.extend(run.errors);
+                for offer in run.offers {
+                    record(&mut state, offer);
+                }
+            }
+            match stores
+                .fanatical
+                .then(|| stores::Fanatical::open(&args.cookies))
+            {
+                None => {}
+                Some(Ok(Ok(fanatical))) => {
+                    if let Err(e) = settle_fanatical(
+                        &fanatical,
+                        &asf,
+                        &http,
+                        &owned,
+                        &mut state,
+                        &mut vault,
+                        &mut keys_left,
+                        &mut key_rate_limited,
+                        run_now,
+                    ) {
+                        errors.push(format!("Fanatical: {e:#}"));
+                    }
+                }
+                Some(Ok(Err(signin))) => record(&mut state, signin),
+                Some(Err(e)) => errors.push(format!("Fanatical: {e:#}")),
+            }
+            match stores::Alienware::open(&args.cookies) {
+                Ok(Ok(awa)) => {
+                    if let Err(e) = settle_alienware(
+                        &awa,
+                        &asf,
+                        &owned,
+                        &mut state,
+                        &mut vault,
+                        &mut keys_left,
+                        &mut key_rate_limited,
+                        false,
+                        &stores,
+                    ) {
+                        errors.push(format!("Alienware Arena: {e:#}"));
+                    }
+                }
+                Ok(Err(signin)) => record(&mut state, signin),
+                Err(e) => errors.push(format!("Alienware Arena: {e:#}")),
+            }
+            state.stores_checked = run_now;
+        } else if ali_asked() {
+            reask_aliexpress(&mut state);
+            let run = stores::aliexpress(&args.cookies, &settled(&state), &ali_asked);
             errors.extend(run.errors);
             for offer in run.offers {
                 record(&mut state, offer);
             }
         }
-        match stores
-            .fanatical
-            .then(|| stores::Fanatical::open(&args.cookies))
-        {
-            None => {}
-            Some(Ok(Ok(fanatical))) => {
-                if let Err(e) = settle_fanatical(
-                    &fanatical,
-                    &asf,
-                    &http,
-                    &owned,
-                    &mut state,
-                    &mut vault,
-                    &mut keys_left,
-                    &mut key_rate_limited,
-                    run_now,
-                ) {
-                    errors.push(format!("Fanatical: {e:#}"));
-                }
-            }
-            Some(Ok(Err(signin))) => record(&mut state, signin),
-            Some(Err(e)) => errors.push(format!("Fanatical: {e:#}")),
-        }
-        match stores::Alienware::open(&args.cookies) {
-            Ok(Ok(awa)) => {
-                if let Err(e) = settle_alienware(
-                    &awa,
-                    &asf,
-                    &owned,
-                    &mut state,
-                    &mut vault,
-                    &mut keys_left,
-                    &mut key_rate_limited,
-                    false,
-                    &stores,
-                ) {
-                    errors.push(format!("Alienware Arena: {e:#}"));
-                }
-            }
-            Ok(Err(signin)) => record(&mut state, signin),
-            Err(e) => errors.push(format!("Alienware Arena: {e:#}")),
-        }
-        state.stores_checked = run_now;
     }
 
     name_mystery_prizes(&mut state);
@@ -6114,6 +6188,63 @@ mod tests {
         assert!(parsed.dry_run);
         let parsed_on = parse_args_from(["--notify-discord"]).unwrap();
         assert!(parsed_on.notify_discord);
+    }
+
+    #[test]
+    fn regular_hunts_leave_aliexpress_to_the_dedicated_pass_right_after_the_reset() {
+        // Instants and their Los Angeles wall times come from .NET's Pacific Standard Time zone.
+        let winter_0005 = 1796457900; // 2026-12-05 00:05 PST
+        let winter_0020 = 1796458800; // 2026-12-05 00:20 PST
+        let summer_0010 = 1782976200; // 2026-07-02 00:10 PDT
+        let summer_0110 = 1782979800; // 2026-07-02 01:10 PDT
+        let winter_2355 = 1796457300; // 2026-12-04 23:55 PST
+        assert!(!regular_aliexpress(true, false, winter_0005));
+        assert!(!regular_aliexpress(true, false, summer_0010));
+        assert!(regular_aliexpress(true, false, winter_0020));
+        assert!(regular_aliexpress(true, false, summer_0110));
+        assert!(regular_aliexpress(true, false, winter_2355));
+        assert!(!regular_aliexpress(false, false, winter_0020));
+        assert!(!regular_aliexpress(true, true, winter_0020));
+        assert!(matches!(
+            parse_args_from(["aliexpress-daily"]).unwrap().command,
+            Command::AliExpressDaily
+        ));
+    }
+
+    #[test]
+    fn a_check_raised_again_after_a_jar_push_waits_for_another_push() {
+        let dir = std::env::temp_dir().join(format!("pqpsteam-ali-reask-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("aliexpress.json"), "[]").unwrap();
+        let pushed = std::fs::metadata(dir.join("aliexpress.json"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let check = |raised: u64| Offer {
+            first_seen: raised,
+            ..Offer::new(
+                ALIEXPRESS_CHECK.into(),
+                "AliExpress",
+                "AliExpress 확인 필요".into(),
+                String::new(),
+                Status::NeedsYou,
+                String::new(),
+            )
+        };
+        let mut state = State {
+            offers: vec![check(pushed - 60)],
+            ..State::default()
+        };
+        let resumed = !aliexpress_waits(&state, &dir);
+        reask_aliexpress(&mut state);
+        record(&mut state, check(pushed + 60));
+        let held_again = aliexpress_waits(&state, &dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(resumed);
+        assert!(held_again);
     }
 
     fn board(key: &str) -> &'static Board {
