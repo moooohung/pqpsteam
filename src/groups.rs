@@ -1,9 +1,11 @@
-//! Leaves the Steam groups a giveaway made the account join once that giveaway is finished. The
-//! browser runner writes which groups each giveaway took on (`/var/lib/taskbot/steam-groups.json`:
-//! auto-task's own records, and the SteamGifts group giveaways entered), and ASF leaves them
-//! through ASFEnhance's `LEAVEGROUP`. A group goes only once a giveaway that needed it is known to
-//! be over and no other giveaway may still need it; a group giveaway can be lost by leaving early,
-//! which cannot be undone.
+//! Leaves the Steam groups and curators a giveaway made the account join once that giveaway is
+//! finished. The browser runner writes which tasks each giveaway took on
+//! (`/var/lib/taskbot/steam-groups.json`: auto-task's own records, and the SteamGifts group
+//! giveaways entered), and ASFEnhance leaves them through `LEAVEGROUP` and `UNFOLLOWCURATOR`.
+//! `CURATORLIST` is never called because it follows ASFEnhance's own curator when absent. A
+//! group or curator goes only once a giveaway that needed it is known to be over and no other
+//! giveaway may still need it; a group giveaway can be lost by leaving early, which cannot be
+//! undone.
 
 use crate::{Asf, Offer, State, Status, TaskbotResult, in_play};
 use anyhow::{Context, Result, bail};
@@ -14,7 +16,7 @@ use std::path::Path;
 /// Groups the owner joined himself: Succinctly.
 const OWNER_GROUPS: &[u64] = &[103582791462115229];
 /// The smallest 64-bit Steam group id; `/gid/` links take an id from it or the 32-bit one.
-const GROUP_BASE: u64 = 103582791429521408;
+pub(crate) const GROUP_BASE: u64 = 103582791429521408;
 /// The runner rewrites the file at least every quarter hour while no browser runs.
 const MAX_AGE: u64 = 45 * 60;
 /// The owner can enter a group giveaway by hand after an inventory, so groups go only soon after
@@ -34,18 +36,23 @@ pub(crate) struct SteamGroups {
     #[serde(default)]
     autotask: BTreeMap<String, Vec<String>>,
     #[serde(default)]
+    autotask_curators: BTreeMap<String, Vec<String>>,
+    /// ClanIDs read from the signed-in Steam store during the runner's last complete session.
+    #[serde(default)]
+    followed_curators: Vec<String>,
+    #[serde(default)]
+    curators_inventory_at: u64,
+    #[serde(default)]
     steamgifts: Vec<GroupEntry>,
 }
 
 impl SteamGroups {
-    /// Why the file cannot be trusted to name every group a giveaway still needs.
+    /// Why the file cannot be trusted to name every Steam task a giveaway still needs.
     fn stale(&self, now: u64) -> Option<&'static str> {
         if !self.complete {
-            Some("a browser session has not saved its groups yet")
+            Some("a browser session has not saved its Steam tasks yet")
         } else if now.saturating_sub(self.written_at) > MAX_AGE {
             Some("the runner has not written them lately")
-        } else if now.saturating_sub(self.steamgifts_inventory_at) > INVENTORY_MAX_AGE {
-            Some("no SteamGifts visit has listed the entered group giveaways lately")
         } else {
             None
         }
@@ -156,7 +163,7 @@ fn plan(
 /// The group's 64-bit id: a `/gid/` link holds it; a `/groups/<name>` link is looked up once in
 /// `known` or else through `lookup` (the group's member list XML). None: Steam has no such group,
 /// so the account cannot be in it.
-fn group_id(
+pub(crate) fn group_id(
     link: &str,
     known: &mut BTreeMap<String, u64>,
     lookup: &dyn Fn(&str) -> Result<Option<u64>>,
@@ -226,10 +233,20 @@ fn group_list(answer: &str) -> BTreeSet<u64> {
 }
 
 impl Asf {
-    fn groups(&self) -> Result<BTreeSet<u64>> {
+    pub(crate) fn groups(&self) -> Result<BTreeSet<u64>> {
         Ok(group_list(
             &self.command(&format!("GROUPLIST {}", self.bot))?,
         ))
+    }
+}
+
+fn read_groups(path: &Path) -> Result<Option<SteamGroups>> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .with_context(|| path.display().to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| path.display().to_string()),
     }
 }
 
@@ -249,13 +266,17 @@ pub(crate) fn leave_finished(
         println!("Steam groups: none left, the runner has written no results");
         return Ok(());
     };
-    let groups: SteamGroups = match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| path.display().to_string())?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e).with_context(|| path.display().to_string()),
+    let Some(groups) = read_groups(path)? else {
+        return Ok(());
     };
     if let Some(why) = groups.stale(now) {
         println!("Steam groups: none left, {why}");
+        return Ok(());
+    }
+    if now.saturating_sub(groups.steamgifts_inventory_at) > INVENTORY_MAX_AGE {
+        println!(
+            "Steam groups: none left, no SteamGifts visit has listed the entered group giveaways lately"
+        );
         return Ok(());
     }
     let Some(plan) = plan(&groups, &state.offers, runner, now) else {
@@ -307,6 +328,112 @@ pub(crate) fn leave_finished(
     }
     if !stayed.is_empty() {
         bail!("ASF did not leave Steam groups {}", stayed.join(", "));
+    }
+    Ok(())
+}
+
+/// The numeric curator id in an auto-task `curator` link. auto-task itself accepts only this
+/// shape (`curator/<digits>`); a named or otherwise unknown page is never a candidate.
+fn curator_id(link: &str) -> Result<u64> {
+    let tail = link
+        .split_once("://")
+        .with_context(|| format!("not a Steam curator link: {link}"))?
+        .1;
+    let (host, path) = tail.split_once('/').unwrap_or((tail, ""));
+    if host.trim_start_matches("www.") != "store.steampowered.com" {
+        bail!("not a Steam curator link: {link}");
+    }
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let mut parts = path.split('/').filter(|s| !s.is_empty());
+    if parts.next() != Some("curator") {
+        bail!("not a Steam curator link: {link}");
+    }
+    let id = parts
+        .next()
+        .with_context(|| format!("not a Steam curator link: {link}"))?;
+    if parts.next().is_some() || id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("not a Steam curator link: {link}");
+    }
+    id.parse()
+        .with_context(|| format!("Steam curator link {link}"))
+}
+
+/// Curators only finished giveaways needed, with every open, retrying or unknown record kept.
+fn curator_plan(
+    groups: &SteamGroups,
+    offers: &[Offer],
+    runner: &HashMap<String, TaskbotResult>,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut leave = BTreeSet::new();
+    let mut keep = BTreeSet::new();
+    for (name, links) in &groups.autotask_curators {
+        let done = giveaway_of_record(name).is_some_and(|g| finished(&g, offers, runner));
+        if done { &mut leave } else { &mut keep }.extend(links.iter().cloned());
+    }
+    (leave, keep)
+}
+
+/// Unfollows the curators of finished giveaways. Records come only from auto-task, so an unknown
+/// curator is never a candidate. Curator tasks do not depend on a SteamGifts inventory, but the
+/// runner file, its Steam curator inventory, and its results must be fresh and readable. Only
+/// `UNFOLLOWCURATOR` is sent, never a command that can follow a curator.
+pub(crate) fn unfollow_finished(
+    path: &Path,
+    asf: &Asf,
+    state: &State,
+    runner: Option<&HashMap<String, TaskbotResult>>,
+    now: u64,
+    dry_run: bool,
+) -> Result<()> {
+    let Some(runner) = runner else {
+        println!("Steam curators: none unfollowed, the runner has written no results");
+        return Ok(());
+    };
+    let Some(groups) = read_groups(path)? else {
+        return Ok(());
+    };
+    if let Some(why) = groups.stale(now) {
+        println!("Steam curators: none unfollowed, {why}");
+        return Ok(());
+    }
+    if now.saturating_sub(groups.curators_inventory_at) > MAX_AGE {
+        println!(
+            "Steam curators: none unfollowed, the runner has not read the followed list lately"
+        );
+        return Ok(());
+    }
+    let (leave, keep) = curator_plan(&groups, &state.offers, runner);
+    if leave.is_empty() {
+        return Ok(());
+    }
+    let ids = |links: &BTreeSet<String>| -> Result<BTreeSet<u64>> {
+        links.iter().map(|link| curator_id(link)).collect()
+    };
+    let wanted: BTreeSet<u64> = ids(&leave)?.difference(&ids(&keep)?).copied().collect();
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let followed: BTreeSet<u64> = groups
+        .followed_curators
+        .iter()
+        .map(|id| {
+            id.parse()
+                .context("invalid curator ClanID in runner inventory")
+        })
+        .collect::<Result<_>>()?;
+    let unfollow: Vec<u64> = wanted.intersection(&followed).copied().collect();
+    for id in &unfollow {
+        if dry_run {
+            println!("dry run: would unfollow Steam curator {id}");
+        } else {
+            asf.command(&format!("UNFOLLOWCURATOR {} {id}", asf.bot))?;
+        }
+    }
+    if dry_run {
+        return Ok(());
+    }
+    for id in unfollow {
+        println!("unfollow requested for Steam curator {id}: its giveaways are finished");
     }
     Ok(())
 }
@@ -403,7 +530,13 @@ mod tests {
 
     /// `doc` as a complete file the runner wrote at `at`, with a SteamGifts inventory then.
     fn fresh(mut doc: serde_json::Value, at: u64) -> serde_json::Value {
-        let fields = json!({ "written_at": at, "complete": true, "steamgifts_inventory_at": at });
+        let fields = json!({
+            "written_at": at,
+            "complete": true,
+            "steamgifts_inventory_at": at,
+            "followed_curators": ["111", "222", "333", "444", "555", "666"],
+            "curators_inventory_at": at
+        });
         doc.as_object_mut()
             .unwrap()
             .extend(fields.as_object().unwrap().clone());
@@ -758,6 +891,169 @@ mod tests {
         .unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(asf.groups().unwrap(), BTreeSet::from([UG]));
+    }
+
+    fn curator_link(id: u64) -> String {
+        format!("https://store.steampowered.com/curator/{id}/")
+    }
+
+    fn fake_curator_asf(member: &[u64]) -> (Asf, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let member = std::sync::Mutex::new(member.to_vec());
+        let (base, log) = fake_http::serve(move |_, target, body| {
+            assert_eq!(target, "/Api/Command");
+            let doc: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+            let cmd = doc["Command"].as_str().unwrap_or_default().to_string();
+            let mut member = member.lock().unwrap();
+            if let Some(id) = cmd.strip_prefix("UNFOLLOWCURATOR main ") {
+                member.retain(|m| m.to_string() != id);
+                return (
+                    200,
+                    json!({ "Success": true, "Message": "", "Result": "<main> 123: Success" })
+                        .to_string(),
+                );
+            }
+            (200, json!({ "Success": false, "Message": cmd }).to_string())
+        });
+        let asf = Asf {
+            http: reqwest::blocking::Client::new(),
+            base,
+            password: "p".into(),
+            bot: "main".into(),
+        };
+        (asf, log)
+    }
+
+    #[test]
+    fn only_finished_giveaways_curators_are_unfollowed_and_unknown_or_needed_ones_stay() {
+        let path = write(json!({ "autotask_curators": {
+            "gasTasks-2075": [curator_link(111)],
+            "gcTasks-941": [curator_link(222)],
+            "gcTasks-1161": [curator_link(333)],
+            "gcTasks-1510": [curator_link(444)],
+            "unknownTasks-1": [curator_link(555)],
+            "gasTasks-2076": [curator_link(777)],
+        } }));
+        let runner = HashMap::from([row("https://givee.club/en/event/1486", "failed", Some(160))]);
+        let state = State {
+            offers: vec![
+                offer("https://giveaway.su/giveaway/view/2075", Status::Claimed),
+                offer("https://giveaway.su/giveaway/view/2076", Status::Claimed),
+                offer("https://givee.club/en/event/941", Status::Tracking),
+                offer("https://givee.club/en/event/1161", Status::Failed),
+            ],
+            ..State::default()
+        };
+        let (asf, log) = fake_curator_asf(&[111, 222, 333, 444, 555, 666]);
+        unfollow_finished(&path, &asf, &state, Some(&runner), 100, false).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert!(log[0].contains("\"Command\":\"UNFOLLOWCURATOR main 111\""));
+        assert!(
+            !log.iter()
+                .any(|l| l.contains("CURATORLIST") || l.contains("\"Command\":\"FOLLOWCURATOR")),
+            "cleanup never invokes a following command"
+        );
+    }
+
+    #[test]
+    fn curator_cleanup_needs_fresh_complete_records_and_runner_results() {
+        let doc = json!({ "autotask_curators": { "gasTasks-2075": [curator_link(111)] } });
+        let path = scratch();
+        let mut old_inventory = fresh(doc.clone(), 100_000);
+        old_inventory["curators_inventory_at"] = json!(100_000 - MAX_AGE - 1);
+        let mut incomplete = fresh(doc.clone(), 100);
+        incomplete["complete"] = json!(false);
+        for (file, rows, now) in [
+            (fresh(doc.clone(), 100), Some(no_rows()), 100 + MAX_AGE + 1),
+            (old_inventory, Some(no_rows()), 100_000),
+            (incomplete, Some(no_rows()), 100),
+            (fresh(doc.clone(), 100), None, 100),
+            (
+                json!({ "autotask_curators": doc["autotask_curators"] }),
+                Some(no_rows()),
+                100,
+            ),
+        ] {
+            let file = file;
+            std::fs::write(&path, file.to_string()).unwrap();
+            let (asf, log) = fake_curator_asf(&[111]);
+            let state = State {
+                offers: vec![offer(
+                    "https://giveaway.su/giveaway/view/2075",
+                    Status::Claimed,
+                )],
+                ..State::default()
+            };
+            unfollow_finished(&path, &asf, &state, rows.as_ref(), now, false).unwrap();
+            assert!(
+                !log.lock()
+                    .unwrap()
+                    .iter()
+                    .any(|l| l.contains("UNFOLLOWCURATOR")),
+                "results present: {}, now: {now}",
+                rows.is_some()
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(curator_id(&curator_link(111)).unwrap(), 111);
+        assert!(curator_id("https://store.steampowered.com/curator/name/").is_err());
+    }
+
+    #[test]
+    fn curator_cleanup_does_not_require_a_steamgifts_inventory() {
+        let mut doc = fresh(
+            json!({ "autotask_curators": { "gasTasks-2075": [curator_link(111)] } }),
+            100,
+        );
+        doc["steamgifts_inventory_at"] = json!(0);
+        let path = scratch();
+        std::fs::write(&path, doc.to_string()).unwrap();
+        let (asf, log) = fake_curator_asf(&[111]);
+        let state = State {
+            offers: vec![offer(
+                "https://giveaway.su/giveaway/view/2075",
+                Status::Claimed,
+            )],
+            ..State::default()
+        };
+        unfollow_finished(&path, &asf, &state, Some(&no_rows()), 100, false).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("UNFOLLOWCURATOR main 111"))
+        );
+    }
+
+    #[test]
+    fn curator_cleanup_without_a_valid_followed_inventory_sends_no_command() {
+        let state = State {
+            offers: vec![offer(
+                "https://giveaway.su/giveaway/view/2075",
+                Status::Claimed,
+            )],
+            ..State::default()
+        };
+        let path = scratch();
+        for inventory in [json!([]), json!(["not-an-id"])] {
+            let mut doc = fresh(
+                json!({ "autotask_curators": { "gasTasks-2075": [curator_link(111)] } }),
+                100,
+            );
+            doc["followed_curators"] = inventory;
+            std::fs::write(&path, doc.to_string()).unwrap();
+            let (asf, log) = fake_curator_asf(&[111]);
+            let result = unfollow_finished(&path, &asf, &state, Some(&no_rows()), 100, false);
+            if doc["followed_curators"] == json!([]) {
+                result.unwrap();
+            } else {
+                assert!(result.is_err());
+            }
+            assert!(log.lock().unwrap().is_empty());
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

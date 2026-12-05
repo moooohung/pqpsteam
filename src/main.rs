@@ -10,6 +10,7 @@
 //! giveaway pages on the sites the taskbot browser runner claims on are left to it as needs_you.
 //! avr.pqp.me reads the state file this writes.
 
+mod cleanup;
 mod epic;
 mod fgc;
 mod giveaways;
@@ -123,6 +124,9 @@ struct State {
     /// Steam group ids by lowercased `/groups/<name>`, looked up once (`groups::leave_finished`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     group_ids: BTreeMap<String, u64>,
+    /// Proofs consumed by an undo, by action kind and target. A later transition must be newer.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    steam_undos: BTreeMap<String, u64>,
     /// Free-to-play bases Steam did not grant for a free DLC; their DLCs are asked for directly.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     refused_f2p_bases: BTreeSet<u64>,
@@ -1081,6 +1085,18 @@ struct Envelope<T> {
     result: Option<T>,
 }
 
+/// ASF's own answer that it did not run a command; any other error may follow a command it ran.
+#[derive(Debug)]
+pub(crate) struct AsfRefused(String);
+
+impl std::fmt::Display for AsfRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ASF refused the command: {}", self.0)
+    }
+}
+
+impl std::error::Error for AsfRefused {}
+
 impl Asf {
     fn from_config(config: &Path, base: String, bot: String) -> Result<Self> {
         let raw = std::fs::read_to_string(config)
@@ -1111,7 +1127,7 @@ impl Asf {
             .send()?
             .json()?;
         if !env.success {
-            bail!("ASF refused the command: {}", env.message);
+            return Err(AsfRefused(env.message).into());
         }
         Ok(env.result.unwrap_or_default())
     }
@@ -3980,16 +3996,17 @@ fn main() -> Result<()> {
                 runner.as_ref().unwrap_or(&HashMap::new()),
                 &settings.sites,
             );
-            if let Err(e) = groups::leave_finished(
+            if let Err(e) = cleanup::cleanup_finished(
                 &args.steam_groups,
+                &args.taskbot_results,
+                &args.state,
                 &asf,
                 &mut state,
                 runner.as_ref(),
-                &|name| groups::lookup_group(&http, name),
                 now(),
                 args.dry_run,
             ) {
-                errors.push(format!("Steam 그룹 탈퇴: {e:#}"));
+                errors.push(format!("Giveaway action cleanup: {e:#}"));
             }
         }
         Err(e) => errors.push(format!("브라우저 러너 결과: {e:#}")),
