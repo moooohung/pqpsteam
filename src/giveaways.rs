@@ -153,6 +153,27 @@ pub fn unfinishable(url: &str) -> Option<(Status, &'static str)> {
 }
 
 static STEAM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)steam|스팀").unwrap());
+// Steam and key within one phrase: GrabFreeGame's own cards read "STEAM game Gorky 17 Key GLOBAL".
+static STEAM_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:\bsteam\b|스팀)(?:[ \t:\-]+[\w'.]+){0,4}?[ \t:\-]*(?:\bkeys?\b|키)")
+        .unwrap()
+});
+static NEGATION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:no|not|without|never)\b").unwrap());
+static NO_STEAM_KEY_BEFORE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:no|not|without|never)\s+(?:an?\s+|any\s+)?$").unwrap());
+static NO_STEAM_KEY_AFTER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*(?:is\s+|are\s+)?not\s+(?:required|needed|necessary)\b").unwrap()
+});
+
+/// Whether `text` names a Steam key as something given, not one it says is not needed.
+fn names_steam_key(text: &str) -> bool {
+    STEAM_KEY.find_iter(text).any(|m| {
+        !NEGATION.is_match(m.as_str())
+            && !NO_STEAM_KEY_BEFORE.is_match(&text[..m.start()])
+            && !NO_STEAM_KEY_AFTER.is_match(&text[m.end()..])
+    })
+}
 static FREE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)free|giveaway|免费|限免|喜加一|무료|공짜|나눔|100\s*%").unwrap()
 });
@@ -169,9 +190,10 @@ pub fn names_steam(title: &str, text: &str) -> bool {
 
 /// Whether runner page `page` may go to the runner: only a free Steam game or DLC key on a page a
 /// runner can finish does. Its announcement (`title` and `text`) names Steam and says nothing of
-/// another platform, it is no GamerPower "Other" giveaway (`kind`), and a Humble store page, which
-/// sells as much as it gives, is announced as free in `title` or comes from a giveaway list. A
-/// refusal is the status and the reason to record.
+/// another platform. GrabFreeGame also lists codes redeemed inside other games, so there Steam
+/// must name the prize as a key. It is no GamerPower "Other" giveaway (`kind`), and a Humble store
+/// page, which sells as much as it gives, is announced as free in `title` or comes from a giveaway
+/// list. A refusal is the status and the reason to record.
 pub fn for_runner(
     page: &str,
     title: &str,
@@ -182,7 +204,11 @@ pub fn for_runner(
     if let Some(refusal) = unfinishable(page) {
         return Err(refusal);
     }
-    if !names_steam(title, text) || kind.eq_ignore_ascii_case("other") {
+    if !names_steam(title, text)
+        || (page.starts_with("https://www.grabfreegame.com/")
+            && !names_steam_key(&format!("{title}\n{text}")))
+        || kind.eq_ignore_ascii_case("other")
+    {
         return Err((Status::NotSteam, NOT_CONFIRMED_STEAM));
     }
     if page.starts_with(HUMBLE_STORE) && !from_giveaway_list && !FREE.is_match(title) {
@@ -213,6 +239,8 @@ struct List {
     key: &'static str,
     source: &'static str,
     url: &'static str,
+    /// A separate page listing only running giveaways, when the main list also carries old ones.
+    active: Option<&'static str>,
     /// The running giveaways: from the first marker to the second, or to the page's end.
     running: (&'static str, &'static str),
     /// Starts each giveaway's card.
@@ -226,6 +254,12 @@ struct List {
     wanted: Option<Regex>,
 }
 
+impl List {
+    fn running_url(&self) -> &'static str {
+        self.active.unwrap_or(self.url)
+    }
+}
+
 /// Opium Pulses shows signed-out visitors an empty list, GiveawayHopper and SweepWidget's own
 /// pages list no game giveaways of their own, and Humble's store answers Oracle with Cloudflare;
 /// their pages come only from Keylol and GamerPower.
@@ -236,6 +270,7 @@ static LISTS: LazyLock<Vec<List>> = LazyLock::new(|| {
             key: "keyhub",
             source: "KeyHub",
             url: "https://key-hub.eu/",
+            active: None,
             running: ("Active giveaways", "Finished Giveaways"),
             card: re(r#"class="card""#),
             id: re(r#"href="/giveaway/(\d+)""#),
@@ -247,6 +282,7 @@ static LISTS: LazyLock<Vec<List>> = LazyLock::new(|| {
             key: "giveawaysu",
             source: "GiveAway.su",
             url: "https://giveaway.su/",
+            active: None,
             running: ("All active Steam key giveaways", "<footer"),
             card: re(r#"href="/giveaway/view/"#),
             id: re(r"^(\d+)"),
@@ -258,6 +294,7 @@ static LISTS: LazyLock<Vec<List>> = LazyLock::new(|| {
             key: "givee",
             source: "Givee.Club",
             url: "https://givee.club/en",
+            active: None,
             running: ("All active giveaways", "<footer"),
             card: re(r#"href="/event/"#),
             id: re(r"^(\d+)"),
@@ -269,6 +306,7 @@ static LISTS: LazyLock<Vec<List>> = LazyLock::new(|| {
             key: "opquests",
             source: "OPQuests",
             url: "https://opquests.com/",
+            active: None,
             running: ("Steam Game Quests", "<footer"),
             card: re("data-quest-card"),
             id: re(r#"opquests\.com/quests/(\d+)""#),
@@ -283,6 +321,7 @@ static LISTS: LazyLock<Vec<List>> = LazyLock::new(|| {
             key: "grabfreegame",
             source: "GrabFreeGame",
             url: "https://www.grabfreegame.com/",
+            active: Some("https://www.grabfreegame.com/active/"),
             running: ("<ul class=\"giveaways\">", "<footer"),
             card: re(r#"<li(?:\s[^>]*)?>"#),
             id: re(r#"href="https://www\.grabfreegame\.com/giveaway/([a-z0-9-]+-\d+)/""#),
@@ -294,6 +333,7 @@ static LISTS: LazyLock<Vec<List>> = LazyLock::new(|| {
             key: "bananatic",
             source: "Bananatic",
             url: "https://www.bananatic.com/eu/giveaway/",
+            active: None,
             running: ("<ul class=\"giveaways\">", "<footer"),
             card: re(r#"<li(?:\s[^>]*)?>"#),
             id: re(r#"href="https://www\.bananatic\.com/eu/giveaway/(\d+)/""#),
@@ -305,6 +345,7 @@ static LISTS: LazyLock<Vec<List>> = LazyLock::new(|| {
             key: "gamesforfarm",
             source: "GamesForFarm",
             url: "https://give.gamesforfarm.com/",
+            active: None,
             running: ("Active giveaways", "<footer"),
             card: re(r#"class="razdachi__card"#),
             id: re(r#"href="/game\?n=(\d+)""#),
@@ -316,6 +357,7 @@ static LISTS: LazyLock<Vec<List>> = LazyLock::new(|| {
             key: "keyjoker",
             source: "KeyJoker",
             url: "https://www.keyjoker.com/",
+            active: None,
             running: ("Instant Steam Key Giveaways", "<footer"),
             card: re(r#"class="card game-card mb-4""#),
             id: re(r#"href="https://www\.keyjoker\.com/giveaways/([a-z0-9-]+)""#),
@@ -327,6 +369,7 @@ static LISTS: LazyLock<Vec<List>> = LazyLock::new(|| {
             key: "freeru",
             source: "FreeRu",
             url: "https://freeru.cc/en/games/giveaways/games",
+            active: None,
             running: (r#"class="giveaway-card""#, "<footer"),
             card: re(r#"class="giveaway-card""#),
             id: re(r#"href="/en/games/giveaways/games/([a-z0-9-]+)""#),
@@ -338,6 +381,7 @@ static LISTS: LazyLock<Vec<List>> = LazyLock::new(|| {
             key: "sweepwidget",
             source: "SweepWidget",
             url: "https://sweepwidget.com/giveaways/",
+            active: None,
             running: ("giveaway-grid", "<footer"),
             card: re(r#"class="card-title(?:\s[^"]*)?""#),
             id: re(r#"sweepwidget\.com/giveaways/(\d+-[a-z0-9]+)""#),
@@ -353,7 +397,7 @@ pub fn list_url(key: &str) -> Option<&'static str> {
     LISTS
         .iter()
         .find(|list| list.key == key)
-        .map(|list| list.url)
+        .map(List::running_url)
 }
 
 pub fn list_source(key: &str) -> Option<&'static str> {
@@ -394,7 +438,8 @@ fn bare(url: &str) -> String {
 static LISTED_PAGES: LazyLock<HashSet<String>> = LazyLock::new(|| {
     let lists: HashSet<String> = LISTS
         .iter()
-        .map(|l| bare(l.url))
+        .flat_map(|l| [l.url, l.running_url()])
+        .map(bare)
         .chain([bare("https://www.indiedb.com/giveaways")])
         .collect();
     let beside = PAGES.iter().flat_map(|(_, page, site_pages)| {
@@ -547,24 +592,29 @@ fn parse_indiedb(xml: &str, now: u64) -> Vec<Giveaway> {
         .collect()
 }
 
-/// The giveaways one list hands on this pass: not listed before, not for a game the account owns,
-/// and at most a few.
+/// The giveaways one list hands on this pass: not listed before and at most a few. Owned games
+/// stay eligible because their keys can still be given away. Free licenses are filtered later.
 /// The runner opens every link in a full browser, and the site sees each of those visits, so a
 /// pass takes at most `per_site` new giveaways of a site.
 fn pick(
     found: Vec<Giveaway>,
     seen: &BTreeSet<String>,
-    owned: &HashSet<u64>,
     per_site: usize,
 ) -> impl Iterator<Item = Giveaway> {
     found
         .into_iter()
-        .filter(move |g| !seen.contains(&g.id) && !g.appid.is_some_and(|a| owned.contains(&a)))
+        .filter(move |g| !seen.contains(&g.id))
         .take(per_site)
 }
 
 fn keyjoker_appid(page: &str) -> Option<u64> {
     KEYJOKER_STEAM_APP.captures(page)?[1].parse().ok()
+}
+
+fn keyjoker_pick(mut found: Vec<Giveaway>, owned: &HashSet<u64>, per_site: usize) -> Vec<Giveaway> {
+    found.sort_by_key(|g| g.appid.is_some_and(|appid| owned.contains(&appid)));
+    found.truncate(per_site);
+    found
 }
 
 fn scan_keyjoker(
@@ -597,15 +647,9 @@ fn scan_keyjoker(
                 continue;
             }
         }
-        if g.appid.is_some_and(|appid| owned.contains(&appid)) {
-            continue;
-        }
         out.push(g);
-        if out.len() == per_site {
-            break;
-        }
     }
-    out
+    keyjoker_pick(out, owned, per_site)
 }
 
 /// Reads once the list of each site switched on in `sites`.
@@ -619,18 +663,18 @@ pub fn scan(
 ) -> (Vec<Giveaway>, Vec<String>) {
     let (mut out, mut errors) = (Vec::new(), Vec::new());
     for list in LISTS.iter().filter(|l| sites.get(l.key)) {
-        match browser.get(list.url, None) {
+        match browser.get(list.running_url(), None) {
             Ok(page) => {
                 let found = parse(list, &page);
                 let found = if list.key == "keyjoker" {
                     scan_keyjoker(found, browser, list, seen, owned, per_site, &mut errors)
                 } else {
-                    pick(found, seen, owned, per_site).collect()
+                    pick(found, seen, per_site).collect()
                 };
                 for mut g in found {
-                    if let Err(e) =
-                        resolve_givee_promo(&mut g, |url| browser.get(url, Some(list.url)))
-                    {
+                    if let Err(e) = resolve_givee_promo(&mut g, |url| {
+                        browser.get(url, Some(list.running_url()))
+                    }) {
                         errors.push(format!("{}: {e:#}", g.id));
                         continue;
                     }
@@ -642,7 +686,7 @@ pub fn scan(
     }
     if sites.indiedb {
         match browser.get(INDIEDB_RSS, None) {
-            Ok(xml) => out.extend(pick(parse_indiedb(&xml, now), seen, owned, per_site)),
+            Ok(xml) => out.extend(pick(parse_indiedb(&xml, now), seen, per_site)),
             Err(e) => errors.push(format!("IndieDB: {e:#}")),
         }
     }
@@ -815,6 +859,75 @@ mod tests {
     }
 
     #[test]
+    fn grabfreegame_reads_the_active_list_and_only_steam_key_cards_reach_the_runner() {
+        let active = "https://www.grabfreegame.com/active/";
+        assert_eq!(list_url("grabfreegame"), Some(active));
+        assert!(is_listed_site_page("https://www.grabfreegame.com/"));
+        assert!(is_listed_site_page(active));
+        let html = r#"<ul class="giveaways">
+            <li><span class="name">Active Steam Key Game</span><p>Pick up a Steam key</p><span class="left">keys left <b>12</b></span><a href="https://www.grabfreegame.com/giveaway/active-steam-key-game-278/">Enter</a></li>
+            <li><span class="name">Free DLC Codes For Clash Mutants Vs Pirates</span><p>An in-game code</p><span class="left">keys left <b>1398</b></span><a href="https://www.grabfreegame.com/giveaway/free-dlc-codes-for-clash-mutants-vs-pirates-279/">Enter</a></li></ul><footer>"#;
+        let got = parse(list("grabfreegame"), html);
+        assert_eq!(
+            ids(&got),
+            [
+                "grabfreegame:active-steam-key-game-278",
+                "grabfreegame:free-dlc-codes-for-clash-mutants-vs-pirates-279",
+            ]
+        );
+        let verdicts: Vec<_> = got
+            .iter()
+            .map(|g| for_runner(&g.url, &g.title, &g.text, "", true))
+            .collect();
+        assert!(verdicts[0].is_ok());
+        assert_eq!(verdicts[1].unwrap_err().0, Status::NotSteam);
+        let running = running_urls("grabfreegame", html).unwrap();
+        assert!(!running.contains(
+            "https://www.grabfreegame.com/giveaway/used-keys-included-no-replacements-free-god-vs-zombies-steam-keys-162"
+        ));
+
+        // https://www.grabfreegame.com/active/ and the linked card, fetched 2026-12-04.
+        let live_card = r#"<ul class="giveaways">
+            <li><span class="name">Free DLC Codes For Clash Mutants Vs Pirates</span><p>Free Clash Mutants Vs Pirates DLC Codes
+
+Download and open the game and click the redeem code button, put your gift code, and enjoy!
+Clash: Mutants vs Pirates - Third-Person MOBA Blending Sci-fi and
+Fantasy announced Today!
+
+Each key will give you:
+1- Cute Soldier Avatar
+2-50 Orbs
+3- 300 Gold
+4- &quot;Pro noob&quot; Title</p><span class="left">keys left <b>1398</b></span><a href="https://www.grabfreegame.com/giveaway/free-dlc-codes-for-clash-mutants-vs-pirates-279/">Enter</a></li></ul><footer>"#;
+        let got = parse(list("grabfreegame"), live_card);
+        assert_eq!(
+            ids(&got),
+            ["grabfreegame:free-dlc-codes-for-clash-mutants-vs-pirates-279"]
+        );
+        let verdict = for_runner(&got[0].url, &got[0].title, &got[0].text, "", true);
+        assert_eq!(verdict.unwrap_err().0, Status::NotSteam);
+        let steam_mention = format!("{}\n<p>Available on Steam</p>", got[0].text);
+        let verdict = for_runner(&got[0].url, &got[0].title, &steam_mention, "", true);
+        assert_eq!(verdict.unwrap_err().0, Status::NotSteam);
+
+        // GrabFreeGame's own card wording for a Steam key (its ended "Gorky 17" giveaway).
+        let card = "https://www.grabfreegame.com/giveaway/free-gorky-17-steam-key-100/";
+        assert!(for_runner(card, "STEAM game Gorky 17 Key GLOBAL", "", "", true).is_ok());
+        assert!(for_runner(card, "Free Steam Key", "", "", true).is_ok());
+        for negated in [
+            "Free skin for Steam players, no Steam key required",
+            "Free skin for Steam players no Steam key required",
+            "Mobile gift code, Steam key not required",
+        ] {
+            assert_eq!(
+                for_runner(card, negated, "", "", true).unwrap_err().0,
+                Status::NotSteam,
+                "{negated}"
+            );
+        }
+    }
+
+    #[test]
     fn a_keyjoker_page_names_the_steam_app_the_account_must_not_own() {
         assert_eq!(
             keyjoker_appid(
@@ -863,7 +976,7 @@ mod tests {
     fn only_a_free_steam_key_goes_to_the_runner() {
         let keyhub = "https://key-hub.eu/giveaway/128";
         let steam_post =
-            r#"《X》 <a href="https://store.steampowered.com/app/10/">Steam</a> key-hub.eu"#;
+            r#"《X》 <a href="https://store.steampowered.com/app/10/">Steam key</a> key-hub.eu"#;
         let refusal = |verdict: std::result::Result<(), (Status, &str)>| verdict.err().map(|r| r.0);
         assert_eq!(
             refusal(for_runner(keyhub, "KeyHub送X", steam_post, "", false)),
@@ -990,7 +1103,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pass_hands_on_a_few_new_unowned_giveaways_per_site() {
+    fn a_pass_hands_on_new_key_giveaways_including_owned_games_but_skips_owned_free_licenses() {
         let giveaway = |n: u32, appid: Option<u64>| Giveaway {
             id: format!("keyhub:{n}"),
             source: "KeyHub",
@@ -1013,12 +1126,41 @@ mod tests {
         };
         let seen = BTreeSet::from(["keyhub:1".to_string()]);
         let owned = HashSet::from([440]);
-        let got: Vec<Giveaway> = pick(found(), &seen, &owned, 3).collect();
-        assert_eq!(ids(&got), ["keyhub:2", "keyhub:4", "keyhub:5"]);
+        let got: Vec<Giveaway> = pick(found(), &seen, 3).collect();
+        assert_eq!(ids(&got), ["keyhub:2", "keyhub:3", "keyhub:4"]);
         // `pqpsteam.limits.new_giveaways_per_site` sets the count; 0 lists none.
-        let got: Vec<Giveaway> = pick(found(), &seen, &owned, 4).collect();
-        assert_eq!(ids(&got), ["keyhub:2", "keyhub:4", "keyhub:5", "keyhub:6"]);
-        assert_eq!(pick(found(), &seen, &owned, 0).count(), 0);
+        let got: Vec<Giveaway> = pick(found(), &seen, 4).collect();
+        assert_eq!(ids(&got), ["keyhub:2", "keyhub:3", "keyhub:4", "keyhub:5"]);
+        assert_eq!(pick(found(), &seen, 0).count(), 0);
+        let mut free_license = giveaway(8, Some(440));
+        free_license.license_appid = Some(440);
+        let listed = crate::listed(free_license, "Owned free game".into());
+        assert!(crate::unowned(&listed.licenses, &owned).is_empty());
+        let key_giveaway = giveaway(9, Some(440));
+        let listed = crate::listed(key_giveaway, "Owned game key".into());
+        assert!(listed.licenses.is_empty());
+    }
+
+    #[test]
+    fn keyjoker_spends_its_limited_slots_on_unowned_games_before_owned_key_giveaways() {
+        let giveaway = |n, appid| Giveaway {
+            id: format!("keyjoker:{n}"),
+            source: "KeyJoker",
+            title: String::new(),
+            url: format!("https://www.keyjoker.com/giveaways/{n}"),
+            appid: Some(appid),
+            license_appid: None,
+            text: String::new(),
+        };
+        let found = vec![giveaway(1, 440), giveaway(2, 20), giveaway(3, 30)];
+        let got = keyjoker_pick(found, &HashSet::from([440]), 2);
+        assert_eq!(ids(&got), ["keyjoker:2", "keyjoker:3"]);
+        let got = keyjoker_pick(
+            vec![giveaway(1, 440), giveaway(2, 20)],
+            &HashSet::from([440]),
+            2,
+        );
+        assert_eq!(ids(&got), ["keyjoker:2", "keyjoker:1"]);
     }
 
     #[test]

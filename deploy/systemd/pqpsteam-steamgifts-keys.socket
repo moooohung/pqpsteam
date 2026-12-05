@@ -1,0 +1,14 @@
+[Unit]
+Description=Receive SteamGifts comments without writing secrets to a shared file
+
+[Socket]
+ListenStream=/run/pqpsteam/steamgifts-keys.sock
+SocketUser=asf
+SocketGroup=taskbot
+SocketMode=0660
+RemoveOnStop=yes
+Accept=yes
+MaxConnections=1
+
+[Install]
+WantedBy=sockets.target

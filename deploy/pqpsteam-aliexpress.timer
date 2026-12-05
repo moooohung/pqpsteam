@@ -1,0 +1,13 @@
+[Unit]
+Description=Run the AliExpress pass after its midnight reset
+
+[Timer]
+# Two to five minutes after the coin page's midnight reset: clear of the boundary and inside the
+# 15-minute window regular hunts leave to this pass (ALIEXPRESS_DEDICATED_WINDOW_SECS).
+OnCalendar=*-*-* 00:02:00 America/Los_Angeles
+RandomizedDelaySec=180
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
