@@ -10,14 +10,17 @@
 //! giveaway pages on the sites the taskbot browser runner claims on are left to it as needs_you.
 //! avr.pqp.me reads the state file this writes.
 
+mod cleanup;
 mod epic;
 mod fgc;
 mod giveaways;
 mod groups;
+mod key_stash;
 mod net;
 mod notify;
 mod settings;
 mod sites;
+mod steamgifts;
 mod stores;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -31,8 +34,8 @@ use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(crate) const UA: &str = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36";
-// 8: failed runner offers confirmed still running get one retry.
-const CURRENT_SCHEMA_VERSION: u32 = 8;
+// 9: owned Fanatical games requeue for their keys; owned-key giveaways stay eligible.
+const CURRENT_SCHEMA_VERSION: u32 = 9;
 const ROUTE_CACHE_TTL_SECS: u64 = 14 * 86_400;
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -109,6 +112,12 @@ struct State {
     /// Hashes of browser-runner results already applied, so a re-read never overwrites newer state.
     #[serde(default)]
     taskbot_applied: BTreeSet<String>,
+    /// SteamGifts orphan-thread comments already read, by public permalink id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    steamgifts_comments: BTreeMap<String, steamgifts::CommentSeen>,
+    /// SHA-256 of every SteamGifts key sent to ASF, including failed and rate-limited attempts.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    steamgifts_attempted_keys: BTreeSet<String>,
     /// Offer links taskbot must visit once more after the schema-8 migration, as the runner reads
     /// them from the offer, with when the visit was asked for: only a runner row newer than that
     /// answers it.
@@ -117,12 +126,29 @@ struct State {
     /// Offers a store switch holds (`hold_offer`), by offer id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     held: BTreeMap<String, Held>,
+    /// Owner-list state temporarily hidden because the offer's site is switched off.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    paused_offers: BTreeMap<String, PausedOffer>,
     /// Steam group ids by lowercased `/groups/<name>`, looked up once (`groups::leave_finished`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     group_ids: BTreeMap<String, u64>,
+    /// Proofs consumed by an undo, by action kind and target. A later transition must be newer.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    steam_undos: BTreeMap<String, u64>,
     /// Free-to-play bases Steam did not grant for a free DLC; their DLCs are asked for directly.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     refused_f2p_bases: BTreeSet<u64>,
+    /// Owner-only keys, excluded from every serialization of this dashboard state.
+    #[serde(skip)]
+    stash: key_stash::Stash,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct PausedOffer {
+    status: Status,
+    signin_site: Option<String>,
+    #[serde(default)]
+    runner_at: Option<u64>,
 }
 
 /// A held offer's parts: whether its licenses still wait (its keys wait in the vault), and what
@@ -179,6 +205,33 @@ fn store_pass(on: bool, pass: impl FnOnce() -> StoreRun) -> StoreRun {
     if on { pass() } else { StoreRun::default() }
 }
 
+// The dedicated pass starts 2 to 5 minutes after the reset (RandomizedDelaySec in
+// deploy/pqpsteam-aliexpress.timer) and may then wait up to 10 minutes for the state lock
+// (deploy/pqpsteam-aliexpress-daily.sh), so regular hunts leave AliExpress to it for 15 minutes.
+const ALIEXPRESS_DEDICATED_WINDOW_SECS: i64 = 15 * 60;
+
+/// Whether `now` (Unix seconds) falls in the dedicated pass's window after the coin page's
+/// midnight reset. A time the zone database cannot place counts as inside it.
+fn aliexpress_dedicated_window(now: u64) -> bool {
+    let since_midnight = || -> Result<i64, jiff::Error> {
+        let at = jiff::Timestamp::from_second(now as i64)?.in_tz(stores::COIN_RESET_ZONE)?;
+        Ok(at.duration_since(&at.start_of_day()?).as_secs())
+    };
+    !matches!(since_midnight(), Ok(secs) if secs >= ALIEXPRESS_DEDICATED_WINDOW_SECS)
+}
+
+/// Whether a regular hunt asks AliExpress, in its store pass or between passes. Its own list says
+/// whether today is open, and settled state prevents a second claim after a successful run.
+fn regular_aliexpress(enabled: bool, owner_waits: bool, now: u64) -> bool {
+    enabled && !owner_waits && !aliexpress_dedicated_window(now)
+}
+
+/// A new request to AliExpress starts its check afresh, so a check it raises again dates from now
+/// and waits for another jar push.
+fn reask_aliexpress(state: &mut State) {
+    state.offers.retain(|o| o.id != ALIEXPRESS_CHECK);
+}
+
 /// Offers a store pass leaves alone: they are already in the library.
 fn settled(state: &State) -> HashSet<String> {
     state
@@ -219,10 +272,10 @@ fn signed_in_again(state: &State, stores: &settings::Stores, cookies: &Path) -> 
 }
 
 /// The store pass about to run asks each switched-on store again, so their sign-in items go; a
-/// switched-off store's item stays, and so does AliExpress's while it waits for its jar.
-fn clear_signins(state: &mut State, stores: &settings::Stores, ali_waits: bool) {
+/// switched-off store's item stays, and so does AliExpress's while this pass does not ask it.
+fn clear_signins(state: &mut State, stores: &settings::Stores, ali_skipped: bool) {
     state.offers.retain(|o| match o.id.strip_prefix("signin:") {
-        Some(store) => !stores.signs_in(store) || (ali_waits && o.id == ALIEXPRESS_CHECK),
+        Some(store) => !stores.signs_in(store) || (ali_skipped && o.id == ALIEXPRESS_CHECK),
         None => true,
     });
 }
@@ -441,6 +494,7 @@ struct DedupKeys {
     steam: Option<String>,
     target: Option<String>,
     title: Option<String>,
+    licensed: bool,
 }
 
 impl DedupKeys {
@@ -451,6 +505,7 @@ impl DedupKeys {
                 .map(|c| sites::canonical_external_target(c).unwrap_or_else(|| runner_key(c)))
                 .or_else(|| sites::canonical_external_target(url)),
             title: normalize_offer_title(title),
+            licensed: !licenses.is_empty(),
         }
     }
 
@@ -459,11 +514,14 @@ impl DedupKeys {
     }
 
     /// Two offers claimed on different pages are different giveaways, even under one title.
+    /// A title alone never joins a Steam license to a giveaway that hands out a key, whether or not
+    /// its key is known yet: owning the license does not make the key giveaway the same offer.
     fn shared_with(&self, other: &Self) -> bool {
         let same = |a: &Option<String>, b: &Option<String>| a.is_some() && a == b;
         same(&self.steam, &other.steam)
             || same(&self.target, &other.target)
             || (same(&self.title, &other.title)
+                && self.licensed == other.licensed
                 && (self.target.is_none() || other.target.is_none()))
     }
 }
@@ -537,12 +595,15 @@ fn merge_offer_pair(existing: &mut Offer, mut incoming: Offer) {
     }
 }
 
+fn dedup_compatible(existing: &Offer, incoming: &Offer) -> bool {
+    DedupKeys::of_offer(existing).shared_with(&DedupKeys::of_offer(incoming))
+}
+
 fn upsert_offer(offers: &mut Vec<Offer>, incoming: Offer) {
-    let inc_keys = DedupKeys::of_offer(&incoming);
     if !awaits_dungeonloot_account(&incoming)
-        && let Some(idx) = offers.iter().position(|cur| {
-            !awaits_dungeonloot_account(cur) && DedupKeys::of_offer(cur).shared_with(&inc_keys)
-        })
+        && let Some(idx) = offers
+            .iter()
+            .position(|cur| !awaits_dungeonloot_account(cur) && dedup_compatible(cur, &incoming))
     {
         merge_offer_pair(&mut offers[idx], incoming);
         return;
@@ -1043,6 +1104,18 @@ struct Envelope<T> {
     result: Option<T>,
 }
 
+/// ASF's own answer that it did not run a command; any other error may follow a command it ran.
+#[derive(Debug)]
+pub(crate) struct AsfRefused(String);
+
+impl std::fmt::Display for AsfRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ASF refused the command: {}", self.0)
+    }
+}
+
+impl std::error::Error for AsfRefused {}
+
 impl Asf {
     fn from_config(config: &Path, base: String, bot: String) -> Result<Self> {
         let raw = std::fs::read_to_string(config)
@@ -1073,7 +1146,7 @@ impl Asf {
             .send()?
             .json()?;
         if !env.success {
-            bail!("ASF refused the command: {}", env.message);
+            return Err(AsfRefused(env.message).into());
         }
         Ok(env.result.unwrap_or_default())
     }
@@ -1253,6 +1326,7 @@ impl Redeemed {
 fn redeem_keys(
     asf: &Asf,
     state: &mut State,
+    offer: &Offer,
     fresh_keys: &[String],
     keys_left: &mut usize,
     key_rate_limited: &mut bool,
@@ -1280,7 +1354,10 @@ fn redeem_keys(
             .unwrap_or_default();
         match status.as_str() {
             "OK" => out.granted = true,
-            "AlreadyPurchased" => out.owned = true,
+            "AlreadyPurchased" => {
+                out.owned = true;
+                state.stash.record(offer, key, &answer, now())?;
+            }
             "RateLimited" => {
                 *key_rate_limited = true;
                 out.retry = true;
@@ -1574,9 +1651,18 @@ fn settle_kept_keys(
         let (status, detail) = if state.tried_keys.contains(&key_id(&kept.key)) {
             (Status::Owned, "보관한 키는 이미 Steam에 등록함".to_string())
         } else {
+            let source = Offer::new(
+                id.clone(),
+                &kept.source,
+                kept.title.clone(),
+                kept.url.clone(),
+                Status::NeedsYou,
+                String::new(),
+            );
             let redeemed = redeem_keys(
                 asf,
                 state,
+                &source,
                 std::slice::from_ref(&kept.key),
                 keys_left,
                 key_rate_limited,
@@ -1672,14 +1758,9 @@ fn settle_fanatical(
         };
         let (status, detail, keys) = match key {
             None => {
-                let class = sites::inspect_fanatical(http, &url, owned, run_now);
-                let detail = if class.status == Status::NeedsYou {
-                    "Fanatical 무료 결제(장바구니)는 직접 · 주문이 끝나면 키를 Steam에 자동 등록"
-                        .into()
-                } else {
-                    class.detail
-                };
-                (class.status, detail, Vec::new())
+                let product = sites::fanatical_product(http, &url);
+                let (status, detail) = fanatical_unordered(product, owned, run_now, &url);
+                (status, detail, Vec::new())
             }
             Some(Err(why)) => (
                 Status::NeedsYou,
@@ -1696,9 +1777,11 @@ fn settle_fanatical(
                         "같은 Fanatical 키를 이미 Steam에 등록함".to_string(),
                     )
                 } else {
+                    let source = state.offers[i].clone();
                     let redeemed = redeem_keys(
                         asf,
                         state,
+                        &source,
                         std::slice::from_ref(&key),
                         keys_left,
                         key_rate_limited,
@@ -1836,6 +1919,7 @@ fn settle_alienware(
             let redeemed = redeem_keys(
                 asf,
                 state,
+                &base_offer,
                 std::slice::from_ref(&item.key),
                 keys_left,
                 key_rate_limited,
@@ -2112,9 +2196,11 @@ fn merge_taskbot(
                     vec![mask(&key)],
                 ),
                 Some(key) => {
+                    let source = state.offers[targets[0]].clone();
                     let redeemed = redeem_keys(
                         asf,
                         state,
+                        &source,
                         std::slice::from_ref(&key),
                         keys_left,
                         key_rate_limited,
@@ -2286,6 +2372,58 @@ fn sort_owner_list(state: &mut State, runner: &HashMap<String, TaskbotResult>) {
     }
 }
 
+/// A switched-off site keeps its offers and runner rows, but leaves the owner's to-do list. When
+/// switched on again, the saved runner row can put the offer back on that list.
+fn sort_owner_list_with_sites(
+    state: &mut State,
+    runner: &HashMap<String, TaskbotResult>,
+    sites: &settings::Sites,
+) {
+    let offers = std::mem::take(&mut state.offers);
+    let (enabled, mut disabled): (Vec<_>, Vec<_>) = offers
+        .into_iter()
+        .partition(|o| sites.allows(o.claim_url.as_deref().unwrap_or(&o.url)));
+    state.offers = enabled;
+    sort_owner_list(state, runner);
+    for o in &mut state.offers {
+        if let Some(paused) = state.paused_offers.remove(&o.id) {
+            let row = runner.get(&runner_key(o.claim_url.as_deref().unwrap_or(&o.url)));
+            if row.is_some_and(|row| paused.runner_at.is_some_and(|at| row.at > at)) {
+                continue;
+            }
+            if o.status == Status::Tracking
+                || (o.status == Status::Failed
+                    && row.is_some_and(|row| row.status == Status::NeedsYou))
+            {
+                o.status = paused.status;
+                o.signin_site = paused.signin_site;
+            }
+        }
+    }
+    for o in &mut disabled {
+        if matches!(
+            o.status,
+            Status::NeedsYou | Status::Notified | Status::Tracking
+        ) {
+            state
+                .paused_offers
+                .entry(o.id.clone())
+                .or_insert(PausedOffer {
+                    status: o.status,
+                    signin_site: o.signin_site.clone(),
+                    runner_at: Some(
+                        runner
+                            .get(&runner_key(o.claim_url.as_deref().unwrap_or(&o.url)))
+                            .map_or(0, |row| row.at),
+                    ),
+                });
+            o.status = Status::Tracking;
+            o.signin_site = None;
+        }
+    }
+    state.offers.extend(disabled);
+}
+
 /// Offers still in play: waiting, tracked, or an entered raffle before its draw.
 fn in_play(status: Status) -> bool {
     matches!(
@@ -2341,6 +2479,36 @@ fn normalize_url(url: &str) -> String {
 /// no query, SweepWidget's `/c/` as `/view/`), any other link normalized.
 fn runner_key(url: &str) -> String {
     giveaways::page_of(url).map_or_else(|| normalize_url(url), |page| normalize_url(&page))
+}
+
+/// What a Fanatical giveaway with no order yet waits on. The free checkout is asked for only after
+/// the product read confirmed it free; a failed read keeps its own reason.
+fn fanatical_unordered(
+    product: std::result::Result<serde_json::Value, String>,
+    owned: &HashSet<u64>,
+    now: u64,
+    url: &str,
+) -> (Status, String) {
+    match product {
+        Err(why) => (Status::NeedsYou, why),
+        Ok(doc) => {
+            let class = sites::parse_fanatical_product(&doc, owned, now, url.to_string());
+            if class.status == Status::NeedsYou {
+                (
+                    Status::NeedsYou,
+                    "Fanatical 무료 결제(장바구니)는 직접 · 주문이 끝나면 키를 Steam에 자동 등록"
+                        .into(),
+                )
+            } else {
+                (class.status, class.detail)
+            }
+        }
+    }
+}
+
+/// Whether SteamGifts key jobs may exist: pqpsteam, Steam keys and owned-key creation all on.
+fn creates_owned_key_giveaways(settings: &settings::Settings) -> bool {
+    settings.enabled && settings.stores.steam_keys && settings.create_owned_key_giveaways
 }
 
 /// A giveaway from a runner site's own list, under `title`.
@@ -2707,6 +2875,8 @@ struct Args {
     dry_run: bool,
     cookies: PathBuf,
     taskbot_results: PathBuf,
+    steamgifts_snapshot: PathBuf,
+    steamgifts_stdin: bool,
     steam_groups: PathBuf,
     settings: PathBuf,
     command: Command,
@@ -2714,6 +2884,9 @@ struct Args {
 
 enum Command {
     Hunt,
+    AliExpressDaily,
+    /// Consumes only the SteamGifts orphan-key snapshot, for the dedicated near-real-time timer.
+    SteamGiftsKeys,
     ImportFgc(PathBuf),
     EpicLogin,
     /// Claims the free offer on one Epic store page, such as a free-to-play game.
@@ -2738,6 +2911,8 @@ where
         dry_run: false,
         cookies: PathBuf::from("/etc/pqpsteam/cookies"),
         taskbot_results: PathBuf::from("/var/lib/taskbot/results.json"),
+        steamgifts_snapshot: PathBuf::from(steamgifts::DEFAULT_SNAPSHOT),
+        steamgifts_stdin: false,
         steam_groups: PathBuf::from("/var/lib/taskbot/steam-groups.json"),
         settings: PathBuf::from(settings::PATH),
         command: Command::Hunt,
@@ -2771,10 +2946,19 @@ where
             "--taskbot-results" => {
                 args.taskbot_results = it.next().context("--taskbot-results needs a path")?.into()
             }
+            "--steamgifts-snapshot" => {
+                args.steamgifts_snapshot = it
+                    .next()
+                    .context("--steamgifts-snapshot needs a path")?
+                    .into()
+            }
+            "--steamgifts-stdin" => args.steamgifts_stdin = true,
+            "steamgifts-keys" => args.command = Command::SteamGiftsKeys,
             "--steam-groups" => {
                 args.steam_groups = it.next().context("--steam-groups needs a path")?.into()
             }
             "--settings" => args.settings = it.next().context("--settings needs a path")?.into(),
+            "aliexpress-daily" => args.command = Command::AliExpressDaily,
             "epic-login" => args.command = Command::EpicLogin,
             "epic-claim" => {
                 args.command =
@@ -2812,6 +2996,36 @@ fn save_state(path: &Path, state: &State) -> Result<()> {
     Ok(())
 }
 
+fn run_aliexpress_daily(args: Args) -> Result<()> {
+    let settings = settings::Settings::load(&args.settings);
+    if !settings.enabled || !settings.stores.aliexpress {
+        println!("AliExpress daily pass disabled in settings");
+        return Ok(());
+    }
+    let mut state = load_state(&args.state)?;
+    if aliexpress_waits(&state, &args.cookies) {
+        println!("AliExpress: waiting for the owner to clear the check and push the jar again");
+        return Ok(());
+    }
+    reask_aliexpress(&mut state);
+    let done = settled(&state);
+    let run = stores::aliexpress(&args.cookies, &done, &|| !args.dry_run);
+    for error in &run.errors {
+        eprintln!("{error}");
+    }
+    state
+        .last_errors
+        .retain(|error| !error.starts_with("AliExpress:"));
+    state.last_errors.extend(run.errors);
+    for offer in run.offers {
+        record(&mut state, offer);
+    }
+    if !args.dry_run {
+        save_state(&args.state, &state)?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args = parse_args()?;
     let state_dir = args
@@ -2820,6 +3034,61 @@ fn main() -> Result<()> {
         .context("--state needs a parent directory")?;
     match &args.command {
         Command::Hunt => {}
+        Command::AliExpressDaily => return run_aliexpress_daily(args),
+        Command::SteamGiftsKeys => {
+            let settings = settings::Settings::load(&args.settings);
+            if !settings.enabled {
+                println!("disabled in settings");
+                return Ok(());
+            }
+            let mut state = load_state(&args.state)?;
+            let asf = Asf::from_config(&args.asf_config, args.ipc.clone(), args.bot.clone())?;
+            let mut vault = steamgifts::Vault::load(&state_dir.join(steamgifts::KEYS_FILE))?;
+            let mut keys_left = if settings.stores.steam_keys {
+                settings.limits.max_keys_per_run
+            } else {
+                0
+            };
+            let mut key_rate_limited = false;
+            let report = if args.steamgifts_stdin {
+                steamgifts::consume_stdin(
+                    &asf,
+                    &mut state,
+                    &args.state,
+                    &mut vault,
+                    &mut keys_left,
+                    &mut key_rate_limited,
+                    args.dry_run,
+                )?
+            } else {
+                steamgifts::consume(
+                    &args.steamgifts_snapshot,
+                    &asf,
+                    &mut state,
+                    &args.state,
+                    &mut vault,
+                    &mut keys_left,
+                    &mut key_rate_limited,
+                    args.dry_run,
+                )?
+            };
+            if !args.dry_run {
+                save_state(&args.state, &state)?;
+            }
+            println!(
+                "SteamGifts orphan keys: {} comments, {} changed, {} queued, {} attempted{}",
+                report.comments,
+                report.changed,
+                report.queued,
+                report.attempted,
+                if report.rate_limited {
+                    " (rate limited)"
+                } else {
+                    ""
+                }
+            );
+            return Ok(());
+        }
         Command::DowngradeState(out) => {
             let raw = std::fs::read_to_string(&args.state)
                 .with_context(|| format!("reading {}", args.state.display()))?;
@@ -2850,11 +3119,16 @@ fn main() -> Result<()> {
         }
     }
     let settings = settings::Settings::load(&args.settings);
+    // Before any early exit: with a switch off, no job may wait for the runner.
+    if !creates_owned_key_giveaways(&settings) && !args.dry_run {
+        key_stash::withdraw_jobs(state_dir)?;
+    }
     if !settings.enabled {
         println!("disabled in settings");
         return Ok(());
     }
     let mut state = load_state(&args.state)?;
+    state.stash = key_stash::Stash::load(&state_dir.join(key_stash::FILE))?;
     if settings.hunt_too_soon(state.last_run, now()) {
         println!(
             "hunt interval {} min in settings: not due yet",
@@ -2864,6 +3138,7 @@ fn main() -> Result<()> {
     }
     let limits = settings.limits;
     let mut vault = KeyVault::load(&state_dir.join(REVEALED_KEYS_FILE))?;
+    let mut steamgifts_vault = steamgifts::Vault::load(&state_dir.join(steamgifts::KEYS_FILE))?;
     let accounts = sites::load_accounts(args.accounts_file.as_deref())?;
     let asf = Asf::from_config(&args.asf_config, args.ipc.clone(), args.bot.clone())?;
     let http = net::home()
@@ -2895,6 +3170,14 @@ fn main() -> Result<()> {
     if state.schema_version < 8 {
         settle_unfinishable_runner_pages(&mut state);
     }
+    if state.schema_version < 9 {
+        for offer in &mut state.offers {
+            if offer.source == "Fanatical" && offer.status == Status::Owned {
+                offer.status = Status::NeedsYou;
+                offer.detail = "이미 보유 중 · 키 수령 확인".into();
+            }
+        }
+    }
     let runner_retries_migrated = state.schema_version >= 8
         || migrate_failed_runner_offers(
             &mut state,
@@ -2914,7 +3197,19 @@ fn main() -> Result<()> {
         0
     };
     let mut key_rate_limited = false;
-    // Kept keys go first: their stock is already spent.
+    if let Err(e) = steamgifts::consume(
+        &args.steamgifts_snapshot,
+        &asf,
+        &mut state,
+        &args.state,
+        &mut steamgifts_vault,
+        &mut keys_left,
+        &mut key_rate_limited,
+        args.dry_run,
+    ) {
+        errors.push(format!("SteamGifts orphan keys: {e:#}"));
+    }
+    // Other kept keys follow; their stock is already spent.
     if let Err(e) = settle_kept_keys(
         &asf,
         &mut state,
@@ -3312,9 +3607,11 @@ fn main() -> Result<()> {
         }
         for (idx, key) in pending_redemptions {
             if !state.tried_keys.contains(&key_id(&key)) {
+                let source = state.offers[idx].clone();
                 let redeemed = redeem_keys(
                     &asf,
                     &mut state,
+                    &source,
                     std::slice::from_ref(&key),
                     &mut keys_left,
                     &mut key_rate_limited,
@@ -3419,11 +3716,25 @@ fn main() -> Result<()> {
 
         // Cross-source pre-claim dedup: avoid redundant ASF/API work when the same game or external
         // giveaway URL is already tracked from another feed or board.
-        let f_keys = DedupKeys::of(&f.title, &f.url, f.claim_url.as_deref(), &f.licenses);
+        let incoming = Offer {
+            id: f.id.clone(),
+            source: f.source.into(),
+            title: f.title.clone(),
+            url: f.url.clone(),
+            claim_url: f.claim_url.clone(),
+            ends: f.ends.clone(),
+            licenses: f.licenses.clone(),
+            keys: f.keys.iter().map(|key| mask(key)).collect(),
+            status: Status::NeedsYou,
+            detail: String::new(),
+            first_seen: run_now,
+            notified_at: None,
+            signin_site: None,
+        };
         if let Some(match_idx) = state
             .offers
             .iter()
-            .position(|o| DedupKeys::of_offer(o).shared_with(&f_keys))
+            .position(|o| dedup_compatible(o, &incoming))
         {
             let cur_status = state.offers[match_idx].status;
             if matches!(
@@ -3457,21 +3768,7 @@ fn main() -> Result<()> {
             }
         }
 
-        let mut offer = Offer {
-            id: f.id.clone(),
-            source: f.source.into(),
-            title: f.title.clone(),
-            url: f.url.clone(),
-            claim_url: f.claim_url.clone(),
-            ends: f.ends.clone(),
-            licenses: f.licenses.clone(),
-            keys: f.keys.iter().map(|k| mask(k)).collect(),
-            status: Status::NeedsYou,
-            detail: String::new(),
-            first_seen: run_now,
-            notified_at: None,
-            signin_site: None,
-        };
+        let mut offer = incoming;
 
         if let Some((st, det)) = f.pre_status.take() {
             offer.status = st;
@@ -3596,6 +3893,7 @@ fn main() -> Result<()> {
             let redeemed = redeem_keys(
                 &asf,
                 &mut state,
+                &offer,
                 &fresh_keys,
                 &mut keys_left,
                 &mut key_rate_limited,
@@ -3712,6 +4010,26 @@ fn main() -> Result<()> {
     ) {
         errors.push(format!("브라우저 러너 결과: {e:#}"));
     }
+    state.stash.sync_public(&mut state.offers);
+    if settings.stores.steam_keys && !args.dry_run {
+        let session = match stores::Session::load(&args.cookies, "steamgifts") {
+            Ok(session) => session,
+            Err(e) => {
+                errors.push(format!("Steam session: {e:#}"));
+                None
+            }
+        };
+        if let Err(e) = key_stash::watch(
+            &mut state.stash,
+            &mut state.offers,
+            state_dir,
+            session.as_ref(),
+            now(),
+            settings.create_owned_key_giveaways,
+        ) {
+            errors.push(format!("SteamGifts key jobs: {e:#}"));
+        }
+    }
 
     if args.dry_run {
         println!(
@@ -3721,7 +4039,7 @@ fn main() -> Result<()> {
         let stores = settings.stores;
         for run in [
             store_pass(stores.aliexpress, || {
-                stores::aliexpress(&args.cookies, &done, false)
+                stores::aliexpress(&args.cookies, &done, &|| false)
             }),
             store_pass(stores.unity, || stores::unity(&args.cookies, &done)),
         ] {
@@ -3749,106 +4067,125 @@ fn main() -> Result<()> {
             Ok(Err(signin)) => record(&mut state, signin),
             Err(e) => errors.push(format!("Alienware Arena: {e:#}")),
         }
-    } else if run_now.saturating_sub(state.stores_checked) >= limits.store_interval_hours * 3600
-        || signed_in_again(&state, &settings.stores, &args.cookies)
-    {
+    } else {
         let ali_waits = aliexpress_waits(&state, &args.cookies);
-        clear_signins(&mut state, &settings.stores, ali_waits);
-        let done = settled(&state);
-        let stores = settings.stores;
-        let runs = [
-            store_pass(stores.epic, || {
-                epic::hunt(
-                    &state_dir.join(epic::DEVICE_AUTH_FILE),
-                    &done,
-                    stores.epic_mobile,
-                )
-            }),
-            store_pass(stores.gog, || {
-                stores::gog(
-                    &args.cookies,
-                    &state_dir.join(stores::GOG_NEWSLETTERS_FILE),
-                    &done,
-                )
-            }),
-            store_pass(stores.indiegala, || stores::indiegala(&args.cookies, &done)),
-            if ali_waits {
-                println!(
-                    "AliExpress: waiting for the owner to clear the check and push the jar again"
-                );
-                StoreRun::default()
-            } else {
-                store_pass(stores.aliexpress, || {
-                    stores::aliexpress(&args.cookies, &done, true)
-                })
-            },
-            store_pass(stores.unity, || stores::unity(&args.cookies, &done)),
-        ];
-        for run in runs {
+        // Read at the request itself: the stores before it can carry a hunt past midnight.
+        let ali_enabled = settings.stores.aliexpress;
+        let ali_asked = || regular_aliexpress(ali_enabled, ali_waits, now());
+        if run_now.saturating_sub(state.stores_checked) >= limits.store_interval_hours * 3600
+            || signed_in_again(&state, &settings.stores, &args.cookies)
+        {
+            clear_signins(&mut state, &settings.stores, ali_waits);
+            let done = settled(&state);
+            let stores = settings.stores;
+            let runs = [
+                store_pass(stores.epic, || {
+                    epic::hunt(
+                        &state_dir.join(epic::DEVICE_AUTH_FILE),
+                        &done,
+                        stores.epic_mobile,
+                    )
+                }),
+                store_pass(stores.gog, || {
+                    stores::gog(
+                        &args.cookies,
+                        &state_dir.join(stores::GOG_NEWSLETTERS_FILE),
+                        &done,
+                    )
+                }),
+                store_pass(stores.indiegala, || stores::indiegala(&args.cookies, &done)),
+                if ali_asked() {
+                    stores::aliexpress(&args.cookies, &done, &ali_asked)
+                } else {
+                    if ali_waits {
+                        println!(
+                            "AliExpress: waiting for the owner to clear the check and push the jar again"
+                        );
+                    } else if stores.aliexpress {
+                        println!("AliExpress: left to the dedicated pass after the reset");
+                    }
+                    StoreRun::default()
+                },
+                store_pass(stores.unity, || stores::unity(&args.cookies, &done)),
+            ];
+            for run in runs {
+                errors.extend(run.errors);
+                for offer in run.offers {
+                    record(&mut state, offer);
+                }
+            }
+            match stores
+                .fanatical
+                .then(|| stores::Fanatical::open(&args.cookies))
+            {
+                None => {}
+                Some(Ok(Ok(fanatical))) => {
+                    if let Err(e) = settle_fanatical(
+                        &fanatical,
+                        &asf,
+                        &http,
+                        &owned,
+                        &mut state,
+                        &mut vault,
+                        &mut keys_left,
+                        &mut key_rate_limited,
+                        run_now,
+                    ) {
+                        errors.push(format!("Fanatical: {e:#}"));
+                    }
+                }
+                Some(Ok(Err(signin))) => record(&mut state, signin),
+                Some(Err(e)) => errors.push(format!("Fanatical: {e:#}")),
+            }
+            match stores::Alienware::open(&args.cookies) {
+                Ok(Ok(awa)) => {
+                    if let Err(e) = settle_alienware(
+                        &awa,
+                        &asf,
+                        &owned,
+                        &mut state,
+                        &mut vault,
+                        &mut keys_left,
+                        &mut key_rate_limited,
+                        false,
+                        &stores,
+                    ) {
+                        errors.push(format!("Alienware Arena: {e:#}"));
+                    }
+                }
+                Ok(Err(signin)) => record(&mut state, signin),
+                Err(e) => errors.push(format!("Alienware Arena: {e:#}")),
+            }
+            state.stores_checked = run_now;
+        } else if ali_asked() {
+            reask_aliexpress(&mut state);
+            let run = stores::aliexpress(&args.cookies, &settled(&state), &ali_asked);
             errors.extend(run.errors);
             for offer in run.offers {
                 record(&mut state, offer);
             }
         }
-        match stores
-            .fanatical
-            .then(|| stores::Fanatical::open(&args.cookies))
-        {
-            None => {}
-            Some(Ok(Ok(fanatical))) => {
-                if let Err(e) = settle_fanatical(
-                    &fanatical,
-                    &asf,
-                    &http,
-                    &owned,
-                    &mut state,
-                    &mut vault,
-                    &mut keys_left,
-                    &mut key_rate_limited,
-                    run_now,
-                ) {
-                    errors.push(format!("Fanatical: {e:#}"));
-                }
-            }
-            Some(Ok(Err(signin))) => record(&mut state, signin),
-            Some(Err(e)) => errors.push(format!("Fanatical: {e:#}")),
-        }
-        match stores::Alienware::open(&args.cookies) {
-            Ok(Ok(awa)) => {
-                if let Err(e) = settle_alienware(
-                    &awa,
-                    &asf,
-                    &owned,
-                    &mut state,
-                    &mut vault,
-                    &mut keys_left,
-                    &mut key_rate_limited,
-                    false,
-                    &stores,
-                ) {
-                    errors.push(format!("Alienware Arena: {e:#}"));
-                }
-            }
-            Ok(Err(signin)) => record(&mut state, signin),
-            Err(e) => errors.push(format!("Alienware Arena: {e:#}")),
-        }
-        state.stores_checked = run_now;
     }
 
     name_mystery_prizes(&mut state);
     match runner_rows(&args.taskbot_results) {
         Ok(runner) => {
-            sort_owner_list(&mut state, runner.as_ref().unwrap_or(&HashMap::new()));
-            if let Err(e) = groups::leave_finished(
+            sort_owner_list_with_sites(
+                &mut state,
+                runner.as_ref().unwrap_or(&HashMap::new()),
+                &settings.sites,
+            );
+            if let Err(e) = cleanup::cleanup_finished(
                 &args.steam_groups,
+                &args.taskbot_results,
+                &args.state,
                 &asf,
                 &mut state,
                 runner.as_ref(),
-                &|name| groups::lookup_group(&http, name),
                 now(),
                 args.dry_run,
             ) {
-                errors.push(format!("Steam 그룹 탈퇴: {e:#}"));
+                errors.push(format!("Giveaway action cleanup: {e:#}"));
             }
         }
         Err(e) => errors.push(format!("브라우저 러너 결과: {e:#}")),
@@ -4037,7 +4374,8 @@ mod tests {
             "Random Game".into(),
             "https://givee.club/en/event/996".into(),
             Status::Claimed,
-            "\n<main> Key: 9GC3B-••••• | Status: OK/NoDetail | Items: [1263745, SQUASER 6]\n".into(),
+            "\n<main> Key: 9GC3B-••••• | Status: OK/NoDetail | Items: [1263745, SQUASER 6]\n"
+                .into(),
         );
         let refused = Offer::new(
             "givee:997".into(),
@@ -4056,11 +4394,17 @@ mod tests {
             String::new(),
         );
         won.keys = vec!["9GC3B-•••••".into()];
-        let mut state = State { offers: vec![won, refused, waiting], ..State::default() };
+        let mut state = State {
+            offers: vec![won, refused, waiting],
+            ..State::default()
+        };
         name_mystery_prizes(&mut state);
         name_mystery_prizes(&mut state);
         let titles: Vec<_> = state.offers.iter().map(|o| o.title.as_str()).collect();
-        assert_eq!(titles, ["Random Game: SQUASER 6", "Random Game", "Random Game"]);
+        assert_eq!(
+            titles,
+            ["Random Game: SQUASER 6", "Random Game", "Random Game"]
+        );
     }
 
     fn runner_offer(id: &str, url: &str, status: Status) -> Offer {
@@ -4470,6 +4814,125 @@ mod tests {
     }
 
     #[test]
+    fn switched_off_site_offers_leave_the_owner_list_and_return_when_enabled() {
+        let offers = [
+            ("bananatic:22", "https://www.bananatic.com/eu/giveaway/22"),
+            ("bananatic:23", "https://www.bananatic.com/eu/giveaway/23"),
+            ("bananatic:26", "https://www.bananatic.com/eu/giveaway/26"),
+            ("bananatic:28", "https://www.bananatic.com/eu/giveaway/28"),
+        ];
+        let urls = offers.map(|(_, url)| url);
+        let rows = parse_runner_rows(
+            &serde_json::to_string(&urls.iter().map(|url| json!({
+                "url": url, "status": "needs_you", "detail": "sign in", "signin": "bananatic"
+            })).collect::<Vec<_>>()).unwrap(),
+        ).unwrap();
+        let mut state = State {
+            offers: offers
+                .into_iter()
+                .map(|(id, url)| {
+                    let mut o = runner_offer(id, url, Status::Tracking);
+                    o.detail = "sign in".into();
+                    o.signin_site = Some("bananatic".into());
+                    o
+                })
+                .collect(),
+            ..State::default()
+        };
+        let mut sites = all_sites();
+        sites.bananatic = false;
+        sort_owner_list_with_sites(&mut state, &rows, &sites);
+        assert!(
+            state
+                .offers
+                .iter()
+                .all(|o| o.status == Status::Tracking && o.signin_site.is_none())
+        );
+        let saved = serde_json::to_string(&state).unwrap();
+        let mut state: State = serde_json::from_str(&saved).unwrap();
+        assert_eq!(state.paused_offers.len(), 4);
+        sites.bananatic = true;
+        sort_owner_list_with_sites(&mut state, &rows, &sites);
+        assert!(
+            state
+                .offers
+                .iter()
+                .all(|o| o.status == Status::Tracking
+                    && o.signin_site.as_deref() == Some("bananatic"))
+        );
+        assert!(state.paused_offers.is_empty());
+
+        state.offers[0].status = Status::Claimed;
+        state.paused_offers.insert(
+            state.offers[0].id.clone(),
+            PausedOffer {
+                status: Status::NeedsYou,
+                signin_site: None,
+                runner_at: None,
+            },
+        );
+        sort_owner_list_with_sites(&mut state, &rows, &sites);
+        assert_eq!(state.offers[0].status, Status::Claimed);
+        assert!(state.paused_offers.is_empty());
+    }
+
+    #[test]
+    fn a_paused_owner_wait_survives_existing_keys_licenses_and_holds() {
+        let page = "https://www.bananatic.com/eu/giveaway/22";
+        let rows = parse_runner_rows(&format!(
+            r#"[{{"url":"{page}","status":"needs_you","detail":"sign in","signin":"bananatic","at":10}}]"#
+        ))
+        .unwrap();
+        let mut offer = runner_offer("bananatic:22", page, Status::Tracking);
+        offer.detail = "sign in".into();
+        offer.signin_site = Some("bananatic".into());
+        offer.keys = vec!["AAAAA-*****".into()];
+        offer.licenses = vec!["app/22".into()];
+        offer.notified_at = Some(9);
+        let mut state = State {
+            offers: vec![offer],
+            held: [("bananatic:22".into(), Held::default())].into(),
+            paused_offers: [(
+                "bananatic:22".into(),
+                serde_json::from_value(json!({
+                    "status": "needs_you", "signin_site": "bananatic"
+                }))
+                .unwrap(),
+            )]
+            .into(),
+            ..State::default()
+        };
+        sort_owner_list_with_sites(&mut state, &rows, &all_sites());
+        let offer = &state.offers[0];
+        assert_eq!(offer.status, Status::NeedsYou);
+        assert_eq!(offer.signin_site.as_deref(), Some("bananatic"));
+        assert_eq!(offer.notified_at, Some(9));
+        assert!(state.paused_offers.is_empty());
+    }
+
+    #[test]
+    fn a_newer_runner_outcome_supersedes_a_paused_owner_wait() {
+        let page = "https://key-hub.eu/giveaway/22";
+        for row in [
+            json!({ "url": page, "status": "failed", "detail": "auto-task did not load", "at": 11, "retry_at": 4_000_000_000u64 }),
+            json!({ "url": page, "status": "needs_you", "detail": "sign in", "signin": "keyhub", "retry_at": 4_000_000_000u64, "at": 11 }),
+        ] {
+            let mut state = State {
+                offers: vec![runner_offer("keyhub:22", page, Status::Notified)],
+                ..State::default()
+            };
+            let mut sites = all_sites();
+            sites.keyhub = false;
+            sort_owner_list_with_sites(&mut state, &HashMap::new(), &sites);
+            let rows = parse_runner_rows(&json!([row]).to_string()).unwrap();
+            sites.keyhub = true;
+            sort_owner_list_with_sites(&mut state, &rows, &sites);
+            assert_eq!(state.offers[0].status, Status::Tracking);
+            assert!(state.paused_offers.is_empty());
+        }
+    }
+
+    #[test]
     fn old_givee_promo_becomes_an_asf_claim_despite_a_stale_runner_row() {
         let promo = "https://givee.club/en/event/38";
         let key = "https://givee.club/en/event/1138";
@@ -4665,6 +5128,43 @@ mod tests {
         merge_results("taken", results, &fake_asf(Some("OK")), &mut taken);
         assert_eq!(taken.offers[0].status, Status::Claimed);
         assert!(taken.tried_keys.contains(&key_id("Q7RZK-4M2PX-9WBTD")));
+    }
+
+    #[test]
+    fn already_purchased_is_owned_and_stashed_without_exposing_the_key_in_state() {
+        let path =
+            std::env::temp_dir().join(format!("already-purchased-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let source = runner_offer(
+            "keylol:owned-key",
+            "https://keylol.com/t9-1-1",
+            Status::NeedsYou,
+        );
+        let mut state = State::default();
+        state.stash = key_stash::Stash::load(&path).unwrap();
+        let (mut left, mut limited) = (1, false);
+        let redeemed = redeem_keys(
+            &fake_asf(Some("AlreadyPurchased")),
+            &mut state,
+            &source,
+            &["Q7RZK-4M2PX-9WBTD".into()],
+            &mut left,
+            &mut limited,
+            false,
+        )
+        .unwrap();
+        assert!(redeemed.owned);
+        assert_eq!(redeemed.status(), Status::Owned);
+        assert!(state.tried_keys.contains(&key_id("Q7RZK-4M2PX-9WBTD")));
+        state.stash.sync_public(&mut state.offers);
+        let public = serde_json::to_string(&state).unwrap();
+        assert!(!public.contains("Q7RZK-4M2PX-9WBTD"));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("Q7RZK-4M2PX-9WBTD")
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -5236,6 +5736,81 @@ mod tests {
     }
 
     #[test]
+    fn an_owned_fanatical_game_without_a_completed_order_waits_on_the_real_checkout_action() {
+        let (proxy, _) = fake_http::serve(|_, _, _| {
+            (
+                200,
+                json!({ "drm": { "steam": true }, "steam": { "id": 999 }, "currentPrice": { "USD": 0 } })
+                    .to_string(),
+            )
+        });
+        let fanatical = stores::Fanatical::fake(&proxy, Vec::new());
+        let mut state = State {
+            offers: vec![Offer::new(
+                "fanatical:owned".into(),
+                "Fanatical",
+                "Owned Game".into(),
+                "https://www.fanatical.com/en/game/owned".into(),
+                Status::NeedsYou,
+                String::new(),
+            )],
+            ..State::default()
+        };
+        let path =
+            std::env::temp_dir().join(format!("fanatical-owned-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        // The product read goes through a proxy that refuses it, as a Fanatical outage would.
+        let (refusing, _) = fake_http::serve(|_, _, _| (502, String::new()));
+        let http = reqwest::blocking::Client::builder()
+            .proxy(reqwest::Proxy::all(&refusing).unwrap())
+            .build()
+            .unwrap();
+        let (mut left, mut limited) = (1, false);
+        settle_fanatical(
+            &fanatical,
+            &fake_asf(Some("OK")),
+            &http,
+            &HashSet::from([999]),
+            &mut state,
+            &mut KeyVault::load(&path).unwrap(),
+            &mut left,
+            &mut limited,
+            0,
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(state.offers[0].status, Status::NeedsYou);
+        assert!(!state.offers[0].detail.contains("무료 결제"));
+        assert!(state.offers[0].detail.contains("직접 확인 필요"));
+        assert_eq!(left, 1);
+    }
+
+    #[test]
+    fn the_free_checkout_is_asked_for_only_after_a_read_confirmed_a_zero_price() {
+        let url = "https://www.fanatical.com/en/game/owned";
+        let owned = HashSet::from([999]);
+        let product = |price: serde_json::Value| {
+            json!({ "drm": { "steam": true }, "steam": { "id": 999 }, "regions_excluded": [],
+                    "regions_included": [], "currentPrice": price })
+        };
+        let (status, detail) =
+            fanatical_unordered(Ok(product(json!({ "USD": 0 }))), &owned, 0, url);
+        assert_eq!(status, Status::NeedsYou);
+        assert!(detail.contains("무료 결제"));
+        let (status, detail) = fanatical_unordered(Ok(product(json!({}))), &owned, 0, url);
+        assert_eq!(status, Status::Tracking);
+        assert!(!detail.contains("무료 결제"));
+        let (status, detail) = fanatical_unordered(
+            Err("Fanatical API 503 · 직접 확인 필요".into()),
+            &owned,
+            0,
+            url,
+        );
+        assert_eq!(status, Status::NeedsYou);
+        assert_eq!(detail, "Fanatical API 503 · 직접 확인 필요");
+    }
+
+    #[test]
     fn a_key_fanatical_already_revealed_is_read_from_the_order_and_redeemed_without_another_reveal()
     {
         let (proxy, requests) = fake_http::serve(|_, _, _| (502, String::new()));
@@ -5246,7 +5821,7 @@ mod tests {
                 "order".into(),
                 json!({ "_id": "p", "iid": "i", "name": "Astronarch", "slug": "astronarch",
                         "type": "game", "giveaway": true, "status": "revealed",
-                        "key": "Q7RZK-4M2PX-9WBTD", "serialId": "s" }),
+                        "steam": { "id": 999 }, "key": "Q7RZK-4M2PX-9WBTD", "serialId": "s" }),
             )],
         );
         let mut state = State {
@@ -5268,7 +5843,7 @@ mod tests {
             &fanatical,
             &fake_asf(Some("OK")),
             &reqwest::blocking::Client::new(),
-            &HashSet::new(),
+            &HashSet::from([999]),
             &mut state,
             &mut KeyVault::load(&path).unwrap(),
             &mut keys_left,
@@ -5923,6 +6498,63 @@ mod tests {
         assert!(parsed_on.notify_discord);
     }
 
+    #[test]
+    fn regular_hunts_leave_aliexpress_to_the_dedicated_pass_right_after_the_reset() {
+        // Instants and their Los Angeles wall times come from .NET's Pacific Standard Time zone.
+        let winter_0005 = 1796457900; // 2026-12-05 00:05 PST
+        let winter_0020 = 1796458800; // 2026-12-05 00:20 PST
+        let summer_0010 = 1782976200; // 2026-07-02 00:10 PDT
+        let summer_0110 = 1782979800; // 2026-07-02 01:10 PDT
+        let winter_2355 = 1796457300; // 2026-12-04 23:55 PST
+        assert!(!regular_aliexpress(true, false, winter_0005));
+        assert!(!regular_aliexpress(true, false, summer_0010));
+        assert!(regular_aliexpress(true, false, winter_0020));
+        assert!(regular_aliexpress(true, false, summer_0110));
+        assert!(regular_aliexpress(true, false, winter_2355));
+        assert!(!regular_aliexpress(false, false, winter_0020));
+        assert!(!regular_aliexpress(true, true, winter_0020));
+        assert!(matches!(
+            parse_args_from(["aliexpress-daily"]).unwrap().command,
+            Command::AliExpressDaily
+        ));
+    }
+
+    #[test]
+    fn a_check_raised_again_after_a_jar_push_waits_for_another_push() {
+        let dir = std::env::temp_dir().join(format!("pqpsteam-ali-reask-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("aliexpress.json"), "[]").unwrap();
+        let pushed = std::fs::metadata(dir.join("aliexpress.json"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let check = |raised: u64| Offer {
+            first_seen: raised,
+            ..Offer::new(
+                ALIEXPRESS_CHECK.into(),
+                "AliExpress",
+                "AliExpress 확인 필요".into(),
+                String::new(),
+                Status::NeedsYou,
+                String::new(),
+            )
+        };
+        let mut state = State {
+            offers: vec![check(pushed - 60)],
+            ..State::default()
+        };
+        let resumed = !aliexpress_waits(&state, &dir);
+        reask_aliexpress(&mut state);
+        record(&mut state, check(pushed + 60));
+        let held_again = aliexpress_waits(&state, &dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(resumed);
+        assert!(held_again);
+    }
+
     fn board(key: &str) -> &'static Board {
         BOARDS.iter().find(|b| b.key == key).unwrap()
     }
@@ -6085,6 +6717,7 @@ mod tests {
         assert_eq!(st.offers[0].status, Status::NeedsYou);
         assert!(st.offers[0].claim_url.is_none());
         assert!(st.offers[0].notified_at.is_none());
+        assert!(st.paused_offers.is_empty());
     }
 
     #[test]
@@ -6803,9 +7436,11 @@ mod tests {
             let mut state = State::default();
             let mut keys_left = 1;
             let mut limited = false;
+            let source = runner_offer("keylol:key", link, Status::NeedsYou);
             let redeemed = redeem_keys(
                 &fake_asf(Some("OK")),
                 &mut state,
+                &source,
                 &queued[0].keys,
                 &mut keys_left,
                 &mut limited,
@@ -7466,6 +8101,53 @@ mod tests {
         prune_route_cache(&mut routes, t0 + ROUTE_CACHE_TTL_SECS + 10);
         assert_eq!(routes.len(), 1);
         assert!(routes.contains_key(open));
+    }
+
+    #[test]
+    fn a_key_giveaway_survives_an_owned_license_with_the_same_title() {
+        let license = Offer {
+            id: "keylol:owned".into(),
+            source: "Keylol".into(),
+            title: "Conclusion".into(),
+            url: "https://keylol.com/t1-1-1".into(),
+            claim_url: None,
+            ends: None,
+            licenses: vec!["a/440".into()],
+            keys: Vec::new(),
+            status: Status::Owned,
+            detail: "owned".into(),
+            first_seen: 100,
+            notified_at: None,
+            signin_site: None,
+        };
+        // As `listed` hands a key giveaway on before its key is collected: no license, no key yet.
+        let giveaway = Offer {
+            id: "keyhub:key".into(),
+            source: "KeyHub".into(),
+            title: "Conclusion".into(),
+            url: "https://key-hub.eu/giveaway/999".into(),
+            claim_url: Some("https://key-hub.eu/giveaway/999".into()),
+            ends: None,
+            licenses: Vec::new(),
+            keys: Vec::new(),
+            status: Status::NeedsYou,
+            detail: String::new(),
+            first_seen: 101,
+            notified_at: None,
+            signin_site: None,
+        };
+        assert!(!dedup_compatible(&license, &giveaway));
+        assert!(!dedup_compatible(&giveaway, &license));
+        for offers in [
+            vec![license.clone(), giveaway.clone()],
+            vec![giveaway.clone(), license.clone()],
+        ] {
+            let mut offers = offers;
+            deduplicate_offers(&mut offers);
+            assert_eq!(offers.len(), 2);
+            assert!(offers.iter().any(|offer| offer.id == giveaway.id));
+            assert!(offers.iter().any(|offer| offer.id == license.id));
+        }
     }
 
     #[test]
