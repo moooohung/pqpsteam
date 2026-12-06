@@ -35,8 +35,8 @@ use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(crate) const UA: &str = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36";
-// 9: owned Fanatical games requeue for their keys; owned-key giveaways stay eligible.
-const CURRENT_SCHEMA_VERSION: u32 = 9;
+// 10: Givee and GiveAway.su guide pages become licenses; paid unowned DLC giveaways become not_free.
+const CURRENT_SCHEMA_VERSION: u32 = 10;
 const ROUTE_CACHE_TTL_SECS: u64 = 14 * 86_400;
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -1236,6 +1236,91 @@ struct LicenseClaimOutcome {
     details: Vec<String>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DlcBase {
+    Ready,
+    FreeUnowned(u64),
+    PaidUnowned(String),
+    Unknown,
+}
+
+enum PaidDlcCheck {
+    Ready,
+    NotFree(String),
+}
+
+fn dlc_base(
+    http: &reqwest::blocking::Client,
+    cache: &mut sites::SteamCache,
+    owned: &HashSet<u64>,
+    appid: u64,
+) -> DlcBase {
+    let Some(info) = cache.fetch_app_info(http, appid) else {
+        return DlcBase::Unknown;
+    };
+    if info.app_type != "dlc" {
+        return DlcBase::Ready;
+    }
+    let Some(base_id) = info.fullgame_appid else {
+        return DlcBase::Unknown;
+    };
+    if owned.contains(&base_id) {
+        return DlcBase::Ready;
+    }
+    let Some(base_info) = cache.fetch_app_info(http, base_id) else {
+        return DlcBase::Unknown;
+    };
+    if base_info.is_free {
+        DlcBase::FreeUnowned(base_id)
+    } else {
+        DlcBase::PaidUnowned(format!(
+            "유료 본편({} app/{base_id}) 미보유 DLC",
+            base_info.name
+        ))
+    }
+}
+
+fn paid_unowned_dlc_check(
+    http: &reqwest::blocking::Client,
+    cache: &mut sites::SteamCache,
+    owned: &HashSet<u64>,
+    appid: Option<u64>,
+    title: &str,
+) -> PaidDlcCheck {
+    if let Some(appid) = appid {
+        match dlc_base(http, cache, owned, appid) {
+            DlcBase::PaidUnowned(detail) => return PaidDlcCheck::NotFree(detail),
+            DlcBase::Ready | DlcBase::FreeUnowned(_) => return PaidDlcCheck::Ready,
+            // Steam answers success:false for some live apps; the title may still name the base.
+            DlcBase::Unknown => {}
+        }
+    }
+    // Without evidence of a paid base the giveaway is listed as before; redeeming decides.
+    if !title.to_ascii_lowercase().contains("dlc") {
+        return PaidDlcCheck::Ready;
+    }
+    let Some(base_name) = sites::guess_base_game_name(title) else {
+        return PaidDlcCheck::Ready;
+    };
+    let Some(base_id) = cache.search_base_game_appid(http, &base_name) else {
+        return PaidDlcCheck::Ready;
+    };
+    if owned.contains(&base_id) {
+        return PaidDlcCheck::Ready;
+    }
+    let Some(base_info) = cache.fetch_app_info(http, base_id) else {
+        return PaidDlcCheck::Ready;
+    };
+    if base_info.is_free {
+        PaidDlcCheck::Ready
+    } else {
+        PaidDlcCheck::NotFree(format!(
+            "유료 본편({} app/{base_id}) 미보유 DLC",
+            base_info.name
+        ))
+    }
+}
+
 /// Claims Steam licenses through ASF, automatically acquiring any Free-to-Play base game required
 /// for a free DLC and skipping DLCs whose paid base game is unowned. A base Steam refused
 /// (`refused_bases`) is not asked for again; its DLC is.
@@ -1263,22 +1348,22 @@ fn claim_licenses_smart(
         }
         if let Some(appid_str) = lic.strip_prefix("a/")
             && let Ok(appid) = appid_str.parse::<u64>()
-            && let Some(info) = cache.fetch_app_info(http, appid)
-            && info.app_type == "dlc"
-            && let Some(base_id) = info.fullgame_appid
-            && !owned.contains(&base_id)
-            && let Some(base_info) = cache.fetch_app_info(http, base_id)
         {
-            if !base_info.is_free {
-                out.details.push(format!(
-                    "유료 본편({} app/{base_id}) 미보유 DLC",
-                    base_info.name
-                ));
-                continue;
-            }
+            let base_id = match dlc_base(http, cache, owned, appid) {
+                DlcBase::PaidUnowned(detail) => {
+                    out.details.push(detail);
+                    continue;
+                }
+                DlcBase::FreeUnowned(base_id) => Some(base_id),
+                // Steam answers success:false for some live apps (770990, 1788140); ASF's answer
+                // to the license request decides.
+                DlcBase::Ready | DlcBase::Unknown => None,
+            };
             // Free-to-Play base game + free DLC: the base first. With no slot left after it, the
             // DLC waits for a later run, which finds the base owned or refused.
-            if !refused_bases.contains(&base_id) {
+            if let Some(base_id) = base_id
+                && !refused_bases.contains(&base_id)
+            {
                 let base_lic = format!("a/{base_id}");
                 *licenses_left -= 1;
                 if dry_run {
@@ -2651,6 +2736,22 @@ fn listed(g: giveaways::Giveaway, title: String) -> Found {
     }
 }
 
+fn listed_checked(
+    g: giveaways::Giveaway,
+    title: String,
+    http: &reqwest::blocking::Client,
+    cache: &mut sites::SteamCache,
+    owned: &HashSet<u64>,
+) -> Found {
+    let appid = g.appid.or(g.license_appid);
+    let mut found = listed(g, title.clone());
+    if let PaidDlcCheck::NotFree(detail) = paid_unowned_dlc_check(http, cache, owned, appid, &title)
+    {
+        found.pre_status = Some((Status::NotFree, detail));
+    }
+    found
+}
+
 /// False while a page it needed could not be read, so a later run migrates again; only a page gone
 /// for good (404, 410) does not hold the migration open.
 fn migrate_givee_promos(
@@ -2677,7 +2778,7 @@ fn migrate_givee_promos(
         };
         let confirmed = match &pages {
             Some(pages) => pages,
-            None => match fetch_givee_migration_page(&mut fetch, "https://givee.club/en") {
+            None => match fetch_migration_page(&mut fetch, "https://givee.club/en") {
                 Ok(html) => pages.insert(giveaways::givee_promo_pages(&html)),
                 Err(e) => {
                     errors.push(format!("Givee.Club: {e:#}"));
@@ -2688,9 +2789,7 @@ fn migrate_givee_promos(
         if !confirmed.contains(&page) {
             continue;
         }
-        match giveaways::givee_promo_license(&page, |url| {
-            fetch_givee_migration_page(&mut fetch, url)
-        }) {
+        match giveaways::givee_promo_license(&page, |url| fetch_migration_page(&mut fetch, url)) {
             Ok(Some(appid)) => {
                 offer.url = format!("https://store.steampowered.com/app/{appid}/");
                 offer.claim_url = None;
@@ -2710,23 +2809,112 @@ fn migrate_givee_promos(
     done
 }
 
+fn migrate_giveawaysu_promos(
+    state: &mut State,
+    http: &reqwest::blocking::Client,
+    cache: &mut sites::SteamCache,
+    owned: &HashSet<u64>,
+    mut fetch: impl FnMut(&str) -> Result<String>,
+    errors: &mut Vec<String>,
+) -> bool {
+    let candidate = |offer: &Offer| {
+        offer.id.starts_with("giveawaysu:")
+            && matches!(
+                offer.status,
+                Status::Tracking | Status::Failed | Status::NeedsYou | Status::Notified
+            )
+    };
+    if !state.offers.iter().any(candidate) {
+        return true;
+    }
+    let html = match fetch_migration_page(&mut fetch, "https://giveaway.su/") {
+        Ok(html) => html,
+        Err(e) => {
+            errors.push(format!("GiveAway.su: {e:#}"));
+            return gone(&e);
+        }
+    };
+    let cards: HashMap<String, Option<u64>> = giveaways::giveawaysu_giveaways(&html)
+        .into_iter()
+        .map(|giveaway| (giveaway.id, giveaway.appid))
+        .collect();
+    let mut done = true;
+    for offer in &mut state.offers {
+        if !candidate(offer) {
+            continue;
+        }
+        let Some(appid) = cards.get(&offer.id).copied() else {
+            continue;
+        };
+        if let PaidDlcCheck::NotFree(detail) =
+            paid_unowned_dlc_check(http, cache, owned, appid, &offer.title)
+        {
+            offer.status = Status::NotFree;
+            offer.detail = detail;
+            offer.signin_site = None;
+            continue;
+        }
+        if !offer.licenses.is_empty() || !offer.keys.is_empty() {
+            continue;
+        }
+        let Some(page) = giveaways::page_of(offer.claim_url.as_deref().unwrap_or(&offer.url))
+            .filter(|page| page.starts_with("https://giveaway.su/giveaway/view/"))
+        else {
+            continue;
+        };
+        let license = match giveaways::giveawaysu_promo_license(&offer.id, &page, |url| {
+            fetch_migration_page(&mut fetch, url)
+        }) {
+            Ok(appid) => appid,
+            Err(e) => {
+                done &= gone(&e);
+                errors.push(format!("{}: {e:#}", offer.id));
+                continue;
+            }
+        };
+        if let Some(appid) = license {
+            offer.url = format!("https://store.steampowered.com/app/{appid}/");
+            offer.claim_url = None;
+            offer.licenses = vec![format!("a/{appid}")];
+            offer.signin_site = None;
+            offer.status = Status::Tracking;
+            offer.detail = HELD_DETAIL.into();
+            state.held.entry(offer.id.clone()).or_default().licenses = true;
+        }
+    }
+    done
+}
+
 fn gone(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<wreq::Error>()
+    let status = e
+        .downcast_ref::<wreq::Error>()
         .and_then(wreq::Error::status)
-        .is_some_and(|status| matches!(status.as_u16(), 404 | 410))
+        .or_else(|| {
+            e.downcast_ref::<reqwest::Error>()
+                .and_then(reqwest::Error::status)
+        });
+    status.is_some_and(|status| matches!(status.as_u16(), 404 | 410))
 }
 
 fn transient(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<wreq::Error>().is_some_and(|error| {
+    let wreq_transient = e.downcast_ref::<wreq::Error>().is_some_and(|error| {
         error.is_timeout()
             || error.is_connect()
             || error
                 .status()
                 .is_some_and(|status| status.is_server_error() || status.as_u16() == 429)
-    })
+    });
+    let reqwest_transient = e.downcast_ref::<reqwest::Error>().is_some_and(|error| {
+        error.is_timeout()
+            || error.is_connect()
+            || error
+                .status()
+                .is_some_and(|status| status.is_server_error() || status.as_u16() == 429)
+    });
+    wreq_transient || reqwest_transient
 }
 
-fn fetch_givee_migration_page(
+fn fetch_migration_page(
     mut fetch: impl FnMut(&str) -> Result<String>,
     url: &str,
 ) -> Result<String> {
@@ -3379,14 +3567,27 @@ fn main() -> Result<()> {
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let browser = net::Browser::new()?;
+    let giveawaysu_session = stores::Session::load(&args.cookies, "giveawaysu")?;
 
     let mut owned = asf.owned_apps()?;
     let mut cache = sites::SteamCache::default();
     let run_now = now();
     prune_route_cache(&mut state.gamerpower_routes, run_now);
     let mut errors = Vec::new();
-    let givee_migrated = state.schema_version >= 7
+    let givee_migrated = state.schema_version >= CURRENT_SCHEMA_VERSION
         || migrate_givee_promos(&mut state, |url| browser.get(url, None), &mut errors);
+    let giveawaysu_migrated = state.schema_version >= CURRENT_SCHEMA_VERSION
+        || migrate_giveawaysu_promos(
+            &mut state,
+            &http,
+            &mut cache,
+            &owned,
+            |url| match &giveawaysu_session {
+                Some(session) => session.get(url),
+                None => browser.get(url, None),
+            },
+            &mut errors,
+        );
     if state.schema_version < 8 {
         settle_unfinishable_runner_pages(&mut state);
     }
@@ -3654,7 +3855,7 @@ fn main() -> Result<()> {
         Some(Err(e)) => errors.push(format!("CheapShark: {e:#}")),
     }
 
-    let mut incomplete = !givee_migrated || !runner_retries_migrated;
+    let mut incomplete = !givee_migrated || !giveawaysu_migrated || !runner_retries_migrated;
 
     if run_now.saturating_sub(state.lists_checked) >= limits.list_interval_hours * 3600 {
         let (list, list_errors) = giveaways::scan(
@@ -3664,6 +3865,7 @@ fn main() -> Result<()> {
             run_now,
             limits.new_giveaways_per_site,
             &settings.sites,
+            giveawaysu_session.as_ref(),
         );
         errors.extend(list_errors);
         for g in list {
@@ -3674,7 +3876,7 @@ fn main() -> Result<()> {
             } else {
                 g.title.clone()
             };
-            found.push(listed(g, title));
+            found.push(listed_checked(g, title, &http, &mut cache, &owned));
         }
         state.lists_checked = run_now;
     }
@@ -5216,6 +5418,302 @@ mod tests {
     }
 
     #[test]
+    fn old_givee_guide_becomes_an_asf_claim_but_a_task_event_stays_a_runner_job() {
+        let guide = "https://givee.club/en/event/1";
+        let task = "https://givee.club/en/event/1529";
+        let mut state = State {
+            offers: vec![
+                runner_offer("givee:1", guide, Status::Failed),
+                runner_offer("givee:1529", task, Status::Failed),
+            ],
+            ..State::default()
+        };
+        let mut errors = Vec::new();
+        migrate_givee_promos(
+            &mut state,
+            |url| {
+                Ok(match url {
+                    "https://givee.club/en" => r#"All active giveaways
+                        <a href="/event/1"><i class="event-platform-steam event-type-icon-giveaway"></i>Promo <span>instant reward</span></a>
+                        <a href="/event/1529"><i class="event-platform-steam event-type-icon-giveaway"></i>Promo <span>instant reward</span></a>"#.into(),
+                    "https://givee.club/en/event/1" => {
+                        include_str!("../tests/fixtures/givee/install-game.html").into()
+                    }
+                    "https://givee.club/en/event/1529" => {
+                        include_str!("../tests/fixtures/givee/task.html").into()
+                    }
+                    _ => panic!("unexpected Givee page {url}"),
+                })
+            },
+            &mut errors,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(state.offers[0].status, Status::Tracking);
+        assert_eq!(
+            state.offers[0].url,
+            "https://store.steampowered.com/app/351940/"
+        );
+        assert!(state.offers[0].claim_url.is_none());
+        assert_eq!(state.offers[0].licenses, ["a/351940"]);
+        assert!(state.held["givee:1"].licenses);
+        assert_eq!(state.offers[1].status, Status::Failed);
+        assert_eq!(state.offers[1].claim_url.as_deref(), Some(task));
+        assert!(state.offers[1].licenses.is_empty());
+        assert!(!state.held.contains_key("givee:1529"));
+    }
+
+    #[test]
+    fn old_giveawaysu_signed_guides_become_licenses_but_tasks_and_paid_dlc_do_not() {
+        let guide = "https://giveaway.su/giveaway/view/1568";
+        let special = "https://giveaway.su/giveaway/view/1948";
+        let task = "https://giveaway.su/giveaway/view/2096";
+        let dlc = "https://giveaway.su/giveaway/view/1273";
+        let mut state = State {
+            offers: vec![
+                runner_offer("giveawaysu:1568", guide, Status::Failed),
+                runner_offer("giveawaysu:1948", special, Status::Failed),
+                runner_offer("giveawaysu:2096", task, Status::Failed),
+                runner_offer("giveawaysu:1273", dlc, Status::Failed),
+            ],
+            ..State::default()
+        };
+        let http = net::home().build().unwrap();
+        let mut cache = sites::SteamCache::default();
+        for (appid, name) in [(393390, "Cat Simulator"), (726120, "Beyond The Wall")] {
+            cache.knows(
+                appid,
+                sites::SteamAppInfo {
+                    name: name.into(),
+                    app_type: "game".into(),
+                    is_free: false,
+                    fullgame_appid: None,
+                },
+            );
+        }
+        cache.knows_search("PAYDAY 2", Some(218620));
+        cache.knows(
+            218620,
+            sites::SteamAppInfo {
+                name: "PAYDAY 2".into(),
+                app_type: "game".into(),
+                is_free: false,
+                fullgame_appid: None,
+            },
+        );
+        cache.knows(
+            196431,
+            sites::SteamAppInfo {
+                name: "Fable Rush OST".into(),
+                app_type: "dlc".into(),
+                is_free: true,
+                fullgame_appid: Some(196430),
+            },
+        );
+        cache.knows(
+            196430,
+            sites::SteamAppInfo {
+                name: "Base Game".into(),
+                app_type: "game".into(),
+                is_free: false,
+                fullgame_appid: None,
+            },
+        );
+        let mut errors = Vec::new();
+        migrate_giveawaysu_promos(
+            &mut state,
+            &http,
+            &mut cache,
+            &HashSet::from([218620]),
+            |url| {
+                Ok(match url {
+                    "https://giveaway.su/" => r#"<h1>All active Steam key giveaways</h1>
+                        <a href="/giveaway/view/1568" class="giveaway-item"><div class="vertical-align-middle">Cat Simulator</div><img src="https://steamcdn-a.akamaihd.net/steam/apps/393390/header.jpg"></a>
+                        <a href="/giveaway/view/1948" class="giveaway-item"><div class="vertical-align-middle">PAYDAY 2 - 10th Anniversary Jester Mask (DLC)</div><img src="/assets/images/placeholder-game-en.png"></a>
+                        <a href="/giveaway/view/2096" class="giveaway-item"><div class="vertical-align-middle">Beyond The Wall</div><img src="https://steamcdn-a.akamaihd.net/steam/apps/726120/header.jpg"></a>
+                        <a href="/giveaway/view/1273" class="giveaway-item"><div class="vertical-align-middle">Fable Rush OST</div><img src="https://steamcdn-a.akamaihd.net/steam/apps/196431/header.jpg"></a><footer>"#.into(),
+                    "https://giveaway.su/giveaway/view/1568" => {
+                        include_str!("../tests/fixtures/giveawaysu/guide-store.html").into()
+                    }
+                    "https://giveaway.su/giveaway/view/1948" => {
+                        include_str!("../tests/fixtures/giveawaysu/guide-gleam.html").into()
+                    }
+                    "https://giveaway.su/giveaway/view/2096" => {
+                        include_str!("../tests/fixtures/giveawaysu/task.html").into()
+                    }
+                    _ => panic!("unexpected GiveAway.su page {url}"),
+                })
+            },
+            &mut errors,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(state.offers[0].status, Status::Tracking);
+        assert_eq!(
+            state.offers[0].url,
+            "https://store.steampowered.com/app/393390/"
+        );
+        assert!(state.offers[0].claim_url.is_none());
+        assert_eq!(state.offers[0].licenses, ["a/393390"]);
+        assert!(state.held["giveawaysu:1568"].licenses);
+        assert_eq!(state.offers[1].status, Status::Tracking);
+        assert_eq!(
+            state.offers[1].url,
+            "https://store.steampowered.com/app/1788140/"
+        );
+        assert!(state.offers[1].claim_url.is_none());
+        assert_eq!(state.offers[1].licenses, ["a/1788140"]);
+        assert!(state.held["giveawaysu:1948"].licenses);
+        assert_eq!(state.offers[2].status, Status::Failed);
+        assert_eq!(state.offers[2].claim_url.as_deref(), Some(task));
+        assert!(state.offers[2].licenses.is_empty());
+        assert_eq!(state.offers[3].status, Status::NotFree);
+        assert_eq!(
+            state.offers[3].detail,
+            "유료 본편(Base Game app/196430) 미보유 DLC"
+        );
+        assert_eq!(state.offers[3].claim_url.as_deref(), Some(dlc));
+        assert!(state.offers[3].licenses.is_empty());
+    }
+
+    #[test]
+    fn a_paid_unowned_dlc_is_not_free_before_it_reaches_the_runner_queue() {
+        let http = net::home().build().unwrap();
+        let mut cache = sites::SteamCache::default();
+        cache.knows(
+            196431,
+            sites::SteamAppInfo {
+                name: "Fable Rush OST".into(),
+                app_type: "dlc".into(),
+                is_free: true,
+                fullgame_appid: Some(196430),
+            },
+        );
+        cache.knows(
+            196430,
+            sites::SteamAppInfo {
+                name: "Base Game".into(),
+                app_type: "game".into(),
+                is_free: false,
+                fullgame_appid: None,
+            },
+        );
+        let giveaway = giveaways::Giveaway {
+            id: "giveawaysu:1273".into(),
+            source: "GiveAway.su",
+            title: "Fable Rush OST".into(),
+            url: "https://giveaway.su/giveaway/view/1273".into(),
+            appid: Some(196431),
+            license_appid: None,
+            text: String::new(),
+        };
+        let found = listed_checked(
+            giveaway,
+            "Fable Rush OST".into(),
+            &http,
+            &mut cache,
+            &HashSet::new(),
+        );
+        assert_eq!(
+            found.pre_status,
+            Some((
+                Status::NotFree,
+                "유료 본편(Base Game app/196430) 미보유 DLC".into()
+            ))
+        );
+        assert!(found.licenses.is_empty());
+        assert_eq!(
+            found.claim_url.as_deref(),
+            Some("https://giveaway.su/giveaway/view/1273")
+        );
+    }
+
+    #[test]
+    fn unavailable_appdetails_fall_back_to_the_dlc_title_and_never_hold_the_offer() {
+        let http = net::home().build().unwrap();
+        let mut cache = sites::SteamCache::default();
+        cache.knows_appdetails(686210, &serde_json::json!({"686210": {"success": false}}));
+        assert!(matches!(
+            dlc_base(&http, &mut cache, &HashSet::new(), 686210),
+            DlcBase::Unknown
+        ));
+        let title = "Fable Rush - Soundtrack (DLC)";
+        cache.knows_search(&sites::guess_base_game_name(title).unwrap(), Some(196430));
+        cache.knows(
+            196430,
+            sites::SteamAppInfo {
+                name: "Base Game".into(),
+                app_type: "game".into(),
+                is_free: false,
+                fullgame_appid: None,
+            },
+        );
+        let giveaway = |title: &str| giveaways::Giveaway {
+            id: "giveawaysu:1273".into(),
+            source: "GiveAway.su",
+            title: title.into(),
+            url: "https://giveaway.su/giveaway/view/1273".into(),
+            appid: Some(686210),
+            license_appid: None,
+            text: String::new(),
+        };
+        let dlc = listed_checked(
+            giveaway(title),
+            title.into(),
+            &http,
+            &mut cache,
+            &HashSet::new(),
+        );
+        assert_eq!(
+            dlc.pre_status,
+            Some((
+                Status::NotFree,
+                "유료 본편(Base Game app/196430) 미보유 DLC".into()
+            ))
+        );
+        let game = listed_checked(
+            giveaway("Some Game"),
+            "Some Game".into(),
+            &http,
+            &mut cache,
+            &HashSet::new(),
+        );
+        assert_eq!(game.pre_status, None);
+        assert_eq!(
+            game.claim_url.as_deref(),
+            Some("https://giveaway.su/giveaway/view/1273")
+        );
+    }
+
+    #[test]
+    fn a_license_whose_appdetails_are_unavailable_is_still_asked_of_asf() {
+        let (base, requests) = fake_http::serve(|_, _, _| {
+            (
+                200,
+                serde_json::json!({"Success": true, "Message": "", "Result": ""}).to_string(),
+            )
+        });
+        let asf = asf_at(&base);
+        let http = reqwest::blocking::Client::new();
+        let mut cache = sites::SteamCache::default();
+        cache.knows_appdetails(1788140, &serde_json::json!({"1788140": {"success": false}}));
+        let mut owned = HashSet::new();
+        let mut refused = BTreeSet::new();
+        let mut left = 1;
+        claim_licenses_smart(
+            &http,
+            &mut cache,
+            &asf,
+            &mut owned,
+            &mut refused,
+            &["a/1788140".into()],
+            &mut left,
+            false,
+        )
+        .unwrap();
+        assert_eq!(left, 0);
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
     fn givee_migration_does_not_fetch_an_ended_raffle_with_install_prize_text() {
         let raffle = "https://givee.club/en/event/1515";
         let mut state = State {
@@ -5249,7 +5747,7 @@ mod tests {
         let browser = net::Browser::bound_to(std::net::Ipv4Addr::LOCALHOST.into()).unwrap();
         for path in ["/gone", "/unavailable"] {
             assert!(
-                fetch_givee_migration_page(|url| browser.get(url, None), &format!("{base}{path}"))
+                fetch_migration_page(|url| browser.get(url, None), &format!("{base}{path}"))
                     .is_err()
             );
         }

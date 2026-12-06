@@ -68,6 +68,16 @@ impl SteamCache {
         self.apps.insert(appid, Some(info));
     }
 
+    #[cfg(test)]
+    pub fn knows_appdetails(&mut self, appid: u64, doc: &serde_json::Value) {
+        self.apps.insert(appid, parse_steam_appdetails(doc, appid));
+    }
+
+    #[cfg(test)]
+    pub fn knows_search(&mut self, term: &str, appid: Option<u64>) {
+        self.searches.insert(normalize_name(term), appid);
+    }
+
     pub fn fetch_app_info(
         &mut self,
         http: &reqwest::blocking::Client,

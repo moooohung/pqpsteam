@@ -81,6 +81,10 @@ impl Session {
         Ok(Some(Self { http, jar, cookies }))
     }
 
+    pub fn get(&self, url: &str) -> Result<String> {
+        Ok(self.http.get(url).send()?.error_for_status()?.text()?)
+    }
+
     fn cookie(&self, name: &str) -> Option<&str> {
         self.cookies
             .iter()
@@ -1688,6 +1692,42 @@ mod tests {
             jar,
             cookies: Vec::new(),
         }
+    }
+
+    #[test]
+    fn session_get_sends_the_cookie_jar() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            let mut buffer = [0_u8; 1024];
+            loop {
+                let read = stream.read(&mut buffer).unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.push_str(&String::from_utf8_lossy(&buffer[..read]));
+                if request.contains("\r\n\r\n") {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+            request
+        });
+        let session = session(&base, &[("giveawaysu", "signed")]);
+        assert_eq!(session.get(&format!("{base}/view")).unwrap(), "ok");
+        let request = server.join().unwrap();
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("cookie: giveawaysu=signed")
+        );
     }
 
     #[test]
