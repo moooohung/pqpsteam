@@ -33,6 +33,8 @@ struct File {
     account: Option<Account>,
     #[serde(default)]
     account_at: u64,
+    #[serde(default)]
+    account_curators_complete: bool,
     /// `kind\0target` the account lost between two reads, with the later read's time.
     #[serde(default)]
     account_removed: BTreeMap<String, u64>,
@@ -288,6 +290,7 @@ fn plan(
     let mut keep = BTreeSet::new();
     let mut retire = BTreeMap::new();
     let mut unknown_needs = false;
+    let mut unresolved_group_needs = false;
     // Each giveaway's own Steam tasks: an action is undone only for a target its giveaway named.
     let mut needs_of: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
     let mut add_needs = |name: &str, needs: &[Need]| -> Result<()> {
@@ -309,6 +312,9 @@ fn plan(
             };
             named.insert((need.kind.clone(), target.clone()));
             if !done {
+                if need.kind == "join_group" && target.starts_with("/groups/") {
+                    unresolved_group_needs = true;
+                }
                 keep.insert((need.kind.clone(), target));
             }
         }
@@ -344,6 +350,9 @@ fn plan(
             for link in &entry.groups {
                 match canonical("join_group", &target_of_link(link).unwrap_or_default()) {
                     Ok(target) => {
+                        if target.starts_with("/groups/") {
+                            unresolved_group_needs = true;
+                        }
                         keep.insert(("join_group".to_string(), target));
                     }
                     Err(_) => unknown_needs = true,
@@ -391,15 +400,22 @@ fn plan(
         // Gone from the account since the proof, by anyone's hand: a later add is the owner's.
         // Times are whole seconds, so a removal in the proof's own second counts.
         // Retirement dates from the removal seen, so a later proof of the same target stays valid.
-        let removed_at = file
-            .account_removed
-            .get(&format!("{}\0{}", key.0, key.1))
-            .copied()
+        let curator_read_complete = key.0 != "follow_curator" || file.account_curators_complete;
+        let removed_at = curator_read_complete
+            .then(|| {
+                file.account_removed
+                    .get(&format!("{}\0{}", key.0, key.1))
+                    .copied()
+            })
+            .flatten()
             .filter(|at| *at >= action.observed_at);
-        let absent_at = file
-            .account
-            .as_ref()
-            .is_some_and(|account| !account.has(&key.0, &key.1))
+        let absent_at = curator_read_complete
+            .then(|| {
+                file.account
+                    .as_ref()
+                    .is_some_and(|account| !account.has(&key.0, &key.1))
+            })
+            .unwrap_or(false)
             .then_some(file.account_at);
         if let Some(at) = removed_at.or(absent_at) {
             let until = retire.entry(key).or_insert(at);
@@ -422,6 +438,9 @@ fn plan(
     }
     if unknown_needs {
         leave.clear();
+    }
+    if unresolved_group_needs {
+        leave.retain(|(kind, _)| kind != "join_group");
     }
     leave.retain(|key| !keep.contains(key));
     Ok(Plan { leave, retire })
@@ -472,6 +491,30 @@ pub(crate) fn cleanup_finished(
     runner: Option<&HashMap<String, TaskbotResult>>,
     now: u64,
     dry_run: bool,
+) -> Result<()> {
+    cleanup_finished_with_lookup(
+        path,
+        results,
+        state_path,
+        asf,
+        state,
+        runner,
+        now,
+        dry_run,
+        &|name| groups::lookup_group(&asf.http, name),
+    )
+}
+
+fn cleanup_finished_with_lookup(
+    path: &Path,
+    results: &Path,
+    state_path: &Path,
+    asf: &Asf,
+    state: &mut State,
+    runner: Option<&HashMap<String, TaskbotResult>>,
+    now: u64,
+    dry_run: bool,
+    lookup: &dyn Fn(&str) -> Result<Option<u64>>,
 ) -> Result<()> {
     let Some(runner) = runner else {
         println!("Giveaway cleanup: none, the runner has written no results");
@@ -543,10 +586,9 @@ pub(crate) fn cleanup_finished(
             continue;
         }
         let link = format!("https://steamcommunity.com{target}");
-        let id = groups::group_id(&link, &mut state.group_ids, &|name| {
-            groups::lookup_group(&asf.http, name)
-        })?;
-        let id = id.context("Steam group identity is unknown")?;
+        let Some(id) = groups::group_id(&link, &mut state.group_ids, lookup)? else {
+            continue;
+        };
         ids.insert(format!("kind\0{}", target.to_ascii_lowercase()), id);
     }
     let plan = plan(&file, state, runner, now, &ids)?;
@@ -606,10 +648,9 @@ pub(crate) fn cleanup_finished(
         let command = match kind.as_str() {
             "join_group" => {
                 let link = format!("https://steamcommunity.com{target}");
-                let id = groups::group_id(&link, &mut state.group_ids, &|name| {
-                    groups::lookup_group(&asf.http, name)
-                })?
-                .context("group identity is unknown")?;
+                let Some(id) = groups::group_id(&link, &mut state.group_ids, lookup)? else {
+                    continue;
+                };
                 members
                     .contains(&id)
                     .then(|| format!("LEAVEGROUP {} {id}", asf.bot))
@@ -727,6 +768,7 @@ mod tests {
             needs,
             account: Some(account),
             account_at: 604800,
+            account_curators_complete: true,
             written_at: 604800,
             complete: true,
             steamgifts_inventory_at: 604800,
@@ -780,6 +822,127 @@ mod tests {
             password: "p".into(),
             bot: "main".into(),
         }
+    }
+
+    #[test]
+    fn a_partial_curator_account_read_never_retires_proofs() {
+        let mut f = file(vec![action(url(), "follow_curator", "111", false, true)]);
+        f.account.as_mut().unwrap().follow_curator.clear();
+        f.account_removed
+            .insert("follow_curator\0111".into(), 604800);
+        f.account_curators_complete = false;
+        let plan = plan(&f, &state(), &runner(), 604810, &BTreeMap::new()).unwrap();
+        assert!(plan.retire.is_empty());
+        assert!(
+            plan.leave
+                .contains(&("follow_curator".into(), "111".into()))
+        );
+    }
+
+    #[test]
+    fn an_unresolved_group_alias_cannot_bypass_an_active_group_need() {
+        let mut f = file(vec![action(
+            url(),
+            "join_group",
+            "/groups/alias",
+            false,
+            true,
+        )]);
+        let active = "https://giveaway.su/giveaway/view/2049";
+        f.needs.insert(
+            active.into(),
+            vec![
+                Need {
+                    kind: "join_group".into(),
+                    target: "/groups/alias".into(),
+                },
+                Need {
+                    kind: "join_group".into(),
+                    target: "/gid/103582791469879661".into(),
+                },
+            ],
+        );
+        let mut st = state();
+        st.offers.push(offer(active, Status::Tracking));
+        let mut rows = runner();
+        rows.insert(
+            active.into(),
+            TaskbotResult {
+                retry_at: Some(604900),
+                ..row(active, Status::Failed, 604800)
+            },
+        );
+        let plan = plan(&f, &st, &rows, 604810, &BTreeMap::new()).unwrap();
+        assert!(!plan.leave.iter().any(|(kind, _)| kind == "join_group"));
+    }
+
+    #[test]
+    fn an_unresolved_group_of_an_active_steamgifts_giveaway_keeps_every_group() {
+        let mut f = file(vec![action(
+            url(),
+            "join_group",
+            "/gid/103582791469879661",
+            false,
+            true,
+        )]);
+        f.steamgifts.push(SteamGifts {
+            ends_at: 604900,
+            groups: vec!["https://steamcommunity.com/groups/alias".into()],
+        });
+        let plan = plan(&f, &state(), &runner(), 604810, &BTreeMap::new()).unwrap();
+        assert!(!plan.leave.iter().any(|(kind, _)| kind == "join_group"));
+    }
+
+    #[test]
+    fn a_deleted_group_does_not_block_curator_cleanup() {
+        let dir = scratch("deleted-group");
+        let path = dir.join("steam-groups.json");
+        let results = results(&dir);
+        let state_path = dir.join("state.json");
+        let actions = vec![
+            action(
+                "https://www.grabfreegame.com/giveaway/free-game-1/",
+                "follow_curator",
+                "111",
+                false,
+                true,
+            ),
+            action(
+                "https://www.grabfreegame.com/giveaway/free-game-1/",
+                "join_group",
+                "/groups/deleted",
+                false,
+                true,
+            ),
+        ];
+        std::fs::write(&path, serde_json::to_vec(&file(actions)).unwrap()).unwrap();
+        let (base, log) = fake_http::serve(|_, _, _| {
+            (
+                200,
+                "{\"Success\":true,\"Message\":\"\",\"Result\":\"<main> OK\"}".into(),
+            )
+        });
+        let asf = asf(base);
+        let mut st = state();
+        cleanup_finished_with_lookup(
+            &path,
+            &results,
+            &state_path,
+            &asf,
+            &mut st,
+            Some(&runner()),
+            604810,
+            false,
+            &|_| Ok(None),
+        )
+        .unwrap();
+        let log = log.lock().unwrap();
+        assert!(
+            log.iter()
+                .any(|line| line.contains("UNFOLLOWCURATOR main 111"))
+        );
+        assert!(!log.iter().any(|line| line.contains("LEAVEGROUP")));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
