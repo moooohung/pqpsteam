@@ -7,7 +7,7 @@ use crate::settings::Sites;
 use crate::sites::{RSS_ITEM, RSS_LINK, RSS_TITLE, parse_iso_utc};
 use crate::{Status, plain};
 use regex::Regex;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::LazyLock;
 
 /// A giveaway page on a runner site, the address it is listed under, and the site's own pages that
@@ -414,6 +414,22 @@ pub fn list_key(page: &str) -> Option<&'static str> {
         .map(|list| list.key)
 }
 
+/// The list whose giveaway pages are on `url`'s host.
+pub fn list_of_page(url: &str) -> Option<&'static str> {
+    let host = host_of(url)?;
+    LISTS
+        .iter()
+        .find(|list| host_of(list.page).as_deref() == Some(host.as_str()))
+        .map(|list| list.key)
+}
+
+fn host_of(page: &str) -> Option<String> {
+    reqwest::Url::parse(page)
+        .ok()?
+        .host_str()
+        .map(|host| host.trim_start_matches("www.").to_ascii_lowercase())
+}
+
 /// The giveaways the list `key` shows as running, or none when the page is no such list: it lacks
 /// the running section's start or end marker. An empty section, or one whose cards all fail the
 /// list's filter (OPQuests' rank and keys), is read and runs none.
@@ -729,7 +745,8 @@ fn scan_keyjoker(
     keyjoker_pick(out, owned, per_site)
 }
 
-/// Reads once the list of each site switched on in `sites`.
+/// Reads once the list of each site switched on in `sites`; also gives every running section read,
+/// by list key.
 pub fn scan(
     browser: &Browser,
     seen: &BTreeSet<String>,
@@ -738,11 +755,18 @@ pub fn scan(
     per_site: usize,
     sites: &Sites,
     giveawaysu: Option<&crate::stores::Session>,
-) -> (Vec<Giveaway>, Vec<String>) {
-    let (mut out, mut errors) = (Vec::new(), Vec::new());
+) -> (
+    Vec<Giveaway>,
+    Vec<String>,
+    BTreeMap<&'static str, BTreeSet<String>>,
+) {
+    let (mut out, mut errors, mut running) = (Vec::new(), Vec::new(), BTreeMap::new());
     for list in LISTS.iter().filter(|l| sites.get(l.key)) {
         match browser.get(list.running_url(), None) {
             Ok(page) => {
+                if let Some(urls) = running_urls(list.key, &page) {
+                    running.insert(list.key, urls);
+                }
                 let found = parse(list, &page);
                 let found = if list.key == "keyjoker" {
                     scan_keyjoker(found, browser, list, seen, owned, per_site, &mut errors)
@@ -777,7 +801,7 @@ pub fn scan(
             Err(e) => errors.push(format!("IndieDB: {e:#}")),
         }
     }
-    (out, errors)
+    (out, errors, running)
 }
 
 #[cfg(test)]

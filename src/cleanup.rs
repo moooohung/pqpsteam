@@ -176,6 +176,85 @@ const RUNNER_TASK_HOSTS: &[&str] = &[
     "freeru.cc",
 ];
 
+/// Whether the curator sweep may treat a giveaway as over for us.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lifecycle {
+    Running,
+    Finished,
+    Unknown,
+}
+
+fn ended(offer: &Offer, now: u64) -> bool {
+    offer
+        .ends
+        .as_deref()
+        .and_then(crate::sites::parse_iso_utc)
+        .is_some_and(|at| at <= now)
+}
+
+/// The runner's latest visit to a giveaway.
+fn last_visit(giveaway: &str, runner: &HashMap<String, TaskbotResult>) -> Option<u64> {
+    runner
+        .values()
+        .filter(|row| giveaway_url(&row.url).as_deref() == Some(giveaway))
+        .map(|row| row.at)
+        .max()
+}
+
+/// Finished: the prize is ours or not free, the giveaway has ended, or pqpsteam gave it up with no
+/// visit left; with neither an offer nor a revisit, the site's running list read after the last
+/// visit decides. Running: something still comes back to it. Unknown: nothing tells.
+fn lifecycle(
+    giveaway: &str,
+    state: &State,
+    runner: &HashMap<String, TaskbotResult>,
+    now: u64,
+) -> Lifecycle {
+    let ours = |url: &str| giveaway_url(url).as_deref() == Some(giveaway);
+    let offers: Vec<_> = state
+        .offers
+        .iter()
+        .filter(|offer| ours(&offer.url) || offer.claim_url.as_deref().is_some_and(ours))
+        .collect();
+    let rows: Vec<_> = runner.values().filter(|row| ours(&row.url)).collect();
+    let visited = last_visit(giveaway, runner);
+    if offers
+        .iter()
+        .any(|offer| over(offer.status) || ended(offer, now))
+        || rows.iter().any(|row| over(row.status))
+    {
+        return Lifecycle::Finished;
+    }
+    // A revisit pqpsteam asked for waits until a newer row answers it.
+    let asked = state
+        .runner_retries
+        .iter()
+        .any(|(url, asked)| ours(url) && visited.is_none_or(|at| at <= *asked));
+    if asked
+        || rows.iter().any(|row| row.retry_at.is_some())
+        || offers.iter().any(|offer| in_play(offer.status))
+    {
+        return Lifecycle::Running;
+    }
+    if !offers.is_empty() || rows.iter().any(|row| row.status == Status::Failed) {
+        return Lifecycle::Finished;
+    }
+    let Some(list) =
+        crate::giveaways::list_of_page(giveaway).and_then(|key| state.running_lists.get(key))
+    else {
+        return Lifecycle::Unknown;
+    };
+    if list.pages.iter().any(|page| ours(page)) {
+        Lifecycle::Running
+    } else if visited.is_none_or(|at| at < list.read_at) {
+        Lifecycle::Finished
+    } else {
+        Lifecycle::Unknown
+    }
+}
+
+/// When a giveaway's proven actions became undoable: none while an offer is in play or the runner
+/// has not settled it.
 fn finished_at(
     giveaway: &str,
     offers: &[Offer],
@@ -205,8 +284,12 @@ fn target_of_link(link: &str) -> Option<String> {
         "store.steampowered.com" => {
             let parts: Vec<_> = url.path().split('/').filter(|p| !p.is_empty()).collect();
             match parts.as_slice() {
-                ["app", id] | ["curator", id] if id.bytes().all(|b| b.is_ascii_digit()) => {
-                    Some(id.to_string())
+                ["app", id] if id.bytes().all(|b| b.is_ascii_digit()) => Some(id.to_string()),
+                ["curator", id] => {
+                    let id = id.split('-').next()?;
+                    id.bytes()
+                        .all(|b| b.is_ascii_digit())
+                        .then(|| id.to_string())
                 }
                 _ => None,
             }
@@ -220,8 +303,11 @@ fn target_of_link(link: &str) -> Option<String> {
     }
 }
 
+#[derive(Default)]
 struct Plan {
     leave: BTreeSet<(String, String)>,
+    sweep_blocked: Option<&'static str>,
+    unknown_running_records: BTreeSet<String>,
     /// Targets whose proofs the account lost after them, with the time of that removal: every
     /// proof up to it is spent.
     retire: BTreeMap<(String, String), u64>,
@@ -252,12 +338,264 @@ fn action_key(kind: &str, target: &str) -> Option<(String, String)> {
     Some((kind.to_string(), target))
 }
 
+fn recorded_needs(file: &File) -> BTreeMap<&str, Vec<Need>> {
+    let mut records: BTreeMap<&str, Vec<Need>> = file
+        .needs
+        .iter()
+        .map(|(name, needs)| (name.as_str(), needs.clone()))
+        .collect();
+    for (name, links) in file.autotask.iter().chain(file.autotask_curators.iter()) {
+        let needs = records.entry(name).or_default();
+        needs.extend(links.iter().map(|link| {
+            Need {
+                kind: if link.contains("/curator/") {
+                    "follow_curator"
+                } else if link.contains("/app/") {
+                    "wishlist"
+                } else {
+                    "join_group"
+                }
+                .into(),
+                target: target_of_link(link).unwrap_or_default(),
+            }
+        }));
+    }
+    records
+}
+
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CuratorDisposition {
+    Unfollow,
+    KeepActive,
+    KeepUnknown,
+    KeepUnnamed,
+    KeepProven,
+    KeepCleaned,
+    KeepBlocked,
+}
+
+#[derive(Serialize, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CuratorClassification {
+    pub(crate) curators: BTreeMap<String, CuratorDisposition>,
+    pub(crate) unknown_running: BTreeSet<String>,
+    pub(crate) sweep_blocked: Option<&'static str>,
+    pub(crate) unknown_running_records: BTreeSet<String>,
+    unfollow: BTreeSet<String>,
+    keep_active: BTreeSet<String>,
+    keep_unknown: BTreeSet<String>,
+    keep_unnamed: BTreeSet<String>,
+    keep_proven: BTreeSet<String>,
+    keep_cleaned: BTreeSet<String>,
+    keep_blocked: BTreeSet<String>,
+}
+
+impl CuratorClassification {
+    pub(crate) fn counts(&self) -> serde_json::Value {
+        serde_json::json!({
+            "followed": self.curators.len(),
+            "unfollow": self.unfollow.len(),
+            "keep_active": self.keep_active.len(),
+            "keep_unknown": self.keep_unknown.len(),
+            "keep_unnamed": self.keep_unnamed.len(),
+            "keep_proven": self.keep_proven.len(),
+            "keep_cleaned": self.keep_cleaned.len(),
+            "keep_blocked": self.keep_blocked.len(),
+            "unknown_running_giveaways": self.unknown_running.len(),
+            "sweep_block_reason": self.sweep_blocked,
+        })
+    }
+}
+
+fn curator_dispositions(
+    file: &File,
+    state: &State,
+    runner: &HashMap<String, TaskbotResult>,
+    now: u64,
+) -> BTreeMap<String, CuratorDisposition> {
+    let mut names: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (record, needs) in recorded_needs(file) {
+        let Some(giveaway) = giveaway_of_record(record) else {
+            continue;
+        };
+        for need in needs.iter().filter(|need| need.kind == "follow_curator") {
+            if let Some((_, id)) = action_key(&need.kind, &need.target) {
+                names.entry(id).or_default().push(giveaway.clone());
+            }
+        }
+    }
+    let proven: BTreeSet<String> = file
+        .actions
+        .iter()
+        .filter(|action| action.kind == "follow_curator")
+        .filter_map(|action| action_key(&action.kind, &action.target).map(|(_, id)| id))
+        .collect();
+    let mut result = BTreeMap::new();
+    for id in &file.followed_curators {
+        let disposition = if proven.contains(id) {
+            CuratorDisposition::KeepProven
+        } else if let Some(giveaways) = names.get(id) {
+            let lifecycles: Vec<_> = giveaways
+                .iter()
+                .map(|giveaway| lifecycle(giveaway, state, runner, now))
+                .collect();
+            if lifecycles.contains(&Lifecycle::Running) {
+                CuratorDisposition::KeepActive
+            } else if lifecycles.contains(&Lifecycle::Unknown) {
+                CuratorDisposition::KeepUnknown
+            } else if state
+                .steam_undos
+                .get(&format!("follow_curator\0{id}"))
+                .is_some_and(|undone| {
+                    giveaways
+                        .iter()
+                        .all(|giveaway| last_visit(giveaway, runner).is_none_or(|at| at <= *undone))
+                })
+            {
+                // Followed again after the undo with no runner visit since: the owner's follow.
+                CuratorDisposition::KeepCleaned
+            } else {
+                CuratorDisposition::Unfollow
+            }
+        } else {
+            CuratorDisposition::KeepUnnamed
+        };
+        result.insert(id.clone(), disposition);
+    }
+    result
+}
+
+fn running_without_needs(
+    file: &File,
+    state: &State,
+    runner: &HashMap<String, TaskbotResult>,
+    now: u64,
+) -> BTreeSet<String> {
+    let recorded: BTreeSet<_> = recorded_needs(file)
+        .keys()
+        .filter_map(|name| giveaway_of_record(name))
+        .collect();
+    state
+        .offers
+        .iter()
+        .filter_map(|offer| {
+            let giveaway = giveaway_url(offer.claim_url.as_deref().unwrap_or(&offer.url))?;
+            if lifecycle(&giveaway, state, runner, now) != Lifecycle::Running
+                || recorded.contains(&giveaway)
+            {
+                return None;
+            }
+            // A visit the complete file postdates exported its records: a page declares its Steam
+            // needs before any task, and auto-task's saved tasks go out with the file. With none,
+            // the visit followed nothing that the next visit would not follow again.
+            if last_visit(&giveaway, runner).is_some_and(|at| at <= file.written_at) {
+                return None;
+            }
+            let host = giveaway.trim_start_matches("https://").split('/').next()?;
+            RUNNER_TASK_HOSTS.contains(&host).then_some(giveaway)
+        })
+        .collect()
+}
+
+fn classify_curators(
+    file: &File,
+    state: &State,
+    runner: &HashMap<String, TaskbotResult>,
+    now: u64,
+) -> CuratorClassification {
+    classify_curators_with_plan(file, state, runner, now, true, true, true)
+}
+
+fn classify_curators_with_plan(
+    file: &File,
+    state: &State,
+    runner: &HashMap<String, TaskbotResult>,
+    now: u64,
+    proofs: bool,
+    sweep: bool,
+    inventory_fresh: bool,
+) -> CuratorClassification {
+    let plan = plan_with_options(file, state, runner, now, &BTreeMap::new(), proofs, sweep)
+        .unwrap_or_default();
+    let fallback = curator_dispositions(file, state, runner, now);
+    let mut result = CuratorClassification {
+        unknown_running: running_without_needs(file, state, runner, now),
+        sweep_blocked: plan.sweep_blocked,
+        unknown_running_records: plan.unknown_running_records,
+        ..CuratorClassification::default()
+    };
+    for id in &file.followed_curators {
+        let key = ("follow_curator".to_string(), id.clone());
+        let fallback = fallback
+            .get(id)
+            .copied()
+            .unwrap_or(CuratorDisposition::KeepUnnamed);
+        let disposition = if !sweep || !inventory_fresh {
+            CuratorDisposition::KeepBlocked
+        } else if plan.leave.contains(&key) {
+            CuratorDisposition::Unfollow
+        } else if fallback == CuratorDisposition::Unfollow {
+            CuratorDisposition::KeepBlocked
+        } else {
+            fallback
+        };
+        result.curators.insert(id.clone(), disposition);
+        let set = match disposition {
+            CuratorDisposition::Unfollow => &mut result.unfollow,
+            CuratorDisposition::KeepActive => &mut result.keep_active,
+            CuratorDisposition::KeepUnknown => &mut result.keep_unknown,
+            CuratorDisposition::KeepUnnamed => &mut result.keep_unnamed,
+            CuratorDisposition::KeepProven => &mut result.keep_proven,
+            CuratorDisposition::KeepCleaned => &mut result.keep_cleaned,
+            CuratorDisposition::KeepBlocked => &mut result.keep_blocked,
+        };
+        set.insert(id.clone());
+    }
+    result
+}
+
+pub(crate) fn classify_curator_file(
+    path: &Path,
+    results: &Path,
+    state: &State,
+    runner: &HashMap<String, TaskbotResult>,
+    now: u64,
+) -> Result<CuratorClassification> {
+    let file = read_file(path)?.context("Steam task records are missing")?;
+    let records_fresh = file.complete && now.saturating_sub(file.written_at) <= MAX_AGE_SECS;
+    let account_fresh =
+        file.account.is_some() && now.saturating_sub(file.account_at) <= MAX_AGE_SECS;
+    let curators_fresh = now.saturating_sub(file.curators_inventory_at) <= MAX_AGE_SECS;
+    let results_fresh = results_fresh(results, now);
+    Ok(classify_curators_with_plan(
+        &file,
+        state,
+        runner,
+        now,
+        records_fresh && account_fresh && state.paused_offers.is_empty(),
+        records_fresh && results_fresh,
+        curators_fresh,
+    ))
+}
+
 fn plan(
     file: &File,
     state: &State,
     runner: &HashMap<String, TaskbotResult>,
     now: u64,
     ids: &BTreeMap<String, u64>,
+) -> Result<Plan> {
+    plan_with_options(file, state, runner, now, ids, true, true)
+}
+
+fn plan_with_options(
+    file: &File,
+    state: &State,
+    runner: &HashMap<String, TaskbotResult>,
+    now: u64,
+    ids: &BTreeMap<String, u64>,
+    proofs: bool,
+    sweep: bool,
 ) -> Result<Plan> {
     let canonical = |kind: &str, target: &str| -> Result<String> {
         let (_, mut target) = action_key(kind, target).context("invalid action target")?;
@@ -290,16 +628,21 @@ fn plan(
     let mut keep = BTreeSet::new();
     let mut retire = BTreeMap::new();
     let mut unknown_needs = false;
+    let mut unknown_running_needs = false;
+    let mut unknown_running_records = BTreeSet::new();
     let mut unresolved_group_needs = false;
     // Each giveaway's own Steam tasks: an action is undone only for a target its giveaway named.
     let mut needs_of: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
     let mut add_needs = |name: &str, needs: &[Need]| -> Result<()> {
         let Some(giveaway) = giveaway_of_record(name) else {
             unknown_needs = true;
+            unknown_running_needs = true;
+            unknown_running_records.insert(name.into());
             return Ok(());
         };
+        let open = lifecycle(&giveaway, state, runner, now) != Lifecycle::Finished;
         let done = ready(&giveaway);
-        let named = needs_of.entry(giveaway).or_default();
+        let named = needs_of.entry(giveaway.clone()).or_default();
         for need in needs {
             let target = (need.kind != "unknown")
                 .then(|| canonical(&need.kind, &need.target).ok())
@@ -308,10 +651,18 @@ fn plan(
                 if !done {
                     unknown_needs = true;
                 }
+                if open {
+                    unknown_running_needs = true;
+                    unknown_running_records.insert(giveaway.clone());
+                }
                 continue;
             };
             named.insert((need.kind.clone(), target.clone()));
-            if !done {
+            if need.kind == "follow_curator" {
+                if open {
+                    keep.insert((need.kind.clone(), target));
+                }
+            } else if !done {
                 if need.kind == "join_group" && target.starts_with("/groups/") {
                     unresolved_group_needs = true;
                 }
@@ -320,26 +671,7 @@ fn plan(
         }
         Ok(())
     };
-    for (name, needs) in &file.needs {
-        add_needs(name, needs)?;
-    }
-    for (name, links) in file.autotask.iter().chain(file.autotask_curators.iter()) {
-        let needs: Vec<_> = links
-            .iter()
-            .map(|link| {
-                let kind = if link.contains("/curator/") {
-                    "follow_curator"
-                } else if link.contains("/app/") {
-                    "wishlist"
-                } else {
-                    "join_group"
-                };
-                Need {
-                    kind: kind.into(),
-                    target: target_of_link(link).unwrap_or_default(),
-                }
-            })
-            .collect();
+    for (name, needs) in recorded_needs(file) {
         add_needs(name, &needs)?;
     }
     for entry in &file.steamgifts {
@@ -376,74 +708,110 @@ fn plan(
             }
         }
     }
-    for action in &file.actions {
-        let key = action_key(&action.kind, &action.target).context("invalid action proof")?;
-        let target = canonical(&action.kind, &action.target)?;
-        let key = (key.0, target);
-        if action.before || !action.after || action.observed_at == 0 {
-            anyhow::bail!("invalid action transition");
-        }
-        let giveaway = giveaway_url(&action.giveaway).context("invalid action giveaway URL")?;
-        let retired = state
-            .steam_undos
-            .get(&format!("{}\0{}", key.0, key.1))
-            .copied()
-            .unwrap_or(0);
-        if action.observed_at <= retired {
-            continue;
-        }
-        // A proof is saved with the account read that lists its target; without a read since,
-        // nothing shows whether the target left and came back.
-        if file.account_at < action.observed_at {
-            continue;
-        }
-        // Gone from the account since the proof, by anyone's hand: a later add is the owner's.
-        // Times are whole seconds, so a removal in the proof's own second counts.
-        // Retirement dates from the removal seen, so a later proof of the same target stays valid.
-        let curator_read_complete = key.0 != "follow_curator" || file.account_curators_complete;
-        let removed_at = curator_read_complete
-            .then(|| {
-                file.account_removed
-                    .get(&format!("{}\0{}", key.0, key.1))
-                    .copied()
-            })
-            .flatten()
-            .filter(|at| *at >= action.observed_at);
-        let absent_at = curator_read_complete
-            .then(|| {
-                file.account
-                    .as_ref()
-                    .is_some_and(|account| !account.has(&key.0, &key.1))
-            })
-            .unwrap_or(false)
-            .then_some(file.account_at);
-        if let Some(at) = removed_at.or(absent_at) {
-            let until = retire.entry(key).or_insert(at);
-            *until = (*until).max(at);
-            continue;
-        }
-        // The account gained it while this giveaway's tasks ran, but the giveaway never named it:
-        // the owner may have added it meanwhile.
-        if !needs_of
-            .get(&giveaway)
-            .is_some_and(|named| named.contains(&key))
-        {
-            continue;
-        }
-        if ready(&giveaway) {
-            leave.insert(key.clone());
-        } else {
-            keep.insert(key);
+    let running_without_needs = running_without_needs(file, state, runner, now);
+    if !running_without_needs.is_empty() {
+        unknown_running_needs = true;
+        unknown_running_records.extend(running_without_needs);
+    }
+    if proofs {
+        for action in &file.actions {
+            let key = action_key(&action.kind, &action.target).context("invalid action proof")?;
+            let target = canonical(&action.kind, &action.target)?;
+            let key = (key.0, target);
+            if action.before || !action.after || action.observed_at == 0 {
+                anyhow::bail!("invalid action transition");
+            }
+            let giveaway = giveaway_url(&action.giveaway).context("invalid action giveaway URL")?;
+            let retired = state
+                .steam_undos
+                .get(&format!("{}\0{}", key.0, key.1))
+                .copied()
+                .unwrap_or(0);
+            if action.observed_at <= retired {
+                continue;
+            }
+            // A proof is saved with the account read that lists its target; without a read since,
+            // nothing shows whether the target left and came back.
+            if file.account_at < action.observed_at {
+                continue;
+            }
+            // Gone from the account since the proof, by anyone's hand: a later add is the owner's.
+            // Times are whole seconds, so a removal in the proof's own second counts.
+            // Retirement dates from the removal seen, so a later proof of the same target stays valid.
+            let curator_read_complete = key.0 != "follow_curator" || file.account_curators_complete;
+            let removed_at = curator_read_complete
+                .then(|| {
+                    file.account_removed
+                        .get(&format!("{}\0{}", key.0, key.1))
+                        .copied()
+                })
+                .flatten()
+                .filter(|at| *at >= action.observed_at);
+            let absent_at = curator_read_complete
+                .then(|| {
+                    file.account
+                        .as_ref()
+                        .is_some_and(|account| !account.has(&key.0, &key.1))
+                })
+                .unwrap_or(false)
+                .then_some(file.account_at);
+            if let Some(at) = removed_at.or(absent_at) {
+                let until = retire.entry(key).or_insert(at);
+                *until = (*until).max(at);
+                continue;
+            }
+            // The account gained it while this giveaway's tasks ran, but the giveaway never named it:
+            // the owner may have added it meanwhile.
+            if !needs_of
+                .get(&giveaway)
+                .is_some_and(|named| named.contains(&key))
+            {
+                continue;
+            }
+            if ready(&giveaway) {
+                leave.insert(key.clone());
+            } else {
+                keep.insert(key);
+            }
         }
     }
     if unknown_needs {
-        leave.clear();
+        leave.retain(|(kind, _)| kind == "follow_curator");
+    }
+    if !sweep || unknown_running_needs {
+        leave.retain(|(kind, _)| kind != "follow_curator");
+    } else {
+        for (id, disposition) in curator_dispositions(file, state, runner, now) {
+            if disposition == CuratorDisposition::Unfollow {
+                leave.insert(("follow_curator".into(), id));
+            }
+        }
     }
     if unresolved_group_needs {
         leave.retain(|(kind, _)| kind != "join_group");
     }
     leave.retain(|key| !keep.contains(key));
-    Ok(Plan { leave, retire })
+    let sweep_blocked = if !sweep {
+        Some("records_incomplete_or_stale")
+    } else if unknown_running_needs {
+        Some("unknown_running_needs")
+    } else {
+        None
+    };
+    Ok(Plan {
+        leave,
+        retire,
+        sweep_blocked,
+        unknown_running_records,
+    })
+}
+
+fn results_fresh(path: &Path, now: u64) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .is_some_and(|at| now.saturating_sub(at.as_secs()) <= MAX_AGE_SECS)
 }
 
 fn read_file(path: &Path) -> Result<Option<File>> {
@@ -520,29 +888,26 @@ fn cleanup_finished_with_lookup(
         println!("Giveaway cleanup: none, the runner has written no results");
         return Ok(());
     };
-    if !state.paused_offers.is_empty() {
-        println!("Giveaway cleanup: none, a switched-off site still holds offers");
-        return Ok(());
-    }
     let Some(file) = read_file(path)? else {
         return Ok(());
     };
-    if !file.complete || now.saturating_sub(file.written_at) > MAX_AGE_SECS {
-        println!("Giveaway cleanup: none, runner records are incomplete or stale");
-        return Ok(());
+    let records_fresh = file.complete && now.saturating_sub(file.written_at) <= MAX_AGE_SECS;
+    let account_fresh =
+        file.account.is_some() && now.saturating_sub(file.account_at) <= MAX_AGE_SECS;
+    if !records_fresh {
+        println!(
+            "Giveaway cleanup: action proofs disabled, runner records are incomplete or stale"
+        );
+    } else if !account_fresh {
+        println!("Giveaway cleanup: action proofs disabled, the account's Steam lists are stale");
+    } else if !state.paused_offers.is_empty() {
+        println!(
+            "Giveaway cleanup: action proofs disabled, a switched-off site still holds offers"
+        );
     }
-    // Without a recent read of the account's lists, a proof's target may have left and come back.
-    if file.account.is_none() || now.saturating_sub(file.account_at) > MAX_AGE_SECS {
-        println!("Giveaway cleanup: none, the account's Steam lists are stale");
-        return Ok(());
+    if !results_fresh(results, now) {
+        anyhow::bail!("runner results are missing or stale");
     }
-    std::fs::metadata(results)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .filter(|at| now.saturating_sub(*at) <= MAX_AGE_SECS)
-        .context("runner results are missing or stale")?;
     let curators: BTreeSet<u64> = file
         .followed_curators
         .iter()
@@ -552,17 +917,10 @@ fn cleanup_finished_with_lookup(
     let fresh_curators = now.saturating_sub(file.curators_inventory_at) <= MAX_AGE_SECS;
     let fresh_steamgifts = now.saturating_sub(file.steamgifts_inventory_at) <= MAX_AGE_SECS;
     let mut ids = BTreeMap::new();
-    let mut links: Vec<(String, String)> = file
-        .needs
-        .values()
+    let mut links: Vec<(String, String)> = recorded_needs(&file)
+        .into_values()
         .flatten()
-        .map(|need| (need.kind.clone(), need.target.clone()))
-        .chain(
-            file.autotask
-                .values()
-                .flatten()
-                .map(|link| ("join_group".into(), link.clone())),
-        )
+        .map(|need| (need.kind, need.target))
         .collect();
     for action in &file.actions {
         links.push((action.kind.clone(), action.target.clone()));
@@ -591,7 +949,15 @@ fn cleanup_finished_with_lookup(
         };
         ids.insert(format!("kind\0{}", target.to_ascii_lowercase()), id);
     }
-    let plan = plan(&file, state, runner, now, &ids)?;
+    let plan = plan_with_options(
+        &file,
+        state,
+        runner,
+        now,
+        &ids,
+        records_fresh && account_fresh && state.paused_offers.is_empty(),
+        records_fresh,
+    )?;
     if !plan.retire.is_empty() {
         for (kind, target) in plan.retire.keys() {
             println!("Giveaway cleanup: {kind} {target} left the account after its proof; retired");
@@ -825,6 +1191,386 @@ mod tests {
     }
 
     #[test]
+    fn finished_only_curators_are_swept_without_action_proofs() {
+        let f: File =
+            serde_json::from_str(include_str!("../testdata/steam-groups-curators.json")).unwrap();
+        let mut st = State {
+            offers: vec![
+                offer("https://giveaway.su/giveaway/view/1504", Status::Claimed),
+                offer("https://givee.club/en/event/941", Status::Tracking),
+                offer("https://giveaway.su/giveaway/view/2075", Status::Claimed),
+            ],
+            ..State::default()
+        };
+        let mut rows = HashMap::new();
+        rows.insert(
+            "https://www.keyjoker.com/giveaway/77".into(),
+            row("https://www.keyjoker.com/giveaway/77", Status::Claimed, 20),
+        );
+        let classification = classify_curators(&f, &st, &rows, 604810);
+        assert_eq!(
+            classification.unfollow,
+            BTreeSet::from(["333".into(), "444".into(), "666".into()])
+        );
+        assert_eq!(
+            classification.keep_active,
+            BTreeSet::from(["111".into(), "222".into()])
+        );
+        assert_eq!(classification.keep_unnamed, BTreeSet::from(["555".into()]));
+        let planned = plan(&f, &st, &rows, 604810, &BTreeMap::new()).unwrap();
+        assert_eq!(
+            planned.leave,
+            classification
+                .unfollow
+                .into_iter()
+                .map(|id| ("follow_curator".into(), id))
+                .collect()
+        );
+        st.offers[1].status = Status::Claimed;
+        assert!(
+            classify_curators(&f, &st, &rows, 604810)
+                .unfollow
+                .contains("111")
+        );
+        assert!(
+            classify_curators(&f, &st, &rows, 604810)
+                .unfollow
+                .contains("222")
+        );
+        st.steam_undos.insert("follow_curator\0333".into(), 20);
+        assert!(
+            classify_curators(&f, &st, &rows, 604810)
+                .keep_cleaned
+                .contains("333")
+        );
+        rows.insert(
+            "https://www.keyjoker.com/giveaway/77".into(),
+            row("https://www.keyjoker.com/giveaway/77", Status::Claimed, 40),
+        );
+        assert!(
+            classify_curators(&f, &st, &rows, 604810)
+                .unfollow
+                .contains("333")
+        );
+        st.offers[1].status = Status::Tracking;
+        rows.insert(
+            "https://givee.club/en/event/941".into(),
+            TaskbotResult {
+                retry_at: Some(604900),
+                ..row("https://givee.club/en/event/941", Status::Failed, 604800)
+            },
+        );
+        let running = classify_curators(&f, &st, &rows, 604810);
+        assert!(running.keep_active.contains("111"));
+        assert!(running.keep_active.contains("222"));
+    }
+
+    #[test]
+    fn named_curator_links_keep_their_numeric_id() {
+        assert_eq!(
+            target_of_link("https://store.steampowered.com/curator/45451249-GamersPulse/"),
+            Some("45451249".into())
+        );
+        assert_eq!(
+            target_of_link("https://store.steampowered.com/curator/name/"),
+            None
+        );
+    }
+
+    fn offers(offers: Vec<Offer>) -> State {
+        State {
+            offers,
+            ..State::default()
+        }
+    }
+
+    #[test]
+    fn lifecycle_uses_end_and_giveup_instead_of_first_seen() {
+        let page = "https://givee.club/event/941";
+        let mut expired = offer(page, Status::Tracking);
+        expired.ends = Some("1970-01-01T00:10:00.000Z".into());
+        assert_eq!(
+            lifecycle(page, &offers(vec![expired]), &HashMap::new(), 604810),
+            Lifecycle::Finished
+        );
+        let rows = HashMap::from([(page.into(), row(page, Status::Failed, 700))]);
+        let failed = offers(vec![offer(page, Status::Failed)]);
+        assert_eq!(lifecycle(page, &failed, &rows, 604810), Lifecycle::Finished);
+        let retrying = HashMap::from([(
+            page.into(),
+            TaskbotResult {
+                retry_at: Some(604900),
+                ..row(page, Status::Failed, 700)
+            },
+        )]);
+        assert_eq!(
+            lifecycle(page, &failed, &retrying, 604810),
+            Lifecycle::Running
+        );
+        assert_eq!(
+            lifecycle(
+                page,
+                &offers(vec![offer(page, Status::Claimed)]),
+                &retrying,
+                604810
+            ),
+            Lifecycle::Finished
+        );
+        let waiting = HashMap::from([(page.into(), row(page, Status::NeedsYou, 800))]);
+        assert_eq!(
+            lifecycle(page, &State::default(), &waiting, 604810),
+            Lifecycle::Unknown
+        );
+    }
+
+    #[test]
+    fn a_failed_offer_reopened_for_a_revisit_is_running_until_a_newer_row() {
+        // retry_failed_runner_offers: the offer goes back to Tracking and the list page gets a
+        // retry, while the runner's last row is still the failure without its own retry.
+        let page = "https://key-hub.eu/giveaway/5";
+        let mut st = offers(vec![offer(page, Status::Tracking)]);
+        st.runner_retries.insert(page.into(), 5_000);
+        let mut rows = HashMap::from([(page.into(), row(page, Status::Failed, 4_000))]);
+        assert_eq!(lifecycle(page, &st, &rows, 604810), Lifecycle::Running);
+        // The revisit failed again and pqpsteam closed the offer.
+        st.offers[0].status = Status::Failed;
+        rows.insert(page.into(), row(page, Status::Failed, 6_000));
+        assert_eq!(lifecycle(page, &st, &rows, 604810), Lifecycle::Finished);
+    }
+
+    #[test]
+    fn a_giveaway_left_waiting_is_settled_by_its_sites_running_list() {
+        // An owner wait the runner will not revisit, whose offer pqpsteam no longer keeps.
+        let page = "https://givee.club/event/1510";
+        let rows = HashMap::from([(page.into(), row(page, Status::NeedsYou, 800))]);
+        let mut st = State::default();
+        let list = |read_at: u64, pages: &[&str]| crate::RunningList {
+            read_at,
+            pages: pages.iter().map(|p| p.to_string()).collect(),
+        };
+        st.running_lists.insert(
+            "givee".into(),
+            list(900, &["https://givee.club/en/event/1525"]),
+        );
+        assert_eq!(lifecycle(page, &st, &rows, 604810), Lifecycle::Finished);
+        st.running_lists.insert(
+            "givee".into(),
+            list(900, &["https://givee.club/en/event/1510"]),
+        );
+        assert_eq!(lifecycle(page, &st, &rows, 604810), Lifecycle::Running);
+        // A list read before the last visit says nothing about it.
+        st.running_lists.insert("givee".into(), list(700, &[]));
+        assert_eq!(lifecycle(page, &st, &rows, 604810), Lifecycle::Unknown);
+        // A record with neither an offer nor a visit.
+        assert_eq!(
+            lifecycle(page, &st, &HashMap::new(), 604810),
+            Lifecycle::Finished
+        );
+    }
+
+    #[test]
+    fn unknown_targets_of_an_unsettled_giveaway_block_the_sweep() {
+        let mut f: File =
+            serde_json::from_str(include_str!("../testdata/steam-groups-curators.json")).unwrap();
+        f.needs.insert(
+            "https://givee.club/event/1525".into(),
+            vec![Need {
+                kind: "unknown".into(),
+                target: String::new(),
+            }],
+        );
+        let st = offers(vec![
+            offer("https://giveaway.su/giveaway/view/1504", Status::Claimed),
+            offer("https://giveaway.su/giveaway/view/2075", Status::Claimed),
+        ]);
+        let page = "https://givee.club/en/event/1525";
+        let rows = HashMap::from([(page.into(), row(page, Status::NeedsYou, 604800))]);
+        let classification = classify_curators(&f, &st, &rows, 604810);
+        assert_eq!(classification.sweep_blocked, Some("unknown_running_needs"));
+        assert!(classification.unfollow.is_empty());
+        assert!(
+            plan(&f, &st, &rows, 604810, &BTreeMap::new())
+                .unwrap()
+                .leave
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_giveaway_given_up_without_a_retry_keeps_its_wishlist_proof() {
+        let f = file(vec![action(url(), "wishlist", "22", false, true)]);
+        let st = offers(vec![offer(url(), Status::Failed)]);
+        let rows = HashMap::from([(url().into(), row(url(), Status::Failed, 10))]);
+        assert!(
+            plan(&f, &st, &rows, 604810, &BTreeMap::new())
+                .unwrap()
+                .leave
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_paused_site_stops_proven_removals_but_not_the_curator_sweep() {
+        let dir = scratch("paused-proofs");
+        let path = dir.join("steam-groups.json");
+        let results = results(&dir);
+        let state_path = dir.join("state.json");
+        let mut f = file(vec![action(url(), "wishlist", "22", false, true)]);
+        f.needs.insert(
+            "gasTasks-1504".into(),
+            vec![Need {
+                kind: "follow_curator".into(),
+                target: "111".into(),
+            }],
+        );
+        std::fs::write(&path, serde_json::to_vec(&f).unwrap()).unwrap();
+        let (base, log) = fake_http::serve(|_, _, _| {
+            (
+                200,
+                "{\"Success\":true,\"Message\":\"\",\"Result\":\"<main> OK\"}".into(),
+            )
+        });
+        let mut st = state();
+        st.offers.push(offer(
+            "https://giveaway.su/giveaway/view/1504",
+            Status::Claimed,
+        ));
+        st.paused_offers.insert(
+            "elsewhere".into(),
+            crate::PausedOffer {
+                status: Status::Tracking,
+                signin_site: None,
+                runner_at: None,
+            },
+        );
+        cleanup_finished(
+            &path,
+            &results,
+            &state_path,
+            &asf(base),
+            &mut st,
+            Some(&runner()),
+            604810,
+            false,
+        )
+        .unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert!(log[0].contains("UNFOLLOWCURATOR main 111"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_curator_followed_again_by_a_later_visit_is_swept_again() {
+        let mut f = file(Vec::new());
+        f.needs.insert(
+            "gasTasks-1504".into(),
+            vec![Need {
+                kind: "follow_curator".into(),
+                target: "111".into(),
+            }],
+        );
+        f.needs.insert(
+            "gcTasks-1510".into(),
+            vec![Need {
+                kind: "follow_curator".into(),
+                target: "111".into(),
+            }],
+        );
+        let mut st = offers(vec![offer(
+            "https://giveaway.su/giveaway/view/1504",
+            Status::Claimed,
+        )]);
+        st.running_lists
+            .insert("givee".into(), crate::RunningList::default());
+        st.steam_undos.insert("follow_curator\0111".into(), 20);
+        let mut rows = HashMap::from([(
+            "https://giveaway.su/giveaway/view/1504".into(),
+            row(
+                "https://giveaway.su/giveaway/view/1504",
+                Status::Claimed,
+                10,
+            ),
+        )]);
+        // 1510 has no visit and no end time; the undo came after every visit.
+        assert_eq!(
+            classify_curators(&f, &st, &rows, 604810).curators["111"],
+            CuratorDisposition::KeepCleaned
+        );
+        let page = "https://givee.club/en/event/1510";
+        rows.insert(page.into(), row(page, Status::Claimed, 30));
+        assert_eq!(
+            classify_curators(&f, &st, &rows, 604810).curators["111"],
+            CuratorDisposition::Unfollow
+        );
+    }
+
+    #[test]
+    fn an_unrevisited_owner_wait_is_unknown_not_running() {
+        let mut f = file(Vec::new());
+        f.needs.insert(
+            url().into(),
+            vec![Need {
+                kind: "follow_curator".into(),
+                target: "111".into(),
+            }],
+        );
+        let rows = HashMap::from([(url().into(), row(url(), Status::NeedsYou, 604800))]);
+        let classification = classify_curators(&f, &State::default(), &rows, 604810);
+        assert_eq!(
+            classification.curators["111"],
+            CuratorDisposition::KeepUnknown
+        );
+    }
+
+    #[test]
+    fn unknown_running_needs_expire_when_the_complete_file_catches_up() {
+        let mut f: File =
+            serde_json::from_str(include_str!("../testdata/steam-groups-curators.json")).unwrap();
+        let page = "https://give.gamesforfarm.com/game?n=200";
+        let st = State {
+            offers: vec![offer(page, Status::Tracking)],
+            ..State::default()
+        };
+        let rows = HashMap::from([(
+            page.into(),
+            TaskbotResult {
+                retry_at: Some(604900),
+                ..row(page, Status::Failed, 604810)
+            },
+        )]);
+        assert!(running_without_needs(&f, &st, &rows, 604810).contains(page));
+        f.written_at = 604810;
+        assert!(running_without_needs(&f, &st, &rows, 604810).is_empty());
+    }
+
+    #[test]
+    fn classification_matches_cleanup_when_a_proof_is_retired() {
+        let mut f = file(vec![action(url(), "follow_curator", "111", false, true)]);
+        f.account.as_mut().unwrap().follow_curator.clear();
+        f.account_removed.insert("follow_curator\0111".into(), 100);
+        let planned = plan(&f, &state(), &runner(), 604810, &BTreeMap::new()).unwrap();
+        assert!(
+            planned
+                .retire
+                .contains_key(&("follow_curator".into(), "111".into()))
+        );
+        assert!(
+            !planned
+                .leave
+                .contains(&("follow_curator".into(), "111".into()))
+        );
+        let classification = classify_curators(&f, &state(), &runner(), 604810);
+        assert_eq!(
+            classification.curators["111"],
+            CuratorDisposition::KeepProven
+        );
+        let blocked =
+            classify_curators_with_plan(&f, &state(), &runner(), 604810, true, false, true);
+        assert_eq!(blocked.curators["111"], CuratorDisposition::KeepBlocked);
+    }
+
+    #[test]
     fn a_partial_curator_account_read_never_retires_proofs() {
         let mut f = file(vec![action(url(), "follow_curator", "111", false, true)]);
         f.account.as_mut().unwrap().follow_curator.clear();
@@ -1022,7 +1768,7 @@ mod tests {
         )]);
         f.autotask.insert(
             "gasTasks-2".into(),
-            vec!["https://store.steampowered.com/curator/123-name/".into()],
+            vec!["https://store.steampowered.com/curator/name/".into()],
         );
         assert!(
             plan(&f, &state(), &runner(), 604810, &BTreeMap::new())
@@ -1033,108 +1779,77 @@ mod tests {
     }
 
     #[test]
-    fn only_removal_commands_are_sent_and_paused_files_send_none() {
-        let dir = scratch("cleanup-v2");
+    fn finished_curator_sweep_skips_incomplete_stale_and_unknown_running_records() {
+        let dir = scratch("cleanup-curator-sweep");
         let path = dir.join("steam-groups.json");
         let results = results(&dir);
         let state_path = dir.join("state.json");
-        std::fs::write(
-            &path,
-            serde_json::to_vec(&file(vec![action(
-                "https://www.grabfreegame.com/giveaway/free-game-1/",
-                "follow_curator",
-                "111",
+        let mut f: File =
+            serde_json::from_str(include_str!("../testdata/steam-groups-curators.json")).unwrap();
+        let rows = HashMap::from([(
+            "https://www.keyjoker.com/giveaway/77".into(),
+            row("https://www.keyjoker.com/giveaway/77", Status::Claimed, 20),
+        )]);
+        for case in ["fresh", "paused", "incomplete", "stale", "unknown"] {
+            f.complete = case != "incomplete";
+            f.written_at = if case == "stale" { 1 } else { 604800 };
+            std::fs::write(&path, serde_json::to_vec(&f).unwrap()).unwrap();
+            let (base, log) = fake_http::serve(|_, _, _| {
+                (
+                    200,
+                    "{\"Success\":true,\"Message\":\"\",\"Result\":\"<main> OK\"}".into(),
+                )
+            });
+            let mut offers = vec![
+                offer("https://giveaway.su/giveaway/view/1504", Status::Claimed),
+                offer("https://giveaway.su/giveaway/view/2075", Status::Claimed),
+            ];
+            if case == "unknown" {
+                offers.push(offer(
+                    "https://give.gamesforfarm.com/game?n=200",
+                    Status::Tracking,
+                ));
+            }
+            let mut st = State {
+                offers,
+                ..State::default()
+            };
+            if case == "paused" {
+                st.paused_offers.insert(
+                    "elsewhere".into(),
+                    crate::PausedOffer {
+                        status: Status::Tracking,
+                        signin_site: None,
+                        runner_at: None,
+                    },
+                );
+            }
+            cleanup_finished(
+                &path,
+                &results,
+                &state_path,
+                &asf(base),
+                &mut st,
+                Some(&rows),
+                604810,
                 false,
-                true,
-            )]))
-            .unwrap(),
-        )
-        .unwrap();
-        let (base, log) = fake_http::serve(|_, _, _| {
-            (
-                200,
-                "{\"Success\":true,\"Message\":\"\",\"Result\":\"<main> OK\"}".into(),
             )
-        });
-        let asf = asf(base);
-        let mut st = state();
-        let rows = runner();
-        cleanup_finished(
-            &path,
-            &results,
-            &state_path,
-            &asf,
-            &mut st,
-            Some(&rows),
-            604810,
-            false,
-        )
-        .unwrap();
-        assert_eq!(log.lock().unwrap().len(), 1);
-        assert!(log.lock().unwrap()[0].contains("\"Command\":\"UNFOLLOWCURATOR main 111\""));
-        st.paused_offers.insert(
-            "x".into(),
-            crate::PausedOffer {
-                status: Status::Tracking,
-                signin_site: None,
-                runner_at: None,
-            },
-        );
-        cleanup_finished(
-            &path,
-            &results,
-            &state_path,
-            &asf,
-            &mut st,
-            Some(&rows),
-            604810,
-            false,
-        )
-        .unwrap();
-        assert_eq!(log.lock().unwrap().len(), 1);
-        st.paused_offers.clear();
-        let mut incomplete = file(vec![action(
-            "https://www.grabfreegame.com/giveaway/free-game-1/",
-            "follow_curator",
-            "111",
-            false,
-            true,
-        )]);
-        incomplete.complete = false;
-        std::fs::write(&path, serde_json::to_vec(&incomplete).unwrap()).unwrap();
-        cleanup_finished(
-            &path,
-            &results,
-            &state_path,
-            &asf,
-            &mut st,
-            Some(&rows),
-            604810,
-            false,
-        )
-        .unwrap();
-        assert_eq!(log.lock().unwrap().len(), 1);
-        let mut stale = file(vec![action(
-            "https://www.grabfreegame.com/giveaway/free-game-1/",
-            "follow_curator",
-            "111",
-            false,
-            true,
-        )]);
-        stale.written_at = 1;
-        std::fs::write(&path, serde_json::to_vec(&stale).unwrap()).unwrap();
-        cleanup_finished(
-            &path,
-            &results,
-            &state_path,
-            &asf,
-            &mut st,
-            Some(&rows),
-            604810,
-            false,
-        )
-        .unwrap();
-        assert_eq!(log.lock().unwrap().len(), 1);
+            .unwrap();
+            let log = log.lock().unwrap();
+            if matches!(case, "fresh" | "paused") {
+                assert_eq!(log.len(), 3, "{case}");
+                for id in [333, 444, 666] {
+                    assert!(
+                        log.iter().any(|line| {
+                            line.contains(&format!("\"Command\":\"UNFOLLOWCURATOR main {id}\""))
+                        }),
+                        "{case}: {id}"
+                    );
+                }
+            } else {
+                assert!(log.is_empty(), "{case}");
+            }
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

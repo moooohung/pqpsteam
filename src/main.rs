@@ -110,6 +110,9 @@ struct State {
     /// When the runner sites' own giveaway lists were last read.
     #[serde(default)]
     lists_checked: u64,
+    /// Each runner site's running section at its last successful read, by list key.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    running_lists: BTreeMap<String, RunningList>,
     /// Hashes of browser-runner results already applied, so a re-read never overwrites newer state.
     #[serde(default)]
     taskbot_applied: BTreeSet<String>,
@@ -133,7 +136,7 @@ struct State {
     /// Steam group ids by lowercased `/groups/<name>`, looked up once (`groups::leave_finished`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     group_ids: BTreeMap<String, u64>,
-    /// Proofs consumed by an undo, by action kind and target. A later transition must be newer.
+    /// Proofs and curator sweeps consumed by an undo, by action kind and target.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     steam_undos: BTreeMap<String, u64>,
     /// Free-to-play bases Steam did not grant for a free DLC; their DLCs are asked for directly.
@@ -142,6 +145,12 @@ struct State {
     /// Owner-only keys, excluded from every serialization of this dashboard state.
     #[serde(skip)]
     stash: key_stash::Stash,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+struct RunningList {
+    read_at: u64,
+    pages: BTreeSet<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -3178,6 +3187,8 @@ struct Args {
 
 enum Command {
     Hunt,
+    /// Prints the finished-giveaway curator sweep without contacting ASF or changing state.
+    ClassifyCurators,
     AliExpressDaily,
     /// Consumes only the SteamGifts orphan-key snapshot, for the dedicated near-real-time timer.
     SteamGiftsKeys,
@@ -3233,6 +3244,7 @@ where
             }
             "--notify-discord" => args.notify_discord = true,
             "--dry-run" => args.dry_run = true,
+            "classify-curators" => args.command = Command::ClassifyCurators,
             "--import-fgc" => {
                 args.command =
                     Command::ImportFgc(it.next().context("--import-fgc needs a path")?.into())
@@ -3422,6 +3434,28 @@ fn apply_owner_key_commands(state_dir: &Path, owner_dir: &Path, state_path: &Pat
 
 fn main() -> Result<()> {
     let args = parse_args()?;
+    if matches!(&args.command, Command::ClassifyCurators) {
+        let state = load_state(&args.state)?;
+        let runner = runner_rows(&args.taskbot_results)?.unwrap_or_default();
+        let classification = cleanup::classify_curator_file(
+            &args.steam_groups,
+            &args.taskbot_results,
+            &state,
+            &runner,
+            now(),
+        )?;
+        println!(
+            "{}",
+            serde_json::json!({
+                "counts": classification.counts(),
+                "unknown_running": classification.unknown_running,
+                "sweep_block_reason": classification.sweep_blocked,
+                "unknown_running_records": classification.unknown_running_records,
+                "curators": classification.curators,
+            })
+        );
+        return Ok(());
+    }
     let state_dir = args
         .state
         .parent()
@@ -3431,6 +3465,7 @@ fn main() -> Result<()> {
     }
     match &args.command {
         Command::Hunt => {}
+        Command::ClassifyCurators => unreachable!(),
         Command::AliExpressDaily => return run_aliexpress_daily(args),
         Command::SteamGiftsKeys => {
             let settings = settings::Settings::load(&args.settings);
@@ -3858,7 +3893,7 @@ fn main() -> Result<()> {
     let mut incomplete = !givee_migrated || !giveawaysu_migrated || !runner_retries_migrated;
 
     if run_now.saturating_sub(state.lists_checked) >= limits.list_interval_hours * 3600 {
-        let (list, list_errors) = giveaways::scan(
+        let (list, list_errors, running) = giveaways::scan(
             &browser,
             &state.seen_threads,
             &owned,
@@ -3868,6 +3903,15 @@ fn main() -> Result<()> {
             giveawaysu_session.as_ref(),
         );
         errors.extend(list_errors);
+        for (key, pages) in running {
+            state.running_lists.insert(
+                key.into(),
+                RunningList {
+                    read_at: run_now,
+                    pages,
+                },
+            );
+        }
         for g in list {
             let title = if g.title.is_empty() {
                 g.appid
