@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>ActivationToken</AssemblyName>
+    <Version>1.0.0</Version>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="System.Composition.AttributedModel" Version="11.0.0" />
+    <Reference Include="ArchiSteamFarm">
+      <HintPath>$(ASFHome)/ArchiSteamFarm.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="SteamKit2">
+      <HintPath>$(ASFHome)/SteamKit2.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+</Project>
