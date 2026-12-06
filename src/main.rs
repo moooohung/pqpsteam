@@ -2215,8 +2215,10 @@ fn merge_taskbot(
                         vec![mask(&key)],
                     )
                 }
-                // The GET KEY step is the text pqpsteam itself gives such a giveaway.
-                None if r.detail == sites::AWA_GIVEAWAY_DETAIL => {
+                // These details are pqpsteam's own owner-step wording, not runner narration.
+                None if r.detail == sites::AWA_GIVEAWAY_DETAIL
+                    || r.detail == BANANATIC_FACEBOOK_DETAIL =>
+                {
                     (r.status, r.detail.clone(), Vec::new())
                 }
                 None => (
@@ -2246,6 +2248,9 @@ fn merge_taskbot(
     Ok(())
 }
 
+const BANANATIC_FACEBOOK_DETAIL: &str =
+    "‘화면 열기’로 Bananatic에 Facebook 로그인해 주시면 저장해 두고 이어서 진행할게요.";
+
 /// The runner's reports of a giveaway's last step, a captcha whose answer shows the Steam key or
 /// enters the Steam game's raffle. "<captcha> on the page" is that step only with no failed
 /// auto-task step after it and no revisit; a captcha before auto-task starts comes with a revisit.
@@ -2262,6 +2267,11 @@ fn owner_step(o: &Offer, row: Option<&TaskbotResult>) -> bool {
     let step = |r: &TaskbotResult| r.status == Status::NeedsYou && r.retry_at.is_none();
     if sites::is_awa_giveaway(link) {
         return row.is_some_and(|r| step(r) && r.detail == sites::AWA_GIVEAWAY_DETAIL);
+    }
+    if link.starts_with("https://www.bananatic.com/") {
+        return row.is_some_and(|r| {
+            step(r) && r.signin.is_none() && r.detail == BANANATIC_FACEBOOK_DETAIL
+        });
     }
     // The owner finishes a free Epic order the browser runner stopped at a human check, while the
     // giveaway runs.
@@ -6692,6 +6702,40 @@ mod tests {
             (Status::NeedsYou, "브라우저 러너: captcha")
         );
         assert_eq!(state.offers[1].status, Status::Claimed);
+    }
+
+    #[test]
+    fn bananatic_owner_detail_is_shown_verbatim() {
+        let url = "https://www.bananatic.com/eu/giveaway/28";
+        let path =
+            std::env::temp_dir().join(format!("pqpsteam-bananatic-detail-{}", std::process::id()));
+        let mut state = State {
+            offers: vec![runner_offer("bananatic:28", url, Status::Tracking)],
+            ..State::default()
+        };
+        let result = serde_json::json!([{"url":url,"status":"needs_you","key":null,"detail":BANANATIC_FACEBOOK_DETAIL,"at":1}]);
+        std::fs::write(&path, serde_json::to_vec(&result).unwrap()).unwrap();
+        let (base, _) = fake_http::serve(|_, _, _| (500, String::new()));
+        let asf = Asf {
+            http: reqwest::blocking::Client::new(),
+            base,
+            bot: "main".into(),
+            password: String::new(),
+        };
+        merge_taskbot(&path, &asf, &mut state, &mut 0, &mut false, false).unwrap();
+        assert_eq!(state.offers[0].detail, BANANATIC_FACEBOOK_DETAIL);
+        assert_eq!(state.offers[0].status, Status::NeedsYou);
+        let row = TaskbotResult {
+            url: url.into(),
+            status: Status::NeedsYou,
+            key: None,
+            detail: BANANATIC_FACEBOOK_DETAIL.into(),
+            retry_at: None,
+            signin: None,
+            at: 1,
+        };
+        assert!(owner_step(&state.offers[0], Some(&row)));
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
