@@ -1,11 +1,12 @@
 //! Owner-only keys Steam answered `AlreadyPurchased`, and their SteamGifts giveaway watcher.
-//! The stash is never read by avr. Only `Offer` metadata without keys enters the dashboard state.
+//! Only the dedicated owner-key view carries these keys to avr. `Offer` metadata stays masked.
 //! Regions are accepted only from recorded Steam package evidence.
 
+use crate::owner_keys::{GiveawayReason, Kind, OwnerKey};
 use crate::{Asf, Offer, Status, key_id, mask, plain};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -108,6 +109,12 @@ struct StashedKey {
     job: Option<JobAction>,
     #[serde(default)]
     create_attempt: u64,
+    #[serde(default)]
+    owner_requested: bool,
+    /// The owner marked this key used while its creation outcome was unknown: it only waits for
+    /// reconciliation and never gets another Prepare or Create.
+    #[serde(default)]
+    owner_used: bool,
 }
 
 impl Default for StashState {
@@ -220,6 +227,8 @@ impl Stash {
             state: StashState::Waiting,
             job: None,
             create_attempt: 0,
+            owner_requested: false,
+            owner_used: false,
         };
         // An entry counts as kept only once it is on disk; a failed save leaves no entry behind.
         self.keys.insert(hash.clone(), stashed);
@@ -270,6 +279,144 @@ impl Stash {
             StashState::Blocked { reason } => format!("SteamGifts giveaway blocked: {reason}"),
         };
         offer
+    }
+
+    pub fn keys_ids_for_used(&self, ids: &BTreeSet<String>) -> BTreeSet<String> {
+        self.keys
+            .keys()
+            .filter(|hash| ids.contains(&format!("key-stash:{hash}")))
+            .cloned()
+            .collect()
+    }
+
+    pub fn has(&self, hash: &str) -> bool {
+        self.keys.contains_key(hash)
+    }
+
+    /// Removes every key in `hashes` and withdraws its jobs. A key whose creation outcome is still
+    /// unknown stays, with a Reconcile job, until a confirmed result settles it.
+    pub fn apply_owner_used(&mut self, hashes: &BTreeSet<String>, dir: &Path) -> Result<()> {
+        if !hashes.iter().any(|hash| self.keys.contains_key(hash)) {
+            return Ok(());
+        }
+        let results = runner_results(dir)?;
+        let jobs_path = dir.join(JOBS_FILE);
+        let mut jobs: RunnerJobs = match std::fs::read_to_string(&jobs_path) {
+            Ok(raw) => serde_json::from_str(&raw).context("parsing SteamGifts key jobs")?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => RunnerJobs::default(),
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading {}", jobs_path.display()));
+            }
+        };
+        let mut unsettled = BTreeSet::new();
+        for hash in hashes {
+            let Some(key) = self.keys.get_mut(hash) else {
+                continue;
+            };
+            if key.state == StashState::Creating {
+                key.owner_used = true;
+                key.job = Some(JobAction::Reconcile);
+                if let Some(result) = results.iter().find(|result| {
+                    result.id == *hash
+                        && result.action == JobAction::Reconcile
+                        && result.attempt.unwrap_or(0) == key.create_attempt
+                }) {
+                    apply_result(key, result);
+                }
+                if key.state == StashState::Creating {
+                    unsettled.insert(hash.clone());
+                }
+            }
+        }
+        jobs.version = 2;
+        jobs.jobs.retain(|job| !hashes.contains(&job.id));
+        for hash in &unsettled {
+            let key = &self.keys[hash];
+            jobs.jobs.push(RunnerJob {
+                id: hash.clone(),
+                action: JobAction::Reconcile,
+                attempt: key.create_attempt,
+                app_id: key.app_ids.first().copied(),
+                name: key.name.clone(),
+                region: key.region.clone(),
+                key: None,
+            });
+        }
+        save_secret_json(&jobs_path, &jobs)?;
+        self.keys
+            .retain(|hash, _| !hashes.contains(hash) || unsettled.contains(hash));
+        self.region_evidence
+            .retain(|hash, _| self.keys.contains_key(hash));
+        self.save()?;
+        Ok(())
+    }
+
+    pub fn request_giveaways(&mut self, ids: &BTreeSet<String>) -> Result<()> {
+        let mut changed = false;
+        for (hash, key) in &mut self.keys {
+            if ids.contains(&format!("key-stash:{hash}")) && !key.owner_requested {
+                key.owner_requested = true;
+                changed = true;
+            }
+        }
+        if changed {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    pub fn owner_keys(&self) -> Vec<OwnerKey> {
+        self.keys
+            .iter()
+            .map(|(hash, key)| {
+                let (state, reason, url, manual_allowed) = match &key.state {
+                    StashState::Waiting if key.job == Some(JobAction::Prepare) => (
+                        crate::owner_keys::GiveawayState::Queued, None, None, false,
+                    ),
+                    StashState::Waiting => match decision(key, key.cv, key.free_promotion) {
+                        Decision::Create if key.job.is_none() => (
+                            crate::owner_keys::GiveawayState::Waiting, None, None, true,
+                        ),
+                        Decision::Create => (
+                            crate::owner_keys::GiveawayState::Queued, None, None, false,
+                        ),
+                        Decision::Wait => (
+                            crate::owner_keys::GiveawayState::Waiting, None, None,
+                            key.job.is_none() && key.cv == Cv::Unknown && !key.app_ids.is_empty()
+                                && self.region_evidence.contains_key(hash)
+                                && (matches!(key.region, Region::Global)
+                                    || matches!(&key.region, Region::Allowed(codes) if !codes.is_empty())),
+                        ),
+                        Decision::Block(reason) => {
+                            let code = GiveawayReason::from_decision_text(reason);
+                            if code.is_none() {
+                                eprintln!("unknown SteamGifts decision reason for {}", key_id(&key.key));
+                            }
+                            (crate::owner_keys::GiveawayState::Blocked, code, None, false)
+                        }
+                    },
+                    StashState::Creating => (crate::owner_keys::GiveawayState::Creating, None, None, false),
+                    StashState::Created { url } => (crate::owner_keys::GiveawayState::Created, None, Some(url.clone()), false),
+                    StashState::Blocked { reason } => {
+                        let code = GiveawayReason::from_decision_text(reason);
+                        if code.is_none() {
+                            eprintln!("unknown SteamGifts blocked reason for {}", key_id(&key.key));
+                        }
+                        (crate::owner_keys::GiveawayState::Blocked, code, None, false)
+                    }
+                };
+                OwnerKey {
+                    id: format!("key-stash:{}", key_id(&key.key)),
+                    key: key.key.clone(),
+                    title: key.name.clone(),
+                    site: key.source.clone(),
+                    source_url: key.source_url.clone(),
+                    kind: Kind::SteamAlreadyOwned,
+                    stashed_at: key.stashed_at,
+                    giveaway: crate::owner_keys::Giveaway { state, reason, url, manual_allowed },
+                }
+            })
+            .collect()
     }
 
     pub fn sync_public(&self, offers: &mut Vec<Offer>) {
@@ -709,6 +856,9 @@ fn apply_result(key: &mut StashedKey, result: &RunnerResult) {
                     .unwrap_or(StashState::Creating),
                 false => StashState::Creating,
             };
+            if matches!(key.state, StashState::Created { .. }) {
+                key.owner_requested = false;
+            }
             key.job = (key.state == StashState::Creating).then_some(JobAction::Reconcile);
         }
         JobAction::Reconcile => {
@@ -718,11 +868,13 @@ fn apply_result(key: &mut StashedKey, result: &RunnerResult) {
                         if let Some(url) = result.url.as_deref().and_then(confirmed_giveaway_url) {
                             key.state = StashState::Created { url };
                             key.job = None;
+                            key.owner_requested = false;
                         }
                     }
                     Some(Reconciliation::NotCreated) => {
                         key.state = StashState::Waiting;
                         key.job = None;
+                        key.owner_requested = false;
                     }
                     Some(Reconciliation::Unknown) | None => {}
                 }
@@ -767,14 +919,13 @@ pub fn watch(
     let ids: Vec<String> = stash.keys.keys().cloned().collect();
     for hash in ids {
         let key = stash.keys.get_mut(&hash).expect("listed above");
-        if !allow_creation
+        let creation_allowed = (allow_creation || key.owner_requested) && !key.owner_used;
+        if !creation_allowed
             && key.job == Some(JobAction::Create)
             && key.state != StashState::Creating
         {
             key.job = None;
-            key.state = StashState::Blocked {
-                reason: "creation was disabled before the runner received the job".into(),
-            };
+            key.state = StashState::Waiting;
         }
         if key.state == StashState::Creating && key.job.is_none() {
             key.job = Some(JobAction::Reconcile);
@@ -821,12 +972,10 @@ pub fn watch(
                 }
             }
         }
-        let choice = if !allow_creation {
-            Decision::Block(
-                "creation is disabled until the owner accepts the AlreadyPurchased validity risk",
-            )
-        } else {
+        let choice = if creation_allowed {
             decision(key, key.cv, key.free_promotion)
+        } else {
+            Decision::Wait
         };
         match choice {
             Decision::Create => {
@@ -846,9 +995,11 @@ pub fn watch(
                 }
             }
             Decision::Wait
-                if key.cv == Cv::Unknown
+                if creation_allowed
+                    && key.cv == Cv::Unknown
                     && !key.app_ids.is_empty()
-                    && key.region != Region::Unknown =>
+                    && !matches!(key.region, Region::Unknown | Region::Denied(_))
+                    && !matches!(&key.region, Region::Allowed(codes) if codes.is_empty()) =>
             {
                 key.state = StashState::Waiting;
                 key.job = Some(JobAction::Prepare);
@@ -935,6 +1086,8 @@ mod tests {
             state: StashState::Waiting,
             job: None,
             create_attempt: 0,
+            owner_requested: false,
+            owner_used: false,
         }
     }
 
@@ -1233,10 +1386,7 @@ mod tests {
         let jobs: RunnerJobs =
             serde_json::from_str(&std::fs::read_to_string(dir.join(JOBS_FILE)).unwrap()).unwrap();
         assert!(jobs.jobs.is_empty());
-        assert!(matches!(
-            stash.keys["hash"].state,
-            StashState::Blocked { .. }
-        ));
+        assert!(matches!(stash.keys["hash"].state, StashState::Waiting));
         watch(
             &mut stash,
             &mut state.offers,
@@ -1291,6 +1441,274 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(dir.join(JOBS_FILE)).unwrap()).unwrap();
         assert!(jobs.jobs.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_request_queues_one_eligible_key_while_automatic_creation_is_off() {
+        let dir = watch_fixture("manual-owner-request");
+        let path = dir.join(FILE);
+        let mut stash = Stash::load(&path).unwrap();
+        let mut key = key(Region::Global);
+        key.cv = Cv::Full;
+        stash.keys.insert("hash".into(), key);
+        stash.region_evidence.insert(
+            "hash".into(),
+            RegionEvidence {
+                package_id: 113572,
+                source: RegionSource::Pics,
+                raw_codes: Vec::new(),
+                read_at: 1,
+            },
+        );
+        stash
+            .request_giveaways(&BTreeSet::from(["key-stash:hash".into()]))
+            .unwrap();
+        let mut offers = Vec::new();
+        watch(&mut stash, &mut offers, &dir, None, RECHECK_SECS + 1, false).unwrap();
+        let jobs: RunnerJobs =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(JOBS_FILE)).unwrap()).unwrap();
+        assert_eq!(jobs.jobs.len(), 1);
+        assert_eq!(jobs.jobs[0].action, JobAction::Create);
+        assert_eq!(jobs.jobs[0].attempt, 1);
+        assert!(stash.keys["hash"].owner_requested);
+        let listed = stash.owner_keys();
+        assert_eq!(
+            listed[0].giveaway.state,
+            crate::owner_keys::GiveawayState::Creating
+        );
+        assert!(!listed[0].giveaway.manual_allowed);
+        watch(
+            &mut stash,
+            &mut offers,
+            &dir,
+            None,
+            2 * RECHECK_SECS + 1,
+            false,
+        )
+        .unwrap();
+        let jobs: RunnerJobs =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(JOBS_FILE)).unwrap()).unwrap();
+        assert_eq!(jobs.jobs.len(), 1);
+        assert_eq!(stash.keys["hash"].create_attempt, 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn manual_request_prepares_an_unknown_cv_then_creates_only_with_all_evidence() {
+        let dir = watch_fixture("manual-prepare");
+        let path = dir.join(FILE);
+        let mut stash = Stash::load(&path).unwrap();
+        let key = key(Region::Global);
+        stash.keys.insert("hash".into(), key);
+        stash.region_evidence.insert(
+            "hash".into(),
+            RegionEvidence {
+                package_id: 113572,
+                source: RegionSource::Pics,
+                raw_codes: Vec::new(),
+                read_at: 1,
+            },
+        );
+        assert!(stash.owner_keys()[0].giveaway.manual_allowed);
+        stash
+            .request_giveaways(&BTreeSet::from(["key-stash:hash".into()]))
+            .unwrap();
+        let mut offers = Vec::new();
+        watch(&mut stash, &mut offers, &dir, None, RECHECK_SECS + 1, false).unwrap();
+        let jobs: RunnerJobs =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(JOBS_FILE)).unwrap()).unwrap();
+        assert_eq!(jobs.jobs.len(), 1);
+        assert_eq!(jobs.jobs[0].action, JobAction::Prepare);
+        assert!(jobs.jobs[0].key.is_none());
+        assert_eq!(
+            stash.owner_keys()[0].giveaway.state,
+            crate::owner_keys::GiveawayState::Queued
+        );
+        std::fs::write(dir.join(RESULTS_FILE), r#"[{"id":"hash","action":"prepare","attempt":0,"ok":true,"cv":"full","free_promotion":false}]"#).unwrap();
+        watch(
+            &mut stash,
+            &mut offers,
+            &dir,
+            None,
+            2 * RECHECK_SECS + 1,
+            false,
+        )
+        .unwrap();
+        let jobs: RunnerJobs =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(JOBS_FILE)).unwrap()).unwrap();
+        assert_eq!(jobs.jobs.len(), 1);
+        assert_eq!(jobs.jobs[0].action, JobAction::Create);
+        assert_eq!(jobs.jobs[0].key.as_deref(), Some("Q7RZK-4M2PX-9WBTD"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn manual_prepare_never_dispatches_create_for_any_failed_gate() {
+        for (region, cv, free) in [
+            (Region::Unknown, Cv::Unknown, false),
+            (Region::Denied(vec!["US".into()]), Cv::Unknown, false),
+            (Region::Allowed(vec![]), Cv::Unknown, false),
+            (Region::Global, Cv::NoValue, false),
+            (Region::Global, Cv::Full, true),
+        ] {
+            let dir = watch_fixture("manual-prepare-gates");
+            let path = dir.join(FILE);
+            let mut stash = Stash::load(&path).unwrap();
+            let mut key = key(region);
+            key.cv = cv;
+            key.free_promotion = free;
+            stash.keys.insert("hash".into(), key);
+            stash.region_evidence.insert(
+                "hash".into(),
+                RegionEvidence {
+                    package_id: 113572,
+                    source: RegionSource::Pics,
+                    raw_codes: Vec::new(),
+                    read_at: 1,
+                },
+            );
+            stash
+                .request_giveaways(&BTreeSet::from(["key-stash:hash".into()]))
+                .unwrap();
+            watch(
+                &mut stash,
+                &mut Vec::new(),
+                &dir,
+                None,
+                RECHECK_SECS + 1,
+                false,
+            )
+            .unwrap();
+            let jobs: RunnerJobs =
+                serde_json::from_str(&std::fs::read_to_string(dir.join(JOBS_FILE)).unwrap())
+                    .unwrap();
+            assert!(!jobs.jobs.iter().any(|job| job.action == JobAction::Create));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_manual_creation_is_confirmed_with_a_link_and_never_created_twice() {
+        let dir = watch_fixture("manual-created");
+        let mut stash = Stash::load(&dir.join(FILE)).unwrap();
+        let mut stashed = key(Region::Global);
+        stashed.cv = Cv::Full;
+        stash.keys.insert("hash".into(), stashed);
+        stash.region_evidence.insert(
+            "hash".into(),
+            RegionEvidence {
+                package_id: 113572,
+                source: RegionSource::Pics,
+                raw_codes: Vec::new(),
+                read_at: 1,
+            },
+        );
+        stash
+            .request_giveaways(&BTreeSet::from(["key-stash:hash".into()]))
+            .unwrap();
+        let mut offers = Vec::new();
+        watch(&mut stash, &mut offers, &dir, None, RECHECK_SECS + 1, false).unwrap();
+        std::fs::write(dir.join(RESULTS_FILE), br#"[{"id":"hash","action":"create","attempt":1,"ok":true,"url":"https://www.steamgifts.com/giveaway/Xc5Rt/half-life-2"}]"#).unwrap();
+        for now in [
+            2 * RECHECK_SECS + 1,
+            3 * RECHECK_SECS + 1,
+            4 * RECHECK_SECS + 1,
+        ] {
+            watch(&mut stash, &mut offers, &dir, None, now, false).unwrap();
+        }
+        let jobs: RunnerJobs =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(JOBS_FILE)).unwrap()).unwrap();
+        assert!(jobs.jobs.is_empty());
+        assert_eq!(stash.keys["hash"].create_attempt, 1);
+        assert!(!stash.keys["hash"].owner_requested);
+        let listed = stash.owner_keys();
+        assert_eq!(
+            listed[0].giveaway.state,
+            crate::owner_keys::GiveawayState::Created
+        );
+        assert_eq!(
+            listed[0].giveaway.url.as_deref(),
+            Some("https://www.steamgifts.com/giveaway/Xc5Rt/half-life-2")
+        );
+        assert!(!listed[0].giveaway.manual_allowed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn blocked_keys_expose_stable_reason_codes_and_cannot_be_manually_queued() {
+        for (region, cv, free, expected) in [
+            (
+                Region::Unknown,
+                Cv::Full,
+                false,
+                Some(GiveawayReason::RegionUnknown),
+            ),
+            (
+                Region::Denied(vec!["US".into()]),
+                Cv::Full,
+                false,
+                Some(GiveawayReason::DenyList),
+            ),
+            (
+                Region::Allowed(vec![]),
+                Cv::Full,
+                false,
+                Some(GiveawayReason::EmptyAllowlist),
+            ),
+            (Region::Global, Cv::Unknown, false, None),
+            (
+                Region::Global,
+                Cv::NoValue,
+                false,
+                Some(GiveawayReason::NoCv),
+            ),
+            (
+                Region::Global,
+                Cv::Full,
+                true,
+                Some(GiveawayReason::FreePromotion),
+            ),
+        ] {
+            let mut key = key(region);
+            key.cv = cv;
+            key.free_promotion = free;
+            let mut stash = Stash::default();
+            stash.keys.insert("hash".into(), key);
+            let listed = stash.owner_keys();
+            assert!(!listed[0].giveaway.manual_allowed);
+            assert_eq!(listed[0].giveaway.reason, expected);
+            assert_eq!(
+                listed[0].giveaway.state == crate::owner_keys::GiveawayState::Blocked,
+                expected.is_some()
+            );
+            let raw = serde_json::to_string(&listed[0].giveaway).unwrap();
+            assert!(
+                !raw.contains("SteamGifts")
+                    && !raw.contains("key region")
+                    && !raw.contains("key has")
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_persisted_block_reason_is_not_projected_as_text() {
+        let mut stash = Stash::default();
+        let mut stashed = key(Region::Unknown);
+        stashed.state = StashState::Blocked {
+            reason: "new English decision text".into(),
+        };
+        stash.keys.insert("hash".into(), stashed);
+        let listed = stash.owner_keys();
+        assert_eq!(
+            listed[0].giveaway.state,
+            crate::owner_keys::GiveawayState::Blocked
+        );
+        assert_eq!(listed[0].giveaway.reason, None);
+        assert!(
+            !serde_json::to_string(&listed[0].giveaway)
+                .unwrap()
+                .contains("new English")
+        );
     }
 
     #[test]
@@ -1900,6 +2318,40 @@ mod tests {
         watch(&mut stash, &mut offers, &dir, None, RECHECK_SECS + 1, false).unwrap();
         assert!(result_jobs(&dir).is_empty());
         assert_eq!(stash.keys["hash"].job, None);
+        assert!(
+            !std::fs::read_to_string(dir.join(JOBS_FILE))
+                .unwrap()
+                .contains("Q7RZK-4M2PX-9WBTD")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_used_key_awaiting_reconciliation_is_never_created_again() {
+        let dir = watch_fixture("used-reconcile");
+        let mut stash = Stash::load(&dir.join(FILE)).unwrap();
+        let mut stashed = key(Region::Global);
+        stashed.cv = Cv::Full;
+        stashed.state = StashState::Creating;
+        stashed.job = Some(JobAction::Create);
+        stashed.create_attempt = 1;
+        stash.keys.insert("hash".into(), stashed);
+        stash
+            .apply_owner_used(&BTreeSet::from(["hash".to_string()]), &dir)
+            .unwrap();
+        std::fs::write(
+            dir.join(RESULTS_FILE),
+            r#"[{"id":"hash","action":"reconcile","attempt":1,"ok":true,"outcome":"not_created"}]"#,
+        )
+        .unwrap();
+        let mut offers = Vec::new();
+        watch(&mut stash, &mut offers, &dir, None, RECHECK_SECS + 1, true).unwrap();
+        assert!(
+            result_jobs(&dir)
+                .iter()
+                .all(|job| job["action"] == "reconcile"),
+            "a used key gets no new Prepare or Create"
+        );
         assert!(
             !std::fs::read_to_string(dir.join(JOBS_FILE))
                 .unwrap()
