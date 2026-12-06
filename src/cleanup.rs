@@ -179,7 +179,10 @@ const RUNNER_TASK_HOSTS: &[&str] = &[
 /// Whether the curator sweep may treat a giveaway as over for us.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lifecycle {
+    /// pqpsteam or the runner still comes back to it.
     Running,
+    /// Open on its site's running list, with nothing coming back to it.
+    Listed,
     Finished,
     Unknown,
 }
@@ -203,7 +206,7 @@ fn last_visit(giveaway: &str, runner: &HashMap<String, TaskbotResult>) -> Option
 
 /// Finished: the prize is ours or not free, the giveaway has ended, or pqpsteam gave it up with no
 /// visit left; with neither an offer nor a revisit, the site's running list read after the last
-/// visit decides. Running: something still comes back to it. Unknown: nothing tells.
+/// visit decides.
 fn lifecycle(
     giveaway: &str,
     state: &State,
@@ -245,7 +248,7 @@ fn lifecycle(
         return Lifecycle::Unknown;
     };
     if list.pages.iter().any(|page| ours(page)) {
-        Lifecycle::Running
+        Lifecycle::Listed
     } else if visited.is_none_or(|at| at < list.read_at) {
         Lifecycle::Finished
     } else {
@@ -439,7 +442,7 @@ fn curator_dispositions(
                 .iter()
                 .map(|giveaway| lifecycle(giveaway, state, runner, now))
                 .collect();
-            if lifecycles.contains(&Lifecycle::Running) {
+            if lifecycles.contains(&Lifecycle::Running) || lifecycles.contains(&Lifecycle::Listed) {
                 CuratorDisposition::KeepActive
             } else if lifecycles.contains(&Lifecycle::Unknown) {
                 CuratorDisposition::KeepUnknown
@@ -640,7 +643,8 @@ fn plan_with_options(
             unknown_running_records.insert(name.into());
             return Ok(());
         };
-        let open = lifecycle(&giveaway, state, runner, now) != Lifecycle::Finished;
+        let lifecycle = lifecycle(&giveaway, state, runner, now);
+        let open = lifecycle != Lifecycle::Finished;
         let done = ready(&giveaway);
         let named = needs_of.entry(giveaway.clone()).or_default();
         for need in needs {
@@ -651,7 +655,9 @@ fn plan_with_options(
                 if !done {
                     unknown_needs = true;
                 }
-                if open {
+                // Only a giveaway something still works on can lose a curator its tasks followed;
+                // one left open with no offer and no revisit is never finished by anyone.
+                if lifecycle == Lifecycle::Running {
                     unknown_running_needs = true;
                     unknown_running_records.insert(giveaway.clone());
                 }
@@ -1357,7 +1363,7 @@ mod tests {
             "givee".into(),
             list(900, &["https://givee.club/en/event/1510"]),
         );
-        assert_eq!(lifecycle(page, &st, &rows, 604810), Lifecycle::Running);
+        assert_eq!(lifecycle(page, &st, &rows, 604810), Lifecycle::Listed);
         // A list read before the last visit says nothing about it.
         st.running_lists.insert("givee".into(), list(700, &[]));
         assert_eq!(lifecycle(page, &st, &rows, 604810), Lifecycle::Unknown);
@@ -1369,22 +1375,56 @@ mod tests {
     }
 
     #[test]
-    fn unknown_targets_of_an_unsettled_giveaway_block_the_sweep() {
+    fn unknown_targets_block_the_sweep_only_while_the_giveaway_is_worked() {
         let mut f: File =
             serde_json::from_str(include_str!("../testdata/steam-groups-curators.json")).unwrap();
+        // The shape taskbot records for gasTasks-2104 when auto-task names the curator directory.
         f.needs.insert(
-            "https://givee.club/event/1525".into(),
+            "gasTasks-2104".into(),
             vec![Need {
                 kind: "unknown".into(),
-                target: String::new(),
+                target: "https://store.steampowered.com/curators/".into(),
             }],
         );
-        let st = offers(vec![
+        f.needs.insert(
+            "gasTasks-2096".into(),
+            vec![Need {
+                kind: "follow_curator".into(),
+                target: "333".into(),
+            }],
+        );
+        let page = "https://giveaway.su/giveaway/view/2104";
+        let mut st = offers(vec![
             offer("https://giveaway.su/giveaway/view/1504", Status::Claimed),
             offer("https://giveaway.su/giveaway/view/2075", Status::Claimed),
         ]);
-        let page = "https://givee.club/en/event/1525";
-        let rows = HashMap::from([(page.into(), row(page, Status::NeedsYou, 604800))]);
+        st.running_lists.insert(
+            "giveawaysu".into(),
+            crate::RunningList {
+                read_at: 604805,
+                pages: BTreeSet::from([
+                    page.to_string(),
+                    "https://giveaway.su/giveaway/view/2096".to_string(),
+                ]),
+            },
+        );
+        // Open on the list, but left waiting with no offer and no revisit: nobody finishes it.
+        let mut rows = HashMap::from([(page.into(), row(page, Status::NeedsYou, 604800))]);
+        let classification = classify_curators(&f, &st, &rows, 604810);
+        assert_eq!(classification.sweep_blocked, None);
+        assert!(classification.unfollow.contains("444"));
+        assert_eq!(
+            classification.curators["333"],
+            CuratorDisposition::KeepActive
+        );
+        // The runner will come back to it: any followed curator may be the one it needs.
+        rows.insert(
+            page.into(),
+            TaskbotResult {
+                retry_at: Some(604900),
+                ..row(page, Status::Failed, 604800)
+            },
+        );
         let classification = classify_curators(&f, &st, &rows, 604810);
         assert_eq!(classification.sweep_blocked, Some("unknown_running_needs"));
         assert!(classification.unfollow.is_empty());
