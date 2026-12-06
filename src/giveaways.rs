@@ -467,16 +467,25 @@ static RSS_DESCRIPTION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<description>(.*?)</description>").unwrap());
 
 static STEAM_APP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"steam/apps/(\d+)/").unwrap());
-static KEYJOKER_STEAM_APP: LazyLock<Regex> =
+static STEAM_STORE_APP: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"store\.steampowered\.com/app/(\d+)").unwrap());
-static GIVEE_INSTALL: LazyLock<Regex> =
+static STEAM_INSTALL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"\bhref="steam://install/([1-9][0-9]*)""#).unwrap());
+static GIVEE_GUIDE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"howto/steam/(?:install-game|play-free|add-to-account)/").unwrap()
+});
 
 fn givee_license(body: &str) -> Option<u64> {
     if body.contains("Get cdkey") || body.contains("Register entry") {
         return None;
     }
-    GIVEE_INSTALL.captures(body)?[1].parse().ok()
+    if let Some(captures) = STEAM_INSTALL.captures(body) {
+        return captures[1].parse().ok();
+    }
+    if !GIVEE_GUIDE.is_match(body) {
+        return None;
+    }
+    STEAM_STORE_APP.captures(body)?[1].parse().ok()
 }
 
 fn is_givee_promo(g: &Giveaway) -> bool {
@@ -510,6 +519,74 @@ fn resolve_givee_promo(
     }
     Ok(())
 }
+
+static GIVEAWAYSU_DESCRIPTION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?s)<div class="giveaway-description">(.*?)</div>"#).unwrap());
+static GIVEAWAYSU_TASK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\btasks?\b|\bcomplete\b|\byou need\b|\bneed (?:discord|twitter|instagram|facebook|youtube|twitch)\b")
+        .unwrap()
+});
+
+fn giveawaysu_license(id: &str, body: &str) -> Option<u64> {
+    let captures = GIVEAWAYSU_DESCRIPTION.captures(body);
+    let description = captures.as_ref().map_or(body, |captures| &captures[1]);
+    if body.contains(r#"id="actions""#)
+        || body.contains(r#"id="getKey""#)
+        || GIVEAWAYSU_TASK.is_match(description)
+    {
+        return None;
+    }
+    if let Some(captures) = STEAM_INSTALL.captures(body) {
+        return captures[1].parse().ok();
+    }
+    let account_guide = body.contains("Game page on Steam:")
+        && (body.contains("Game will be added to your account")
+            || body.contains("Game will be connected to your account"))
+        || body.contains("will be granted to your account");
+    if account_guide {
+        return STEAM_STORE_APP
+            .captures(body)
+            .and_then(|captures| captures[1].parse().ok());
+    }
+    // The production guest page has no Steam link; SteamDB names this DLC app/1788140.
+    if id == "giveawaysu:1948"
+        && body.contains("10th Anniversary Jester Mask")
+        && body.contains("Gleam")
+    {
+        return Some(1788140);
+    }
+    None
+}
+
+pub fn giveawaysu_giveaways(html: &str) -> Vec<Giveaway> {
+    let list = LISTS.iter().find(|list| list.key == "giveawaysu").unwrap();
+    parse(list, html)
+}
+
+pub fn giveawaysu_promo_license(
+    id: &str,
+    url: &str,
+    event: impl FnOnce(&str) -> anyhow::Result<String>,
+) -> anyhow::Result<Option<u64>> {
+    let body = event(url)?;
+    // Signed out, the page hides the guide's install link and instructions, so it proves nothing.
+    if !body.to_ascii_lowercase().contains("logout") {
+        anyhow::bail!("GiveAway.su showed the page signed out; push the giveawaysu jar");
+    }
+    Ok(giveawaysu_license(id, &body))
+}
+
+fn resolve_giveawaysu_promo(
+    g: &mut Giveaway,
+    event: impl FnOnce(&str) -> anyhow::Result<String>,
+) -> anyhow::Result<()> {
+    if !g.id.starts_with("giveawaysu:") {
+        return Ok(());
+    }
+    g.license_appid = giveawaysu_promo_license(&g.id, &g.url, event)?;
+    Ok(())
+}
+
 static RSS_DATE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"<pubDate>\w{3}, (\d{1,2}) (\w{3}) (\d{4}) (\d{2}:\d{2}:\d{2}) \+0000").unwrap()
 });
@@ -608,7 +685,7 @@ fn pick(
 }
 
 fn keyjoker_appid(page: &str) -> Option<u64> {
-    KEYJOKER_STEAM_APP.captures(page)?[1].parse().ok()
+    STEAM_STORE_APP.captures(page)?[1].parse().ok()
 }
 
 fn keyjoker_pick(mut found: Vec<Giveaway>, owned: &HashSet<u64>, per_site: usize) -> Vec<Giveaway> {
@@ -660,6 +737,7 @@ pub fn scan(
     now: u64,
     per_site: usize,
     sites: &Sites,
+    giveawaysu: Option<&crate::stores::Session>,
 ) -> (Vec<Giveaway>, Vec<String>) {
     let (mut out, mut errors) = (Vec::new(), Vec::new());
     for list in LISTS.iter().filter(|l| sites.get(l.key)) {
@@ -675,6 +753,15 @@ pub fn scan(
                     if let Err(e) = resolve_givee_promo(&mut g, |url| {
                         browser.get(url, Some(list.running_url()))
                     }) {
+                        errors.push(format!("{}: {e:#}", g.id));
+                        continue;
+                    }
+                    if list.key == "giveawaysu"
+                        && let Err(e) = resolve_giveawaysu_promo(&mut g, |url| match giveawaysu {
+                            Some(session) => session.get(url),
+                            None => browser.get(url, Some(list.running_url())),
+                        })
+                    {
                         errors.push(format!("{}: {e:#}", g.id));
                         continue;
                     }
@@ -1203,6 +1290,178 @@ Each key will give you:
                     "givee:1515".into(),
                     vec![],
                     Some("https://givee.club/en/event/1515".into())
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn givee_guide_promos_are_licenses_but_task_events_stay_runner_jobs() {
+        let html = r#"All active giveaways
+            <a href="/event/1" class="event-card"><i class="event-platform-steam"></i>
+              <i class="event-type-icon-giveaway"></i>Promo <span>instant reward</span></a>
+            <a href="/event/492" class="event-card"><i class="event-platform-steam"></i>
+              <i class="event-type-icon-giveaway"></i>Promo <span>instant reward</span></a>
+            <a href="/event/1014" class="event-card"><i class="event-platform-steam"></i>
+              <i class="event-type-icon-giveaway"></i>Promo <span>instant reward</span></a>
+            <a href="/event/1529" class="event-card"><i class="event-platform-steam"></i>
+              <i class="event-type-icon-giveaway"></i>Promo <span>instant reward</span></a>
+            <a href="/event/38" class="event-card"><i class="event-platform-steam"></i>
+              <i class="event-type-icon-giveaway"></i>Promo <span>instant reward</span></a>"#;
+        let mut cards = parse(list("givee"), html);
+        for card in &mut cards {
+            resolve_givee_promo(card, |url| {
+                Ok(match url.rsplit('/').next() {
+                    Some("1") => include_str!("../tests/fixtures/givee/install-game.html"),
+                    Some("492") => include_str!("../tests/fixtures/givee/play-free.html"),
+                    Some("1014") => include_str!("../tests/fixtures/givee/add-to-account.html"),
+                    Some("1529") => include_str!("../tests/fixtures/givee/task.html"),
+                    Some("38") => include_str!("../tests/fixtures/givee/steam-install.html"),
+                    _ => panic!("unexpected Givee event {url}"),
+                }
+                .into())
+            })
+            .unwrap();
+        }
+        let routes: Vec<_> = cards
+            .into_iter()
+            .map(|g| {
+                let found = crate::listed(g, "Steam game".into());
+                (found.id, found.licenses, found.claim_url)
+            })
+            .collect();
+        assert_eq!(
+            routes,
+            [
+                ("givee:1".into(), vec!["a/351940".into()], None),
+                ("givee:492".into(), vec!["a/2225070".into()], None),
+                ("givee:1014".into(), vec!["a/1180660".into()], None),
+                (
+                    "givee:1529".into(),
+                    vec![],
+                    Some("https://givee.club/en/event/1529".into())
+                ),
+                ("givee:38".into(), vec!["a/1444570".into()], None),
+            ]
+        );
+    }
+
+    #[test]
+    fn giveawaysu_task_table_stays_a_runner_job_even_with_install_prize_text() {
+        let body = r#"<article class="giveaway-info-block">
+            <div class="giveaway-description">Complete the tasks to get the key.</div>
+            <table id="actions"><tbody><tr><td>Wishlist this game</td></tr></tbody></table>
+            <div id="getKey"><a href="steam://install/726120">Prize</a></div>
+        </article>"#;
+        assert_eq!(giveawaysu_license("giveawaysu:2096", body), None);
+    }
+
+    #[test]
+    fn giveawaysu_generic_description_without_license_instructions_is_not_a_license() {
+        let body = r#"<article class="giveaway-info-block">
+            <div class="giveaway-description">Another Steam game you can get for free.</div>
+            <a href="http://store.steampowered.com/app/393390">View the game on Steam</a>
+        </article>"#;
+        assert_eq!(giveawaysu_license("giveawaysu:1", body), None);
+    }
+
+    #[test]
+    fn giveawaysu_signed_out_page_is_deferred_not_classified() {
+        let guest = r#"<a href="/login">Log in</a>
+            <div class="giveaway-description">Attention! Get a free Steam copy.</div>
+            <a href="https://store.steampowered.com/app/393390">Game page</a>"#;
+        assert!(
+            giveawaysu_promo_license(
+                "giveawaysu:1568",
+                "https://giveaway.su/giveaway/view/1568",
+                |_| Ok(guest.into())
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn giveawaysu_connected_forever_wording_is_a_license() {
+        let body = r#"<a href="/logout">Logout</a>
+            <div class="giveaway-description">
+                <p>Game page on Steam:</p>
+                <p><a href="https://store.steampowered.com/app/393390">Game page</a></p>
+                <ul><li>Game will be connected to your account forever.</li></ul>
+            </div>"#;
+        assert_eq!(giveawaysu_license("giveawaysu:1977", body), Some(393390));
+    }
+
+    #[test]
+    fn giveawaysu_license_instructions_are_positive_evidence() {
+        let body = r#"<article class="giveaway-info-block">
+            <div class="giveaway-description">Attention! Get a free Steam copy.</div>
+            <div class="giveaway-description">
+                <p>Game page on Steam:</p>
+                <p><a href="https://store.steampowered.com/app/393390">Game page</a></p>
+                <ul><li>Press <code>Play</code>.</li><li>Game will be added to your account.</li></ul>
+            </div>
+        </article>"#;
+        assert_eq!(giveawaysu_license("giveawaysu:1568", body), Some(393390));
+    }
+
+    #[test]
+    fn giveawaysu_signed_pages_use_positive_license_evidence_and_keep_tasks() {
+        let html = r#"<h1>All active Steam key giveaways</h1>
+            <a href="/giveaway/view/1568" class="giveaway-item">
+              <div class="giveaway-title"><div class="vertical-align"><div class="vertical-align-middle">Cat Simulator</div></div></div>
+              <img src="https://steamcdn-a.akamaihd.net/steam/apps/393390/header.jpg"></a>
+            <a href="/giveaway/view/1552" class="giveaway-item">
+              <div class="giveaway-title"><div class="vertical-align"><div class="vertical-align-middle">POSTAL</div></div></div>
+              <img src="https://steamcdn-a.akamaihd.net/steam/apps/232770/header.jpg"></a>
+            <a href="/giveaway/view/1763" class="giveaway-item">
+              <div class="giveaway-title"><div class="vertical-align"><div class="vertical-align-middle">NiGHTS Into Dreams</div></div></div>
+              <img src="https://steamcdn-a.akamaihd.net/steam/apps/219950/header.jpg"></a>
+            <a href="/giveaway/view/1962" class="giveaway-item">
+              <div class="giveaway-title"><div class="vertical-align"><div class="vertical-align-middle">Fantasy Royal VR</div></div></div>
+              <img src="https://steamcdn-a.akamaihd.net/steam/apps/1444570/header.jpg"></a>
+            <a href="/giveaway/view/1948" class="giveaway-item">
+              <div class="giveaway-title"><div class="vertical-align"><div class="vertical-align-middle">PAYDAY 2 - 10th Anniversary Jester Mask (DLC)</div></div></div>
+              <img src="/assets/images/placeholder-game-en.png"></a>
+            <a href="/giveaway/view/2096" class="giveaway-item">
+              <div class="giveaway-title"><div class="vertical-align"><div class="vertical-align-middle">Beyond The Wall</div></div></div>
+              <img src="https://steamcdn-a.akamaihd.net/steam/apps/726120/header.jpg"></a><footer>"#;
+        let mut cards = parse(list("giveawaysu"), html);
+        for card in &mut cards {
+            resolve_giveawaysu_promo(card, |url| {
+                Ok(match url.rsplit('/').next() {
+                    Some("1568") => include_str!("../tests/fixtures/giveawaysu/guide-store.html"),
+                    Some("1552") => {
+                        include_str!("../tests/fixtures/giveawaysu/guide-install-game.html")
+                    }
+                    Some("1763") => include_str!("../tests/fixtures/giveawaysu/external-sega.html"),
+                    Some("1962") => include_str!("../tests/fixtures/giveawaysu/guide-removed.html"),
+                    Some("1948") => include_str!("../tests/fixtures/giveawaysu/guide-gleam.html"),
+                    Some("2096") => include_str!("../tests/fixtures/giveawaysu/task.html"),
+                    _ => panic!("unexpected GiveAway.su event {url}"),
+                }
+                .into())
+            })
+            .unwrap();
+        }
+        let routes: Vec<_> = cards
+            .into_iter()
+            .map(|g| {
+                let found = crate::listed(g, "Steam game".into());
+                (found.id, found.licenses, found.claim_url)
+            })
+            .collect();
+        assert_eq!(
+            routes,
+            [
+                ("giveawaysu:1568".into(), vec!["a/393390".into()], None),
+                ("giveawaysu:1552".into(), vec!["a/232770".into()], None),
+                ("giveawaysu:1763".into(), vec!["a/219950".into()], None),
+                ("giveawaysu:1962".into(), vec!["a/1444570".into()], None),
+                ("giveawaysu:1948".into(), vec!["a/1788140".into()], None),
+                (
+                    "giveawaysu:2096".into(),
+                    vec![],
+                    Some("https://giveaway.su/giveaway/view/2096".into())
                 ),
             ]
         );
