@@ -1151,6 +1151,38 @@ impl Asf {
         Ok(env.result.unwrap_or_default())
     }
 
+    fn package_product_info(&self, package_id: u32, with_token: bool) -> Result<serde_json::Value> {
+        let path = if with_token {
+            format!(
+                "Api/ActivationToken/{bot}/GetPackageInfo/{package_id}",
+                bot = self.bot
+            )
+        } else {
+            format!(
+                "Api/FreePackages/{bot}/GetProductInfo?packageIDs={package_id}",
+                bot = self.bot
+            )
+        };
+        let response: serde_json::Value = self
+            .http
+            .get(format!("{}/{path}", self.base))
+            .header("Authentication", &self.password)
+            .send()?
+            .json()?;
+        if response.get("Success").and_then(|value| value.as_bool()) != Some(true) {
+            let message = response
+                .get("Message")
+                .and_then(|value| value.as_str())
+                .unwrap_or("unknown error");
+            bail!("ASF refused package {package_id}: {message}");
+        }
+        response
+            .get("Result")
+            .cloned()
+            .map(|result| serde_json::json!({"Success": true, "Result": result}))
+            .context("ASF returned no package product info")
+    }
+
     fn owned_apps(&self) -> Result<HashSet<u64>> {
         let env: Envelope<Vec<u64>> = self
             .http
@@ -4012,18 +4044,11 @@ fn main() -> Result<()> {
     }
     state.stash.sync_public(&mut state.offers);
     if settings.stores.steam_keys && !args.dry_run {
-        let session = match stores::Session::load(&args.cookies, "steamgifts") {
-            Ok(session) => session,
-            Err(e) => {
-                errors.push(format!("Steam session: {e:#}"));
-                None
-            }
-        };
         if let Err(e) = key_stash::watch(
             &mut state.stash,
             &mut state.offers,
             state_dir,
-            session.as_ref(),
+            Some(&asf),
             now(),
             settings.create_owned_key_giveaways,
         ) {

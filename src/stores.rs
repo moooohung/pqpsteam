@@ -81,16 +81,6 @@ impl Session {
         Ok(Some(Self { http, jar, cookies }))
     }
 
-    pub(crate) fn get_bytes(&self, url: &str) -> Result<Vec<u8>> {
-        Ok(self
-            .http
-            .get(url)
-            .send()?
-            .error_for_status()?
-            .bytes()?
-            .to_vec())
-    }
-
     fn cookie(&self, name: &str) -> Option<&str> {
         self.cookies
             .iter()

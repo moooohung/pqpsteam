@@ -1,0 +1,120 @@
+{
+  "Success": true,
+  "Message": "OK",
+  "Result": [
+    {
+      "ResponsePending": false,
+      "UnknownPackages": [],
+      "Packages": {
+        "275453": {
+          "ID": 275453,
+          "MissingToken": false,
+          "KeyValues": {
+            "Name": "275453",
+            "Value": null,
+            "Children": [
+              {
+                "Name": "packageid",
+                "Value": "275453",
+                "Children": []
+              },
+              {
+                "Name": "billingtype",
+                "Value": "3",
+                "Children": []
+              },
+              {
+                "Name": "licensetype",
+                "Value": "1",
+                "Children": []
+              },
+              {
+                "Name": "status",
+                "Value": "0",
+                "Children": []
+              },
+              {
+                "Name": "extended",
+                "Value": null,
+                "Children": [
+                  {
+                    "Name": "allowcrossregiontradingandgifting",
+                    "Value": "false",
+                    "Children": []
+                  },
+                  {
+                    "Name": "allowpurchasefromrestrictedcountries",
+                    "Value": "1",
+                    "Children": []
+                  },
+                  {
+                    "Name": "purchaserestrictedcountries",
+                    "Value": "KR TH MY ID HK TW SG",
+                    "Children": []
+                  }
+                ]
+              },
+              {
+                "Name": "appids",
+                "Value": null,
+                "Children": [
+                  {
+                    "Name": "0",
+                    "Value": "440900",
+                    "Children": []
+                  },
+                  {
+                    "Name": "1",
+                    "Value": "931180",
+                    "Children": []
+                  }
+                ]
+              },
+              {
+                "Name": "depotids",
+                "Value": null,
+                "Children": [
+                  {
+                    "Name": "0",
+                    "Value": "440901",
+                    "Children": []
+                  },
+                  {
+                    "Name": "1",
+                    "Value": "440902",
+                    "Children": []
+                  },
+                  {
+                    "Name": "2",
+                    "Value": "440903",
+                    "Children": []
+                  },
+                  {
+                    "Name": "3",
+                    "Value": "931181",
+                    "Children": []
+                  },
+                  {
+                    "Name": "4",
+                    "Value": "931182",
+                    "Children": []
+                  },
+                  {
+                    "Name": "5",
+                    "Value": "931183",
+                    "Children": []
+                  }
+                ]
+              },
+              {
+                "Name": "appitems",
+                "Value": null,
+                "Children": []
+              }
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

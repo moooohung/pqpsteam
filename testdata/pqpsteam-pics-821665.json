@@ -1,0 +1,21 @@
+{
+  "Success": true,
+  "Message": "OK",
+  "Result": [
+    {
+      "ResponsePending": false,
+      "UnknownPackages": [],
+      "Packages": {
+        "821665": {
+          "ID": 821665,
+          "MissingToken": true,
+          "KeyValues": {
+            "Name": null,
+            "Value": null,
+            "Children": []
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,9 +1,8 @@
 //! Owner-only keys Steam answered `AlreadyPurchased`, and their SteamGifts giveaway watcher.
 //! The stash is never read by avr. Only `Offer` metadata without keys enters the dashboard state.
-//! SteamGifts form fields follow ESGST's GiveawayTemplates and MultipleGiveawayCreator sources.
+//! Regions are accepted only from recorded Steam package evidence.
 
-use crate::stores::Session;
-use crate::{Offer, Status, key_id, mask, plain};
+use crate::{Asf, Offer, Status, key_id, mask, plain};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -14,21 +13,27 @@ pub const FILE: &str = "stashed-keys.json";
 pub const JOBS_FILE: &str = "steamgifts-key-jobs.json";
 pub const RESULTS_FILE: &str = "steamgifts-key-results.json";
 const RECHECK_SECS: u64 = 24 * 3600;
-// SteamGifts requires a future start time. Five minutes avoids clock skew without delaying a day.
-const START_DELAY_SECS: u64 = 5 * 60;
-// A full day gives every eligible region a fair chance to enter one copy.
-const DURATION_SECS: u64 = 24 * 3600;
-// One copy matches the one recovered key and avoids duplicate-key ambiguity.
-const COPIES: usize = 1;
-// Level zero is SteamGifts' least restrictive entry requirement.
-const CONTRIBUTOR_LEVEL: u32 = 0;
-const STEAM_PACKAGE_DETAILS: &str = "https://store.steampowered.com/api/packagedetails?packageids=";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Region {
     Unknown,
     Global,
     Allowed(Vec<String>),
+    Denied(Vec<String>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RegionSource {
+    Pics,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RegionEvidence {
+    package_id: u32,
+    source: RegionSource,
+    raw_codes: Vec<String>,
+    read_at: u64,
 }
 
 impl Default for Region {
@@ -43,6 +48,7 @@ impl Region {
             Self::Unknown => "region unknown".into(),
             Self::Global => "global".into(),
             Self::Allowed(countries) => format!("only {}", countries.join(",")),
+            Self::Denied(countries) => format!("all except {}", countries.join(",")),
         }
     }
 }
@@ -110,30 +116,54 @@ impl Default for StashState {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
+struct StashDocument {
+    keys: BTreeMap<String, StashedKey>,
+    #[serde(default)]
+    region_evidence: BTreeMap<String, RegionEvidence>,
+}
+
+#[derive(Serialize)]
+struct StashDocumentRef<'a> {
+    keys: &'a BTreeMap<String, StashedKey>,
+    region_evidence: &'a BTreeMap<String, RegionEvidence>,
+}
+
+#[derive(Default)]
 pub struct Stash {
     keys: BTreeMap<String, StashedKey>,
-    #[serde(skip)]
+    region_evidence: BTreeMap<String, RegionEvidence>,
     path: PathBuf,
 }
 
 impl Stash {
     pub fn load(path: &Path) -> Result<Self> {
-        let mut keys: BTreeMap<String, StashedKey> = match std::fs::read_to_string(path) {
-            Ok(raw) => {
-                serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        // Older builds inferred Global when restriction metadata was absent. That was not evidence.
-        for key in keys.values_mut() {
-            if key.region == Region::Global {
+        let (mut keys, mut region_evidence) = if raw.is_empty() {
+            (BTreeMap::new(), BTreeMap::new())
+        } else if let Ok(document) = serde_json::from_str::<StashDocument>(&raw) {
+            (document.keys, document.region_evidence)
+        } else {
+            (
+                serde_json::from_str(&raw)
+                    .with_context(|| format!("parsing {}", path.display()))?,
+                BTreeMap::new(),
+            )
+        };
+        // Older builds stored regions without recording the package response that proved them.
+        for (hash, key) in &mut keys {
+            if key.region != Region::Unknown && !region_evidence.contains_key(hash) {
                 key.region = Region::Unknown;
             }
         }
+        region_evidence.retain(|hash, _| keys.contains_key(hash));
         Ok(Self {
             keys,
+            region_evidence,
             path: path.into(),
         })
     }
@@ -145,7 +175,10 @@ impl Stash {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
         open.open(&tmp)?
-            .write_all(&serde_json::to_vec(&self.keys)?)?;
+            .write_all(&serde_json::to_vec(&StashDocumentRef {
+                keys: &self.keys,
+                region_evidence: &self.region_evidence,
+            })?)?;
         std::fs::rename(&tmp, &self.path)?;
         Ok(())
     }
@@ -258,6 +291,9 @@ impl Stash {
 fn parse_package_info(data: &[u8]) -> Result<(Vec<u32>, Region)> {
     let doc: serde_json::Value =
         serde_json::from_slice(data).context("parsing Steam package details")?;
+    if doc.get("Success").and_then(|value| value.as_bool()) == Some(true) {
+        return parse_pics_package_info(&doc, None);
+    }
     let package = doc
         .as_object()
         .and_then(|packages| packages.values().next())
@@ -280,8 +316,232 @@ fn parse_package_info(data: &[u8]) -> Result<(Vec<u32>, Region)> {
     }
     apps.sort_unstable();
     apps.dedup();
-    // This public endpoint supplies apps, not PICS package restrictions. Unknown fails closed.
     Ok((apps, Region::Unknown))
+}
+
+fn validate_kv_children(children: &[serde_json::Value]) -> Result<()> {
+    for child in children {
+        let child = child
+            .as_object()
+            .context("Steam returned a malformed key-value node")?;
+        if child
+            .get("Name")
+            .and_then(|name| name.as_str())
+            .is_none_or(str::is_empty)
+        {
+            bail!("Steam returned a key-value node without a name");
+        }
+        let nested = child
+            .get("Children")
+            .and_then(|children| children.as_array())
+            .context("Steam returned malformed key-value children")?;
+        validate_kv_children(nested)?;
+    }
+    Ok(())
+}
+
+fn validate_kv_tree(node: &serde_json::Value) -> Result<()> {
+    let children = node
+        .get("Children")
+        .and_then(|children| children.as_array())
+        .context("Steam returned malformed key-value children")?;
+    validate_kv_children(children)
+}
+
+fn kv_child<'a>(node: &'a serde_json::Value, name: &str) -> Result<Option<&'a serde_json::Value>> {
+    let mut children = node
+        .get("Children")
+        .and_then(|children| children.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|child| child.get("Name").and_then(|value| value.as_str()) == Some(name));
+    let child = children.next();
+    if children.next().is_some() {
+        bail!("Steam returned duplicate {name} key-value nodes");
+    }
+    Ok(child)
+}
+
+fn kv_container<'a>(node: &'a serde_json::Value, name: &str) -> Result<&'a serde_json::Value> {
+    let child = kv_child(node, name)?.with_context(|| format!("Steam returned no {name} nodes"))?;
+    if !child.get("Value").is_some_and(serde_json::Value::is_null) {
+        bail!("Steam returned a scalar {name} node where a block belongs");
+    }
+    Ok(child)
+}
+
+fn kv_children<'a>(node: &'a serde_json::Value, name: &str) -> Result<&'a [serde_json::Value]> {
+    kv_container(node, name)?
+        .get("Children")
+        .and_then(|children| children.as_array())
+        .map(Vec::as_slice)
+        .with_context(|| format!("Steam returned malformed {name} key-value children"))
+}
+
+fn kv_value<'a>(node: &'a serde_json::Value, name: &str) -> Result<Option<&'a str>> {
+    kv_child(node, name)?
+        .map(|child| {
+            child
+                .get("Value")
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .with_context(|| format!("Steam returned a non-string {name} value"))
+        })
+        .transpose()
+}
+
+fn country_codes(value: &str) -> Result<Vec<String>> {
+    let codes = value
+        .split_whitespace()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    const ISO_CODES: &str = "AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW";
+    if codes
+        .iter()
+        .any(|code| !ISO_CODES.split_whitespace().any(|known| known == code))
+    {
+        bail!("Steam returned an unknown or invalid country code list");
+    }
+    Ok(codes)
+}
+
+fn pics_packages(doc: &serde_json::Value) -> Result<Vec<(&str, &serde_json::Value)>> {
+    let results = doc
+        .get("Result")
+        .and_then(|result| result.as_array())
+        .context("Steam returned no PICS result")?;
+    if results.len() != 1 {
+        bail!("Steam returned incomplete or ambiguous PICS package data");
+    }
+    let result = &results[0];
+    if result
+        .get("ResponsePending")
+        .and_then(|value| value.as_bool())
+        != Some(false)
+        || result
+            .get("UnknownPackages")
+            .and_then(|value| value.as_array())
+            .is_none_or(|unknown| !unknown.is_empty())
+    {
+        bail!("Steam returned incomplete PICS package data");
+    }
+    let packages = result
+        .get("Packages")
+        .and_then(|packages| packages.as_object())
+        .context("Steam returned no PICS packages")?;
+    Ok(packages
+        .iter()
+        .map(|(id, package)| (id.as_str(), package))
+        .collect())
+}
+
+fn pics_has_missing_token(doc: &serde_json::Value, package_id: u32) -> bool {
+    pics_packages(doc).is_ok_and(|packages| {
+        packages.len() == 1
+            && packages[0].0.parse::<u32>().ok() == Some(package_id)
+            && packages[0]
+                .1
+                .get("ID")
+                .and_then(|value| value.as_u64())
+                .and_then(|id| u32::try_from(id).ok())
+                == Some(package_id)
+            && packages[0]
+                .1
+                .get("MissingToken")
+                .and_then(|value| value.as_bool())
+                == Some(true)
+    })
+}
+
+fn parse_pics_package_info(
+    doc: &serde_json::Value,
+    requested_id: Option<u32>,
+) -> Result<(Vec<u32>, Region)> {
+    let packages = pics_packages(doc)?;
+    if packages.len() != 1 {
+        bail!("Steam returned incomplete or ambiguous PICS package data");
+    }
+    let (dictionary_id, package) = packages[0];
+    let dictionary_id = dictionary_id
+        .parse::<u32>()
+        .context("Steam returned an invalid package dictionary id")?;
+    let package_id = package
+        .get("ID")
+        .and_then(|value| value.as_u64())
+        .and_then(|id| u32::try_from(id).ok())
+        .context("Steam returned no package id")?;
+    if dictionary_id != package_id || requested_id.is_some_and(|requested| requested != package_id)
+    {
+        bail!("Steam returned a mismatched package id");
+    }
+    if package
+        .get("MissingToken")
+        .and_then(|value| value.as_bool())
+        != Some(false)
+    {
+        bail!("Steam package data requires an access token");
+    }
+    let root = package
+        .get("KeyValues")
+        .context("Steam returned no package key values")?;
+    validate_kv_tree(root)?;
+    // A failed binary KeyValues read keeps only a prefix; appitems is the last block Steam serializes,
+    // after extended, so a closed appitems block means the activation fields were read in full.
+    let last = root
+        .get("Children")
+        .and_then(|children| children.as_array())
+        .and_then(|children| children.last());
+    if last
+        .and_then(|last| last.get("Name"))
+        .and_then(|name| name.as_str())
+        != Some("appitems")
+        || !last
+            .and_then(|last| last.get("Value"))
+            .is_some_and(serde_json::Value::is_null)
+    {
+        bail!("Steam returned truncated package key values");
+    }
+    if kv_value(root, "packageid")?.and_then(|value| value.parse::<u32>().ok()) != Some(package_id)
+    {
+        bail!("Steam returned mismatched package key values");
+    }
+    let mut apps = kv_children(root, "appids")?
+        .iter()
+        .map(|child| {
+            child
+                .get("Value")
+                .and_then(|value| value.as_str())
+                .and_then(|value| value.parse::<u32>().ok())
+                .context("Steam returned an invalid app id")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if apps.is_empty() {
+        bail!("Steam package data has no apps");
+    }
+    apps.sort_unstable();
+    apps.dedup();
+    let extended = kv_container(root, "extended")?;
+    if kv_value(extended, "restrictedcountries")?.is_some_and(|value| !value.is_empty())
+        || kv_value(extended, "onlyallowrestrictedcountries")?.is_some_and(|value| value != "0")
+    {
+        bail!("Steam package has unsupported legacy activation country gates");
+    }
+    let region = match (
+        kv_value(extended, "purchaserestrictedcountries")?,
+        kv_value(extended, "allowpurchasefromrestrictedcountries")?,
+    ) {
+        (None, None) => Region::Global,
+        (Some(value), Some(allow)) => {
+            let codes = country_codes(value)?;
+            match allow {
+                "1" => Region::Allowed(codes),
+                "0" => Region::Denied(codes),
+                _ => bail!("Steam purchase restrictions have an invalid allow/deny mode"),
+            }
+        }
+        _ => bail!("Steam purchase restrictions are missing their allow/deny mode"),
+    };
+    Ok((apps, region))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -296,6 +556,10 @@ fn decision(key: &StashedKey, cv: Cv, free_promotion: bool) -> Decision {
         Decision::Block("SteamGifts blocks games in a free promotion")
     } else if cv == Cv::NoValue {
         Decision::Block("SteamGifts reports no contributor value")
+    } else if matches!(key.region, Region::Denied(_)) {
+        Decision::Block("key has an unsupported activation deny-list")
+    } else if matches!(key.region, Region::Allowed(ref codes) if codes.is_empty()) {
+        Decision::Block("key has an empty region allowlist")
     } else if cv == Cv::Unknown {
         Decision::Wait
     } else if key.app_ids.is_empty() {
@@ -306,72 +570,9 @@ fn decision(key: &StashedKey, cv: Cv, free_promotion: bool) -> Decision {
             Region::Global => Decision::Create,
             Region::Allowed(ref countries) if !countries.is_empty() => Decision::Create,
             Region::Allowed(_) => Decision::Block("key has an empty region allowlist"),
+            Region::Denied(_) => Decision::Block("key has an unsupported activation deny-list"),
         }
     }
-}
-
-#[cfg(test)]
-fn creation_form(
-    key: &StashedKey,
-    cv: Cv,
-    free_promotion: bool,
-    token: &str,
-    country_ids: &[(String, String)],
-    now: u64,
-) -> Result<Option<Vec<(&'static str, String)>>> {
-    match decision(key, cv, free_promotion) {
-        Decision::Create => {}
-        Decision::Wait => return Ok(None),
-        Decision::Block(reason) => bail!(reason),
-    }
-    if !matches!(cv, Cv::Full | Cv::Reduced) {
-        bail!("giveaway requires a known contributor value");
-    }
-    let selected = match &key.region {
-        Region::Global => String::new(),
-        Region::Allowed(codes) => {
-            let mut ids = Vec::new();
-            for code in codes {
-                let id = country_ids
-                    .iter()
-                    .find(|(name, _)| name == code)
-                    .map(|(_, id)| id.as_str())
-                    .with_context(|| format!("SteamGifts has no country id for {code}"))?;
-                ids.push(id);
-            }
-            ids.join(" ")
-        }
-        Region::Unknown => unreachable!("decision rejected unknown region"),
-    };
-    let form = vec![
-        ("xsrf_token", token.to_string()),
-        ("next_step", "3".into()),
-        ("game_id", key.app_ids[0].to_string()),
-        ("type", "key".into()),
-        ("copies", COPIES.to_string()),
-        ("key_string", key.key.clone()),
-        ("timezone", "0".into()),
-        ("start_time", format_unix(now + START_DELAY_SECS)),
-        (
-            "end_time",
-            format_unix(now + START_DELAY_SECS + DURATION_SECS),
-        ),
-        (
-            "region_restricted",
-            if key.region == Region::Global {
-                "0".into()
-            } else {
-                "1".into()
-            },
-        ),
-        ("country_item_string", selected),
-        ("group_item_string", String::new()),
-        ("who_can_enter", "everyone".into()),
-        ("whitelist", "0".into()),
-        ("contributor_level", CONTRIBUTOR_LEVEL.to_string()),
-        ("description", String::new()),
-    ];
-    Ok(Some(form))
 }
 
 #[cfg(test)]
@@ -557,7 +758,7 @@ pub fn watch(
     stash: &mut Stash,
     offers: &mut Vec<Offer>,
     dir: &Path,
-    session: Option<&Session>,
+    asf: Option<&Asf>,
     now: u64,
     allow_creation: bool,
 ) -> Result<()> {
@@ -597,13 +798,28 @@ pub fn watch(
             continue;
         }
         key.checked_at = now;
-        if key.region == Region::Unknown
-            && !key.package_ids.is_empty()
-            && let Some(session) = session
-            && let Ok((apps, region)) = inspect_package(session, key.package_ids[0])
-        {
-            key.app_ids = apps;
-            key.region = region;
+        if key.region == Region::Unknown && !key.package_ids.is_empty() {
+            if let Some(asf) = asf {
+                match inspect_package(asf, key.package_ids[0], now) {
+                    Ok((apps, region, evidence)) => {
+                        key.app_ids = apps;
+                        key.region = region;
+                        stash.region_evidence.insert(hash.clone(), evidence);
+                    }
+                    Err(_) => {
+                        key.region = Region::Unknown;
+                        stash.region_evidence.insert(
+                            hash.clone(),
+                            RegionEvidence {
+                                package_id: key.package_ids[0],
+                                source: RegionSource::Pics,
+                                raw_codes: Vec::new(),
+                                read_at: now,
+                            },
+                        );
+                    }
+                }
+            }
         }
         let choice = if !allow_creation {
             Decision::Block(
@@ -672,10 +888,31 @@ pub fn watch(
     Ok(())
 }
 
-fn inspect_package(session: &Session, package_id: u32) -> Result<(Vec<u32>, Region)> {
-    let url = format!("{STEAM_PACKAGE_DETAILS}{package_id}&cc=kr&l=english");
-    let bytes = session.get_bytes(&url)?;
-    parse_package_info(&bytes)
+fn inspect_package(
+    asf: &Asf,
+    package_id: u32,
+    now: u64,
+) -> Result<(Vec<u32>, Region, RegionEvidence)> {
+    let mut response = asf.package_product_info(package_id, false)?;
+    if pics_has_missing_token(&response, package_id) {
+        response = asf.package_product_info(package_id, true)?;
+    }
+    let (apps, region) = parse_pics_package_info(&response, Some(package_id))?;
+    let raw_codes = match &region {
+        Region::Global => Vec::new(),
+        Region::Allowed(codes) | Region::Denied(codes) => codes.clone(),
+        Region::Unknown => unreachable!("parsed package region is known"),
+    };
+    Ok((
+        apps,
+        region,
+        RegionEvidence {
+            package_id,
+            source: RegionSource::Pics,
+            raw_codes,
+            read_at: now,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -699,6 +936,145 @@ mod tests {
             job: None,
             create_attempt: 0,
         }
+    }
+
+    fn asf_for(
+        package_id: u32,
+        token_answer: &'static str,
+    ) -> (Asf, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let missing =
+            String::from_utf8_lossy(include_bytes!("../testdata/pqpsteam-pics-821665.json"))
+                .into_owned();
+        let (base, requests) = crate::fake_http::serve(move |_, target, _| {
+            let body = if target.contains("/Api/ActivationToken/") {
+                token_answer
+            } else if target.contains(&format!("packageIDs={package_id}")) {
+                &missing
+            } else {
+                "{}"
+            };
+            (200, body.into())
+        });
+        (
+            Asf {
+                http: reqwest::blocking::Client::builder()
+                    .no_proxy()
+                    .build()
+                    .unwrap(),
+                base,
+                password: "test".into(),
+                bot: "main".into(),
+            },
+            requests,
+        )
+    }
+
+    #[test]
+    fn a_refused_token_and_unavailable_browser_fallback_leave_the_key_unknown() {
+        let dir = watch_fixture("refused-token");
+        let mut stash = Stash::load(&dir.join(FILE)).unwrap();
+        let mut stashed = key(Region::Unknown);
+        stashed.package_ids = vec![821665];
+        stashed.cv = Cv::Full;
+        stash.keys.insert("hash".into(), stashed);
+        let (asf, requests) = asf_for(
+            821665,
+            include_str!("../testdata/pqpsteam-pics-821665-token-refused.json"),
+        );
+        let mut offers = Vec::new();
+        watch(
+            &mut stash,
+            &mut offers,
+            &dir,
+            Some(&asf),
+            RECHECK_SECS + 1,
+            true,
+        )
+        .unwrap();
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| request.contains("/Api/ActivationToken/main/GetPackageInfo/821665"))
+        );
+        assert_eq!(stash.keys["hash"].region, Region::Unknown);
+        assert_eq!(
+            stash.region_evidence["hash"],
+            RegionEvidence {
+                package_id: 821665,
+                source: RegionSource::Pics,
+                raw_codes: Vec::new(),
+                read_at: RECHECK_SECS + 1,
+            }
+        );
+        assert!(result_jobs(&dir).is_empty());
+        assert!(matches!(
+            stash.keys["hash"].state,
+            StashState::Blocked { .. }
+        ));
+        let public = serde_json::to_string(&offers).unwrap();
+        assert!(!public.contains("Q7RZK-4M2PX-9WBTD"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_captured_pics_read_persists_source_package_codes_and_time() {
+        let dir = watch_fixture("pics-evidence");
+        let mut stash = Stash::load(&dir.join(FILE)).unwrap();
+        let mut stashed = key(Region::Unknown);
+        stashed.package_ids = vec![275453];
+        stash.keys.insert("hash".into(), stashed);
+        let body = String::from_utf8_lossy(include_bytes!("../testdata/pqpsteam-pics-275453.json"))
+            .into_owned();
+        let (base, _) = crate::fake_http::serve(move |_, _, _| (200, body.clone()));
+        let asf = Asf {
+            http: reqwest::blocking::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap(),
+            base,
+            password: "test".into(),
+            bot: "main".into(),
+        };
+        let mut offers = Vec::new();
+        let now = RECHECK_SECS + 1;
+        watch(&mut stash, &mut offers, &dir, Some(&asf), now, false).unwrap();
+        assert_eq!(
+            stash.keys["hash"].region,
+            Region::Allowed(vec![
+                "KR".into(),
+                "TH".into(),
+                "MY".into(),
+                "ID".into(),
+                "HK".into(),
+                "TW".into(),
+                "SG".into()
+            ])
+        );
+        assert_eq!(
+            stash.region_evidence["hash"],
+            RegionEvidence {
+                package_id: 275453,
+                source: RegionSource::Pics,
+                raw_codes: vec![
+                    "KR".into(),
+                    "TH".into(),
+                    "MY".into(),
+                    "ID".into(),
+                    "HK".into(),
+                    "TW".into(),
+                    "SG".into()
+                ],
+                read_at: now,
+            }
+        );
+        let loaded = Stash::load(&dir.join(FILE)).unwrap();
+        assert_eq!(
+            loaded.region_evidence["hash"],
+            stash.region_evidence["hash"]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -819,48 +1195,21 @@ mod tests {
                 Decision::Block("key region is unknown"),
             ),
             (Cv::Unknown, false, Region::Global, Decision::Wait),
+            (
+                Cv::Unknown,
+                false,
+                Region::Denied(vec!["KR".into()]),
+                Decision::Block("key has an unsupported activation deny-list"),
+            ),
+            (
+                Cv::Unknown,
+                false,
+                Region::Allowed(vec![]),
+                Decision::Block("key has an empty region allowlist"),
+            ),
         ] {
             assert_eq!(decision(&key(region), cv, free), expected);
         }
-    }
-
-    #[test]
-    fn restricted_creation_sends_only_allowed_countries_and_safe_defaults() {
-        let ids = vec![("KR".into(), "41".into()), ("JP".into(), "82".into())];
-        let form = creation_form(
-            &key(Region::Allowed(vec!["KR".into(), "JP".into()])),
-            Cv::Full,
-            false,
-            "token",
-            &ids,
-            0,
-        )
-        .unwrap()
-        .unwrap();
-        let get = |name| {
-            form.iter()
-                .find(|(k, _)| *k == name)
-                .map(|(_, v)| v.as_str())
-        };
-        assert_eq!(get("region_restricted"), Some("1"));
-        assert_eq!(get("country_item_string"), Some("41 82"));
-        assert_eq!(get("type"), Some("key"));
-        assert_eq!(get("copies"), Some("1"));
-        assert_eq!(get("contributor_level"), Some("0"));
-        assert_eq!(get("who_can_enter"), Some("everyone"));
-        assert!(creation_form(&key(Region::Unknown), Cv::Full, false, "token", &ids, 0).is_err());
-        assert!(creation_form(&key(Region::Global), Cv::NoValue, false, "token", &ids, 0).is_err());
-        assert!(
-            creation_form(
-                &key(Region::Allowed(vec!["ZZ".into()])),
-                Cv::Full,
-                false,
-                "token",
-                &ids,
-                0
-            )
-            .is_err()
-        );
     }
 
     #[test]
@@ -953,6 +1302,393 @@ mod tests {
         assert!(parse_package_info(br#"{"113572":{"success":false}}"#).is_err());
     }
 
+    // ASF FreePackages captures from 2026-12-05T16:10:48Z; token refusal from 16:19:00Z.
+    #[test]
+    fn captured_pics_owned_allowlist_resolves_its_exact_countries_and_apps() {
+        let (apps, region) =
+            parse_package_info(include_bytes!("../testdata/pqpsteam-pics-275453.json")).unwrap();
+        assert_eq!(apps, [440900, 931180]);
+        assert_eq!(
+            region,
+            Region::Allowed(vec![
+                "KR".into(),
+                "TH".into(),
+                "MY".into(),
+                "ID".into(),
+                "HK".into(),
+                "TW".into(),
+                "SG".into()
+            ])
+        );
+    }
+
+    #[test]
+    fn captured_pics_unrestricted_cd_key_resolves_global() {
+        let (apps, region) =
+            parse_package_info(include_bytes!("../testdata/pqpsteam-pics-19077.json")).unwrap();
+        assert_eq!(
+            apps,
+            [18500, 18507, 18508, 18509, 18520, 18521, 18522, 18523]
+        );
+        assert_eq!(region, Region::Global);
+    }
+
+    fn pics_capture(package_id: u32) -> serde_json::Value {
+        match package_id {
+            19077 => serde_json::from_slice(include_bytes!("../testdata/pqpsteam-pics-19077.json")),
+            275453 => {
+                serde_json::from_slice(include_bytes!("../testdata/pqpsteam-pics-275453.json"))
+            }
+            821665 => {
+                serde_json::from_slice(include_bytes!("../testdata/pqpsteam-pics-821665.json"))
+            }
+            _ => unreachable!(),
+        }
+        .unwrap()
+    }
+
+    fn pics_extended_mut(doc: &mut serde_json::Value, package_id: u32) -> &mut serde_json::Value {
+        doc["Result"][0]["Packages"][package_id.to_string()]["KeyValues"]["Children"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|child| child["Name"] == "extended")
+            .unwrap()
+    }
+
+    fn pics_field_mut<'a>(
+        extended: &'a mut serde_json::Value,
+        name: &str,
+    ) -> &'a mut serde_json::Value {
+        extended["Children"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|child| child["Name"] == name)
+            .unwrap()
+    }
+
+    fn asf_body(body: String) -> Asf {
+        let (base, _) = crate::fake_http::serve(move |_, _, _| (200, body.clone()));
+        Asf {
+            http: reqwest::blocking::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap(),
+            base,
+            password: "test".into(),
+            bot: "main".into(),
+        }
+    }
+
+    #[test]
+    fn pics_absent_or_malformed_extended_metadata_is_unknown() {
+        let cases = [
+            ("extended", serde_json::json!(null)),
+            ("extended.Children", serde_json::json!(null)),
+            ("extended.Children", serde_json::json!([null])),
+            (
+                "extended.Children[0].Children",
+                serde_json::json!([{"Name":"unrelated","Value":null,"Children":null}]),
+            ),
+            (
+                "extended.Children[0].Name",
+                serde_json::json!([{"Name":null,"Value":null,"Children":[]}]),
+            ),
+        ];
+        for (field, replacement) in cases {
+            let mut response = pics_capture(19077);
+            let children = &mut response["Result"][0]["Packages"]["19077"]["KeyValues"]["Children"]
+                .as_array_mut()
+                .unwrap();
+            match field {
+                "extended" => children.retain(|child| child["Name"] != "extended"),
+                "extended.Children" => {
+                    pics_extended_mut(&mut response, 19077)["Children"] = replacement
+                }
+                "extended.Children[0].Children" | "extended.Children[0].Name" => {
+                    pics_extended_mut(&mut response, 19077)["Children"] = replacement
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                parse_package_info(&serde_json::to_vec(&response).unwrap()).is_err(),
+                "accepted malformed {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn pics_present_activation_fields_require_strings_and_known_country_codes() {
+        let cases = [
+            ("purchaserestrictedcountries.Value", serde_json::json!(null)),
+            (
+                "purchaserestrictedcountries.Value",
+                serde_json::json!(["KR"]),
+            ),
+            (
+                "purchaserestrictedcountries.Value",
+                serde_json::json!("KR,TH"),
+            ),
+            ("purchaserestrictedcountries.Value", serde_json::json!("kr")),
+            ("purchaserestrictedcountries.Value", serde_json::json!("ZZ")),
+            (
+                "purchaserestrictedcountries.Children",
+                serde_json::json!(null),
+            ),
+            (
+                "allowpurchasefromrestrictedcountries.Value",
+                serde_json::json!(null),
+            ),
+            (
+                "allowpurchasefromrestrictedcountries.Value",
+                serde_json::json!(1),
+            ),
+            (
+                "allowpurchasefromrestrictedcountries.Value",
+                serde_json::json!("2"),
+            ),
+            (
+                "allowpurchasefromrestrictedcountries.Children",
+                serde_json::json!(null),
+            ),
+        ];
+        for (field, replacement) in cases {
+            let mut response = pics_capture(275453);
+            let extended = pics_extended_mut(&mut response, 275453);
+            let (name, attribute) = field.split_once('.').unwrap();
+            pics_field_mut(extended, name)[attribute] = replacement.clone();
+            assert!(
+                parse_package_info(&serde_json::to_vec(&response).unwrap()).is_err(),
+                "accepted malformed {field}={replacement}"
+            );
+        }
+        let mut response = pics_capture(275453);
+        let extended = pics_extended_mut(&mut response, 275453);
+        extended["Children"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|child| child["Name"] != "allowpurchasefromrestrictedcountries");
+        assert!(
+            parse_package_info(&serde_json::to_vec(&response).unwrap()).is_err(),
+            "accepted purchase countries without an allow/deny mode"
+        );
+
+        let mut response = pics_capture(275453);
+        let extended = pics_extended_mut(&mut response, 275453);
+        extended["Children"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|child| child["Name"] != "purchaserestrictedcountries");
+        assert!(
+            parse_package_info(&serde_json::to_vec(&response).unwrap()).is_err(),
+            "accepted an allow/deny mode without purchase countries"
+        );
+    }
+
+    #[test]
+    fn pics_rejects_duplicate_activation_fields_instead_of_choosing_one() {
+        let mut response = pics_capture(275453);
+        let extended = pics_extended_mut(&mut response, 275453);
+        let mut duplicate = pics_field_mut(extended, "purchaserestrictedcountries").clone();
+        duplicate["Value"] = serde_json::json!("US");
+        extended["Children"].as_array_mut().unwrap().push(duplicate);
+        assert!(parse_package_info(&serde_json::to_vec(&response).unwrap()).is_err());
+    }
+
+    #[test]
+    fn pics_invalid_app_ids_and_incomplete_result_metadata_are_unknown() {
+        let mut response = pics_capture(275453);
+        response["Result"][0]["Packages"]["275453"]["KeyValues"]["Children"][5]["Children"][0]["Value"] =
+            serde_json::json!("not-an-app-id");
+        assert!(parse_package_info(&serde_json::to_vec(&response).unwrap()).is_err());
+
+        for field in ["ResponsePending", "UnknownPackages"] {
+            let mut response = pics_capture(275453);
+            response["Result"][0][field] = serde_json::json!(null);
+            assert!(
+                parse_package_info(&serde_json::to_vec(&response).unwrap()).is_err(),
+                "accepted missing {field}"
+            );
+        }
+        let mut response = pics_capture(275453);
+        response["Result"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"ResponsePending":false,"UnknownPackages":[],"Packages":{}}));
+        assert!(parse_package_info(&serde_json::to_vec(&response).unwrap()).is_err());
+    }
+
+    #[test]
+    fn pics_package_identity_must_match_the_requested_package() {
+        for field in ["ID", "Packages", "ID+Packages"] {
+            let mut response = pics_capture(275453);
+            if field.contains("ID") {
+                response["Result"][0]["Packages"]["275453"]["ID"] = serde_json::json!(19077);
+            }
+            if field.contains("Packages") {
+                let packages = &mut response["Result"][0]["Packages"];
+                let package = packages.as_object_mut().unwrap().remove("275453").unwrap();
+                packages["19077"] = package;
+            }
+            let asf = asf_body(serde_json::to_string(&response).unwrap());
+            assert!(
+                inspect_package(&asf, 275453, 7).is_err(),
+                "accepted mismatched {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn pics_scalar_extended_or_truncated_key_values_are_unknown() {
+        let mut response = pics_capture(19077);
+        pics_extended_mut(&mut response, 19077)["Value"] = serde_json::json!("0");
+        assert!(
+            parse_package_info(&serde_json::to_vec(&response).unwrap()).is_err(),
+            "accepted a scalar extended node as an unrestricted package"
+        );
+
+        let mut response = pics_capture(19077);
+        response["Result"][0]["Packages"]["19077"]["KeyValues"]["Children"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap()["Value"] = serde_json::json!("0");
+        assert!(
+            parse_package_info(&serde_json::to_vec(&response).unwrap()).is_err(),
+            "accepted a scalar appitems node as the end of the package"
+        );
+
+        for dropped in [&["appitems"][..], &["depotids", "appitems"][..]] {
+            let mut response = pics_capture(19077);
+            response["Result"][0]["Packages"]["19077"]["KeyValues"]["Children"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|child| !dropped.contains(&child["Name"].as_str().unwrap()));
+            assert!(
+                parse_package_info(&serde_json::to_vec(&response).unwrap()).is_err(),
+                "accepted key values truncated before {dropped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_complete_capture_for_another_package_is_not_evidence() {
+        let asf = asf_body(serde_json::to_string(&pics_capture(19077)).unwrap());
+        assert!(inspect_package(&asf, 275453, 7).is_err());
+    }
+
+    #[test]
+    fn a_missing_token_for_another_package_does_not_request_its_token() {
+        let mut response = pics_capture(821665);
+        response["Result"][0]["Packages"]["821665"]["ID"] = serde_json::json!(19077);
+        let (base, requests) = crate::fake_http::serve(move |_, _, _| {
+            (200, serde_json::to_string(&response).unwrap())
+        });
+        let asf = Asf {
+            http: reqwest::blocking::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap(),
+            base,
+            password: "test".into(),
+            bot: "main".into(),
+        };
+        assert!(inspect_package(&asf, 821665, 7).is_err());
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].contains("/Api/ActivationToken/"));
+    }
+
+    #[test]
+    fn captured_pics_missing_token_is_unknown_instead_of_an_empty_global_package() {
+        assert!(
+            parse_package_info(include_bytes!("../testdata/pqpsteam-pics-821665.json")).is_err()
+        );
+        assert!(
+            parse_package_info(include_bytes!(
+                "../testdata/pqpsteam-pics-821665-token-refused.json"
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_pics_deny_list_is_recorded_and_blocks_creation() {
+        let mut response: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../testdata/pqpsteam-pics-275453.json"))
+                .unwrap();
+        let extended = &mut response["Result"][0]["Packages"]["275453"]["KeyValues"]["Children"]
+            .as_array_mut()
+            .unwrap()[4]["Children"];
+        extended.as_array_mut().unwrap()[1]["Value"] = serde_json::json!("0");
+        let (_, region) = parse_package_info(&serde_json::to_vec(&response).unwrap()).unwrap();
+        assert_eq!(
+            region,
+            Region::Denied(vec![
+                "KR".into(),
+                "TH".into(),
+                "MY".into(),
+                "ID".into(),
+                "HK".into(),
+                "TW".into(),
+                "SG".into()
+            ])
+        );
+        assert!(matches!(
+            decision(&key(region), Cv::Full, false),
+            Decision::Block(_)
+        ));
+
+        let mut response = pics_capture(275453);
+        let extended = pics_extended_mut(&mut response, 275453);
+        pics_field_mut(extended, "allowpurchasefromrestrictedcountries")["Value"] =
+            serde_json::json!("0");
+        pics_field_mut(extended, "purchaserestrictedcountries")["Value"] = serde_json::json!("");
+        let (_, region) = parse_package_info(&serde_json::to_vec(&response).unwrap()).unwrap();
+        assert_eq!(region, Region::Denied(Vec::new()));
+        assert!(matches!(
+            decision(&key(region), Cv::Full, false),
+            Decision::Block(_)
+        ));
+    }
+
+    #[test]
+    fn run_only_restrictions_do_not_change_activation() {
+        let mut response: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../testdata/pqpsteam-pics-19077.json")).unwrap();
+        response["Result"][0]["Packages"]["19077"]["KeyValues"]["Children"]
+            .as_array_mut()
+            .unwrap()[4]["Children"] = serde_json::json!([
+            {"Name":"onlyallowrunincountries","Value":"KR JP","Children":[]},
+            {"Name":"prohibitrunincountries","Value":"US","Children":[]}
+        ]);
+        let (_, region) = parse_package_info(&serde_json::to_vec(&response).unwrap()).unwrap();
+        assert_eq!(region, Region::Global);
+    }
+
+    #[test]
+    fn legacy_activation_country_gates_fail_closed() {
+        for (name, value) in [
+            ("restrictedcountries", "KR"),
+            ("onlyallowrestrictedcountries", "1"),
+        ] {
+            let mut response: serde_json::Value =
+                serde_json::from_slice(include_bytes!("../testdata/pqpsteam-pics-19077.json"))
+                    .unwrap();
+            let extended = &mut response["Result"][0]["Packages"]["19077"]["KeyValues"]["Children"]
+                .as_array_mut()
+                .unwrap()[4];
+            extended["Children"] = serde_json::json!([
+                {"Name":name,"Value":value,"Children":[]}
+            ]);
+            assert!(
+                parse_package_info(&serde_json::to_vec(&response).unwrap()).is_err(),
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn unsupported_pics_country_blocklist_is_rejected_instead_of_made_global() {
         let mut pics = vec![1, b'e', b'x', b't', b'e', b'n', b'd', b'e', b'd', 0, 1];
@@ -972,44 +1708,18 @@ mod tests {
 
     #[test]
     fn region_allowlists_never_become_global_and_empty_allowlists_fail_closed() {
-        let restricted = key(Region::Allowed(vec!["KR".into(), "JP".into()]));
-        let form = creation_form(
-            &restricted,
-            Cv::Full,
-            false,
-            "token",
-            &[("KR".into(), "41".into()), ("JP".into(), "82".into())],
-            0,
-        )
-        .unwrap()
-        .unwrap();
         assert_eq!(
-            form.iter()
-                .find(|(name, _)| *name == "region_restricted")
-                .map(|(_, value)| value.as_str()),
-            Some("1")
-        );
-        assert_eq!(
-            form.iter()
-                .find(|(name, _)| *name == "country_item_string")
-                .map(|(_, value)| value.as_str()),
-            Some("41 82")
+            decision(
+                &key(Region::Allowed(vec!["KR".into(), "JP".into()])),
+                Cv::Full,
+                false,
+            ),
+            Decision::Create
         );
         assert!(matches!(
             decision(&key(Region::Allowed(vec![])), Cv::Full, false),
             Decision::Block(_)
         ));
-        assert!(
-            creation_form(
-                &key(Region::Allowed(vec![])),
-                Cv::Full,
-                false,
-                "token",
-                &[],
-                0
-            )
-            .is_err()
-        );
     }
 
     fn watch_fixture(name: &str) -> PathBuf {
@@ -1026,6 +1736,90 @@ mod tests {
             .into_iter()
             .map(|job| serde_json::to_value(job).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn every_legacy_region_without_evidence_is_unknown_and_reinspected() {
+        for (name, region) in [
+            ("global", Region::Global),
+            ("allowed", Region::Allowed(vec!["US".into()])),
+            ("denied", Region::Denied(vec!["US".into()])),
+        ] {
+            for raw_map in [false, true] {
+                let dir = watch_fixture(&format!("legacy-{name}-{raw_map}"));
+                let mut stash = Stash::load(&dir.join(FILE)).unwrap();
+                let mut stashed = key(region.clone());
+                stashed.package_ids = vec![275453];
+                stash.keys.insert("hash".into(), stashed);
+                stash.save().unwrap();
+                if raw_map {
+                    std::fs::write(dir.join(FILE), serde_json::to_string(&stash.keys).unwrap())
+                        .unwrap();
+                }
+                let mut loaded = Stash::load(&dir.join(FILE)).unwrap();
+                assert_eq!(loaded.keys["hash"].region, Region::Unknown, "{name}");
+                let asf = asf_body(include_str!("../testdata/pqpsteam-pics-275453.json").into());
+                let mut offers = Vec::new();
+                watch(
+                    &mut loaded,
+                    &mut offers,
+                    &dir,
+                    Some(&asf),
+                    RECHECK_SECS + 1,
+                    false,
+                )
+                .unwrap();
+                assert_eq!(
+                    loaded.keys["hash"].region,
+                    Region::Allowed(vec![
+                        "KR".into(),
+                        "TH".into(),
+                        "MY".into(),
+                        "ID".into(),
+                        "HK".into(),
+                        "TW".into(),
+                        "SG".into()
+                    ]),
+                    "{name}"
+                );
+                assert_eq!(loaded.region_evidence["hash"].package_id, 275453);
+                assert!(result_jobs(&dir).is_empty());
+                let reloaded = Stash::load(&dir.join(FILE)).unwrap();
+                assert_eq!(reloaded.keys["hash"].region, loaded.keys["hash"].region);
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn every_evidenced_region_survives_reload() {
+        for (name, region) in [
+            ("global", Region::Global),
+            ("allowed", Region::Allowed(vec!["KR".into()])),
+            ("denied", Region::Denied(vec!["KR".into()])),
+        ] {
+            let dir = watch_fixture(&format!("evidenced-{name}"));
+            let mut stash = Stash::load(&dir.join(FILE)).unwrap();
+            stash.keys.insert("hash".into(), key(region.clone()));
+            stash.region_evidence.insert(
+                "hash".into(),
+                RegionEvidence {
+                    package_id: 113572,
+                    source: RegionSource::Pics,
+                    raw_codes: match &region {
+                        Region::Global => Vec::new(),
+                        Region::Allowed(codes) | Region::Denied(codes) => codes.clone(),
+                        Region::Unknown => unreachable!(),
+                    },
+                    read_at: 7,
+                },
+            );
+            stash.save().unwrap();
+            let loaded = Stash::load(&dir.join(FILE)).unwrap();
+            assert_eq!(loaded.keys["hash"].region, region, "{name}");
+            assert_eq!(loaded.region_evidence["hash"].read_at, 7);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
@@ -1131,8 +1925,8 @@ mod tests {
         }
         let saved: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.join(FILE)).unwrap()).unwrap();
-        assert_eq!(saved["hash"]["state"], "creating");
-        assert_eq!(saved["hash"]["job"], "reconcile");
+        assert_eq!(saved["keys"]["hash"]["state"], "creating");
+        assert_eq!(saved["keys"]["hash"]["job"], "reconcile");
         let jobs = result_jobs(&dir);
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0]["action"], "reconcile");
