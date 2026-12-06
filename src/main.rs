@@ -18,6 +18,7 @@ mod groups;
 mod key_stash;
 mod net;
 mod notify;
+mod owner_keys;
 mod settings;
 mod sites;
 mod steamgifts;
@@ -1432,6 +1433,8 @@ const REVEALED_KEYS_FILE: &str = "revealed-keys.json";
 #[derive(Serialize, Deserialize, Clone)]
 struct KeptKey {
     key: String,
+    #[serde(default)]
+    owner_kind: Option<owner_keys::Kind>,
     source: String,
     title: String,
     url: String,
@@ -1444,6 +1447,7 @@ impl KeptKey {
     fn of(offer: &Offer, key: &str) -> Self {
         Self {
             key: key.into(),
+            owner_kind: None,
             source: offer.source.clone(),
             title: offer.title.clone(),
             url: offer.url.clone(),
@@ -1452,8 +1456,7 @@ impl KeptKey {
     }
 }
 
-/// Full keys revealed for redemption, by offer id, kept owner-only outside the state the tab reads
-/// until Steam takes them.
+/// Full keys revealed for redemption, by offer id. Only the dedicated owner-key view exposes them.
 struct KeyVault {
     path: PathBuf,
     keys: BTreeMap<String, KeptKey>,
@@ -1472,12 +1475,75 @@ impl KeyVault {
         Ok(())
     }
 
-    fn refuse(&mut self, id: &str) -> Result<()> {
+    fn keep_owned(&mut self, id: &str) -> Result<()> {
         if let Some(kept) = self.keys.get_mut(id) {
             kept.refused = true;
+            kept.owner_kind = Some(owner_keys::Kind::SteamAlreadyOwned);
             self.save()?;
         }
         Ok(())
+    }
+
+    fn refuse(&mut self, id: &str) -> Result<()> {
+        if let Some(kept) = self.keys.get_mut(id) {
+            kept.refused = true;
+            if kept.owner_kind.is_none() {
+                kept.owner_kind = Some(owner_keys::Kind::SteamManual);
+            }
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn owner_used_hashes(&self, ids: &BTreeSet<String>) -> BTreeSet<String> {
+        self.keys
+            .iter()
+            .filter(|(id, kept)| {
+                ids.contains(*id) || ids.contains(&format!("key-stash:{}", key_id(&kept.key)))
+            })
+            .map(|(_, kept)| key_id(&kept.key))
+            .collect()
+    }
+
+    pub(crate) fn has_hash(&self, hash: &str) -> bool {
+        self.keys.values().any(|kept| key_id(&kept.key) == hash)
+    }
+
+    pub(crate) fn apply_owner_used(&mut self, hashes: &BTreeSet<String>) -> Result<()> {
+        let mut changed = false;
+        for (id, kept) in std::mem::take(&mut self.keys) {
+            if hashes.contains(&key_id(&kept.key)) {
+                changed = true;
+            } else {
+                self.keys.insert(id, kept);
+            }
+        }
+        if changed {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn owner_keys(&self) -> Vec<owner_keys::OwnerKey> {
+        self.keys
+            .iter()
+            .filter(|(_, kept)| kept.refused)
+            .map(|(id, kept)| owner_keys::OwnerKey {
+                id: id.clone(),
+                key: kept.key.clone(),
+                title: kept.title.clone(),
+                site: kept.source.clone(),
+                source_url: kept.url.clone(),
+                kind: kept.owner_kind.unwrap_or(owner_keys::Kind::SteamManual),
+                stashed_at: 0,
+                giveaway: owner_keys::Giveaway {
+                    state: owner_keys::GiveawayState::Unsupported,
+                    reason: None,
+                    url: None,
+                    manual_allowed: false,
+                },
+            })
+            .collect()
     }
 
     fn load(path: &Path) -> Result<Self> {
@@ -1709,7 +1775,11 @@ fn settle_kept_keys(
             vault.refuse(&id)?;
             format!("{detail}\n{}", kept_key_note())
         } else {
-            vault.forget(&id)?;
+            if status == Status::Owned {
+                vault.keep_owned(&id)?;
+            } else {
+                vault.forget(&id)?;
+            }
             detail
         };
         let owner = vault_offer(&id);
@@ -1828,7 +1898,11 @@ fn settle_fanatical(
                     vault.refuse(&id)?;
                     format!("{detail}\n{}", kept_key_note())
                 } else {
-                    vault.forget(&id)?;
+                    if status == Status::Owned {
+                        vault.keep_owned(&id)?;
+                    } else {
+                        vault.forget(&id)?;
+                    }
                     detail
                 };
                 (status, detail, vec![mask(&key)])
@@ -1965,7 +2039,11 @@ fn settle_alienware(
                 vault.refuse(&id)?;
                 format!("{}\n{}", redeemed.details.join("\n"), kept_key_note())
             } else {
-                vault.forget(&id)?;
+                if st == Status::Owned {
+                    vault.keep_owned(&id)?;
+                } else {
+                    vault.forget(&id)?;
+                }
                 redeemed.details.join("\n")
             };
             (st, det)
@@ -2538,11 +2616,6 @@ fn fanatical_unordered(
     }
 }
 
-/// Whether SteamGifts key jobs may exist: pqpsteam, Steam keys and owned-key creation all on.
-fn creates_owned_key_giveaways(settings: &settings::Settings) -> bool {
-    settings.enabled && settings.stores.steam_keys && settings.create_owned_key_giveaways
-}
-
 /// A giveaway from a runner site's own list, under `title`.
 fn listed(g: giveaways::Giveaway, title: String) -> Found {
     let (url, claim_url, licenses) = match (g.license_appid, g.appid) {
@@ -2911,6 +2984,7 @@ struct Args {
     steamgifts_stdin: bool,
     steam_groups: PathBuf,
     settings: PathBuf,
+    owner_keys_dir: PathBuf,
     command: Command,
 }
 
@@ -2947,6 +3021,7 @@ where
         steamgifts_stdin: false,
         steam_groups: PathBuf::from("/var/lib/taskbot/steam-groups.json"),
         settings: PathBuf::from(settings::PATH),
+        owner_keys_dir: PathBuf::from("/var/lib/pqpsteam-owner-keys"),
         command: Command::Hunt,
     };
     let mut it = iter.into_iter().map(Into::into);
@@ -2990,6 +3065,9 @@ where
                 args.steam_groups = it.next().context("--steam-groups needs a path")?.into()
             }
             "--settings" => args.settings = it.next().context("--settings needs a path")?.into(),
+            "--owner-keys-dir" => {
+                args.owner_keys_dir = it.next().context("--owner-keys-dir needs a path")?.into()
+            }
             "aliexpress-daily" => args.command = Command::AliExpressDaily,
             "epic-login" => args.command = Command::EpicLogin,
             "epic-claim" => {
@@ -3058,12 +3136,111 @@ fn run_aliexpress_daily(args: Args) -> Result<()> {
     Ok(())
 }
 
+fn publish_owner_keys(
+    dir: &Path,
+    stash: &key_stash::Stash,
+    vault: &KeyVault,
+    steamgifts_vault: &steamgifts::Vault,
+    offers: &[Offer],
+    ledger: &owner_keys::Ledger,
+) -> Result<()> {
+    let mut items = stash.owner_keys();
+    items.extend(vault.owner_keys());
+    items.extend(steamgifts_vault.owner_keys(offers));
+    let mut seen = BTreeSet::new();
+    items.retain(|item| {
+        let hash = key_id(&item.key);
+        !ledger.used_hashes.contains(&hash) && seen.insert(hash)
+    });
+    items.sort_by(|a, b| {
+        b.stashed_at
+            .cmp(&a.stashed_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    owner_keys::publish(dir, items, ledger.states())
+}
+
+/// Applies the owner's requests from avr. avr writes each request as its own file and removes it
+/// only after the published view reports it done; this side only reads those files and keeps its
+/// own ledger, so neither side ever rewrites the other's file.
+fn apply_owner_key_commands(state_dir: &Path, owner_dir: &Path, state_path: &Path) -> Result<()> {
+    use owner_keys::{CommandKind, CommandState};
+    let commands = owner_keys::read_commands(owner_dir)?;
+    let mut ledger = owner_keys::Ledger::load(owner_dir)?;
+    let mut stash = key_stash::Stash::load(&state_dir.join(key_stash::FILE))?;
+    let mut vault = KeyVault::load(&state_dir.join(REVEALED_KEYS_FILE))?;
+    let mut steamgifts_vault = steamgifts::Vault::load(&state_dir.join(steamgifts::KEYS_FILE))?;
+    let live: BTreeSet<String> = commands.iter().map(|command| command.id.clone()).collect();
+    ledger.commands.retain(|id, _| live.contains(id));
+    for command in commands {
+        if ledger.commands.contains_key(&command.id) {
+            continue;
+        }
+        let hashes = match command.kind {
+            CommandKind::Used => {
+                let mut hashes = stash.keys_ids_for_used(&command.ids);
+                hashes.extend(vault.owner_used_hashes(&command.ids));
+                hashes.extend(steamgifts_vault.owner_used_hashes(&command.ids));
+                hashes
+            }
+            CommandKind::Giveaway => BTreeSet::new(),
+        };
+        ledger.used_hashes.extend(hashes.iter().cloned());
+        ledger.commands.insert(
+            command.id,
+            owner_keys::LedgerEntry {
+                kind: command.kind,
+                ids: command.ids,
+                hashes,
+                state: CommandState::Pending,
+            },
+        );
+    }
+    ledger.save(owner_dir)?;
+    let requested: BTreeSet<String> = ledger
+        .commands
+        .values()
+        .filter(|entry| entry.kind == CommandKind::Giveaway && entry.state == CommandState::Pending)
+        .flat_map(|entry| entry.ids.iter().cloned())
+        .collect();
+    stash.request_giveaways(&requested)?;
+    stash.apply_owner_used(&ledger.used_hashes, state_dir)?;
+    vault.apply_owner_used(&ledger.used_hashes)?;
+    steamgifts_vault.apply_owner_used(&ledger.used_hashes)?;
+    for entry in ledger.commands.values_mut() {
+        let settled = match entry.kind {
+            CommandKind::Giveaway => true,
+            CommandKind::Used => entry.hashes.iter().all(|hash| {
+                !stash.has(hash) && !vault.has_hash(hash) && !steamgifts_vault.has_hash(hash)
+            }),
+        };
+        if settled {
+            entry.state = CommandState::Done;
+        }
+    }
+    ledger.save(owner_dir)?;
+    let offers = load_state(state_path)
+        .map(|state| state.offers)
+        .unwrap_or_default();
+    publish_owner_keys(
+        owner_dir,
+        &stash,
+        &vault,
+        &steamgifts_vault,
+        &offers,
+        &ledger,
+    )
+}
+
 fn main() -> Result<()> {
     let args = parse_args()?;
     let state_dir = args
         .state
         .parent()
         .context("--state needs a parent directory")?;
+    if !args.dry_run {
+        apply_owner_key_commands(state_dir, &args.owner_keys_dir, &args.state)?;
+    }
     match &args.command {
         Command::Hunt => {}
         Command::AliExpressDaily => return run_aliexpress_daily(args),
@@ -3106,6 +3283,17 @@ fn main() -> Result<()> {
             };
             if !args.dry_run {
                 save_state(&args.state, &state)?;
+                let stash = key_stash::Stash::load(&state_dir.join(key_stash::FILE))?;
+                let revealed = KeyVault::load(&state_dir.join(REVEALED_KEYS_FILE))?;
+                let ledger = owner_keys::Ledger::load(&args.owner_keys_dir)?;
+                publish_owner_keys(
+                    &args.owner_keys_dir,
+                    &stash,
+                    &revealed,
+                    &vault,
+                    &state.offers,
+                    &ledger,
+                )?;
             }
             println!(
                 "SteamGifts orphan keys: {} comments, {} changed, {} queued, {} attempted{}",
@@ -3152,7 +3340,7 @@ fn main() -> Result<()> {
     }
     let settings = settings::Settings::load(&args.settings);
     // Before any early exit: with a switch off, no job may wait for the runner.
-    if !creates_owned_key_giveaways(&settings) && !args.dry_run {
+    if !settings.stores.steam_keys && !args.dry_run {
         key_stash::withdraw_jobs(state_dir)?;
     }
     if !settings.enabled {
@@ -4279,6 +4467,15 @@ fn main() -> Result<()> {
     state.last_errors = errors;
     if !args.dry_run {
         save_state(&args.state, &state)?;
+        let ledger = owner_keys::Ledger::load(&args.owner_keys_dir)?;
+        publish_owner_keys(
+            &args.owner_keys_dir,
+            &state.stash,
+            &vault,
+            &steamgifts_vault,
+            &state.offers,
+            &ledger,
+        )?;
     }
     Ok(())
 }
@@ -5190,6 +5387,367 @@ mod tests {
                 .contains("Q7RZK-4M2PX-9WBTD")
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn owner_view_contains_all_kept_sources_but_state_contains_no_full_key() {
+        let dir = std::env::temp_dir().join(format!("owner-view-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stash_path = dir.join("stashed-keys.json");
+        let mut state = State::default();
+        state.stash = key_stash::Stash::load(&stash_path).unwrap();
+        let offer = runner_offer(
+            "fanatical:owned",
+            "https://www.fanatical.com/en/game/example",
+            Status::NeedsYou,
+        );
+        state
+            .stash
+            .record(
+                &offer,
+                "ABCDE-FGHIJ-KLMNO",
+                "<main> Status: AlreadyPurchased | Items: [1, Example Game]",
+                100,
+            )
+            .unwrap();
+        let mut vault = KeyVault::load(&dir.join(REVEALED_KEYS_FILE)).unwrap();
+        let mut kept = KeptKey::of(&offer, "PQRST-UVWXY-ZABCD");
+        kept.owner_kind = Some(owner_keys::Kind::SteamAlreadyOwned);
+        kept.refused = true;
+        vault.keys.insert("fanatical:owned".into(), kept);
+        let mut sg = steamgifts::Vault::load(&dir.join(steamgifts::KEYS_FILE)).unwrap();
+        let mut gog = KeptKey::of(&offer, "VWXYZ-ABCDE-FGHIJ");
+        gog.owner_kind = Some(owner_keys::Kind::Gog);
+        gog.refused = true;
+        sg.keys.insert("steamgifts-orphan:c1:12345678".into(), gog);
+        publish_owner_keys(
+            &dir,
+            &state.stash,
+            &vault,
+            &sg,
+            &state.offers,
+            &owner_keys::Ledger::default(),
+        )
+        .unwrap();
+        let raw = std::fs::read_to_string(dir.join(owner_keys::VIEW_FILE)).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(doc["items"].as_array().unwrap().len(), 3);
+        assert!(raw.contains("steam_already_owned"));
+        assert!(raw.contains("gog"));
+        let public = serde_json::to_string(&state).unwrap();
+        for key in [
+            "ABCDE-FGHIJ-KLMNO",
+            "PQRST-UVWXY-ZABCD",
+            "VWXYZ-ABCDE-FGHIJ",
+        ] {
+            assert!(!public.contains(key));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A request in the shape avr's handler writes: one file per request, never rewritten.
+    fn owner_command(dir: &Path, id: &str, kind: &str, target: &str) {
+        std::fs::write(
+            dir.join(format!("commands/{id}.json")),
+            format!(r#"{{"schema_version":2,"id":"{id}","kind":"{kind}","ids":["{target}"]}}"#),
+        )
+        .unwrap();
+    }
+
+    fn owner_view(dir: &Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(dir.join(owner_keys::VIEW_FILE)).unwrap())
+            .unwrap()
+    }
+
+    #[test]
+    fn owner_giveaway_command_marks_only_the_requested_kept_key() {
+        let dir =
+            std::env::temp_dir().join(format!("owner-giveaway-command-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("commands")).unwrap();
+        let stash_path = dir.join(key_stash::FILE);
+        let offer = runner_offer(
+            "keylol:manual",
+            "https://keylol.com/t9-1-1",
+            Status::NeedsYou,
+        );
+        let mut stash = key_stash::Stash::load(&stash_path).unwrap();
+        assert!(
+            stash
+                .record(
+                    &offer,
+                    "ABCDE-FGHIJ-KLMNO",
+                    "<main> Status: AlreadyPurchased | Items: [113572, Conclusion]",
+                    100
+                )
+                .unwrap()
+        );
+        let mut saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&stash_path).unwrap()).unwrap();
+        let hash = saved["keys"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        saved["keys"][&hash]["region"] = serde_json::json!("Global");
+        saved["keys"][&hash]["cv"] = serde_json::json!("full");
+        saved["keys"][&hash]["app_ids"] = serde_json::json!([440]);
+        saved["region_evidence"][&hash] =
+            serde_json::json!({"package_id":113572,"source":"pics","raw_codes":[],"read_at":1});
+        std::fs::write(&stash_path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        owner_command(&dir, "giveaway-1", "giveaway", &format!("key-stash:{hash}"));
+        apply_owner_key_commands(&dir, &dir, &dir.join("state.json")).unwrap();
+        assert_eq!(owner_view(&dir)["commands"]["giveaway-1"], "done");
+        let loaded = key_stash::Stash::load(&stash_path).unwrap();
+        let listed = loaded.owner_keys();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, format!("key-stash:{hash}"));
+        assert!(listed[0].giveaway.manual_allowed);
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&stash_path).unwrap()).unwrap();
+        assert_eq!(persisted["keys"][&hash]["owner_requested"], true);
+        let view: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join(owner_keys::VIEW_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(view["items"][0]["giveaway"]["state"], "waiting");
+        assert_eq!(view["items"][0]["giveaway"]["manual_allowed"], true);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mark_used_removes_every_vault_copy_and_withdraws_an_inflight_create() {
+        let dir =
+            std::env::temp_dir().join(format!("owner-used-all-copies-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("commands")).unwrap();
+        let offer = runner_offer("keylol:9", "https://keylol.com/t9-1-1", Status::NeedsYou);
+        let key = "ABCDE-FGHIJ-KLMNO";
+        let stash_path = dir.join(key_stash::FILE);
+        let mut stash = key_stash::Stash::load(&stash_path).unwrap();
+        stash
+            .record(
+                &offer,
+                key,
+                "<main> Status: AlreadyPurchased | Items: [113572, Conclusion]",
+                100,
+            )
+            .unwrap();
+        let mut saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&stash_path).unwrap()).unwrap();
+        let hash = saved["keys"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        saved["keys"][&hash]["state"] = serde_json::json!("creating");
+        saved["keys"][&hash]["job"] = serde_json::json!("create");
+        saved["keys"][&hash]["create_attempt"] = serde_json::json!(1);
+        saved["keys"][&hash]["owner_requested"] = serde_json::json!(true);
+        std::fs::write(&stash_path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let mut kept = KeptKey::of(&offer, key);
+        kept.refused = true;
+        kept.owner_kind = Some(owner_keys::Kind::SteamAlreadyOwned);
+        let mut revealed = KeyVault::load(&dir.join(REVEALED_KEYS_FILE)).unwrap();
+        revealed.keys.insert("keylol:9".into(), kept.clone());
+        revealed.save().unwrap();
+        let mut sg = steamgifts::Vault::load(&dir.join(steamgifts::KEYS_FILE)).unwrap();
+        sg.keys.insert("steamgifts-orphan:c1:12345678".into(), kept);
+        std::fs::write(
+            dir.join(steamgifts::KEYS_FILE),
+            serde_json::to_vec(&sg).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join(key_stash::JOBS_FILE), format!(r#"{{"version":2,"jobs":[{{"id":"{hash}","action":"create","attempt":1,"app_id":440,"name":"Conclusion","region":"Global","key":"{key}"}}]}}"#)).unwrap();
+        std::fs::write(dir.join(key_stash::RESULTS_FILE), format!(r#"[{{"id":"{hash}","action":"reconcile","attempt":1,"ok":true,"outcome":"not_created"}}]"#)).unwrap();
+        owner_command(&dir, "used-1", "used", "keylol:9");
+        apply_owner_key_commands(&dir, &dir, &dir.join("state.json")).unwrap();
+        assert_eq!(owner_view(&dir)["commands"]["used-1"], "done");
+        let stash = key_stash::Stash::load(&stash_path).unwrap();
+        assert!(stash.owner_keys().is_empty());
+        assert!(
+            KeyVault::load(&dir.join(REVEALED_KEYS_FILE))
+                .unwrap()
+                .keys
+                .is_empty()
+        );
+        assert!(
+            steamgifts::Vault::load(&dir.join(steamgifts::KEYS_FILE))
+                .unwrap()
+                .keys
+                .is_empty()
+        );
+        let jobs: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(key_stash::JOBS_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(jobs["jobs"], serde_json::json!([]));
+        let view: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join(owner_keys::VIEW_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(view["items"], serde_json::json!([]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mark_used_keeps_the_command_until_an_indeterminate_create_is_reconciled() {
+        let dir = std::env::temp_dir().join(format!("owner-used-reconcile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("commands")).unwrap();
+        let offer = runner_offer("keylol:9", "https://keylol.com/t9-1-1", Status::NeedsYou);
+        let stash_path = dir.join(key_stash::FILE);
+        let mut stash = key_stash::Stash::load(&stash_path).unwrap();
+        stash
+            .record(
+                &offer,
+                "ABCDE-FGHIJ-KLMNO",
+                "<main> Status: AlreadyPurchased | Items: [113572, Conclusion]",
+                100,
+            )
+            .unwrap();
+        let mut saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&stash_path).unwrap()).unwrap();
+        let hash = saved["keys"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        saved["keys"][&hash]["state"] = serde_json::json!("creating");
+        saved["keys"][&hash]["job"] = serde_json::json!("create");
+        saved["keys"][&hash]["create_attempt"] = serde_json::json!(1);
+        std::fs::write(&stash_path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let mut kept = KeptKey::of(&offer, "ABCDE-FGHIJ-KLMNO");
+        kept.refused = true;
+        kept.owner_kind = Some(owner_keys::Kind::SteamAlreadyOwned);
+        let mut revealed = KeyVault::load(&dir.join(REVEALED_KEYS_FILE)).unwrap();
+        revealed.keys.insert("keylol:9".into(), kept);
+        revealed.save().unwrap();
+        owner_command(&dir, "used-1", "used", "keylol:9");
+        apply_owner_key_commands(&dir, &dir, &dir.join("state.json")).unwrap();
+        assert_eq!(
+            key_stash::Stash::load(&stash_path)
+                .unwrap()
+                .owner_keys()
+                .len(),
+            1
+        );
+        let jobs: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(key_stash::JOBS_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(jobs["jobs"][0]["action"], "reconcile");
+        let view = owner_view(&dir);
+        assert_eq!(
+            view["commands"]["used-1"], "pending",
+            "removal is not reported until reconciled"
+        );
+        assert_eq!(
+            view["items"],
+            serde_json::json!([]),
+            "the used key is never listed again"
+        );
+        std::fs::write(dir.join(key_stash::RESULTS_FILE), format!(r#"[{{"id":"{hash}","action":"reconcile","attempt":1,"ok":true,"outcome":"not_created"}}]"#)).unwrap();
+        apply_owner_key_commands(&dir, &dir, &dir.join("state.json")).unwrap();
+        assert!(
+            key_stash::Stash::load(&stash_path)
+                .unwrap()
+                .owner_keys()
+                .is_empty()
+        );
+        assert_eq!(owner_view(&dir)["commands"]["used-1"], "done");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_used_key_that_comes_back_in_another_vault_is_removed_again() {
+        let dir = std::env::temp_dir().join(format!("owner-used-returns-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("commands")).unwrap();
+        let offer = runner_offer("keylol:9", "https://keylol.com/t9-1-1", Status::NeedsYou);
+        let mut kept = KeptKey::of(&offer, "ABCDE-FGHIJ-KLMNO");
+        kept.refused = true;
+        kept.owner_kind = Some(owner_keys::Kind::SteamAlreadyOwned);
+        let mut revealed = KeyVault::load(&dir.join(REVEALED_KEYS_FILE)).unwrap();
+        revealed.keys.insert("keylol:9".into(), kept.clone());
+        revealed.save().unwrap();
+        owner_command(&dir, "used-1", "used", "keylol:9");
+        apply_owner_key_commands(&dir, &dir, &dir.join("state.json")).unwrap();
+        assert!(
+            KeyVault::load(&dir.join(REVEALED_KEYS_FILE))
+                .unwrap()
+                .keys
+                .is_empty()
+        );
+        let mut sg = steamgifts::Vault::load(&dir.join(steamgifts::KEYS_FILE)).unwrap();
+        sg.keys.insert("steamgifts-orphan:c9:abcdef12".into(), kept);
+        std::fs::write(
+            dir.join(steamgifts::KEYS_FILE),
+            serde_json::to_vec(&sg).unwrap(),
+        )
+        .unwrap();
+        apply_owner_key_commands(&dir, &dir, &dir.join("state.json")).unwrap();
+        assert!(
+            steamgifts::Vault::load(&dir.join(steamgifts::KEYS_FILE))
+                .unwrap()
+                .keys
+                .is_empty()
+        );
+        assert_eq!(owner_view(&dir)["items"], serde_json::json!([]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_consumed_giveaway_request_is_not_reapplied_after_reconciliation() {
+        let dir = std::env::temp_dir().join(format!("owner-command-once-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("commands")).unwrap();
+        let stash_path = dir.join(key_stash::FILE);
+        let mut stash = key_stash::Stash::load(&stash_path).unwrap();
+        let offer = runner_offer(
+            "keylol:manual",
+            "https://keylol.com/t9-1-1",
+            Status::NeedsYou,
+        );
+        stash
+            .record(
+                &offer,
+                "ABCDE-FGHIJ-KLMNO",
+                "<main> Status: AlreadyPurchased | Items: [113572, Conclusion]",
+                100,
+            )
+            .unwrap();
+        let mut saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&stash_path).unwrap()).unwrap();
+        let hash = saved["keys"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        owner_command(&dir, "giveaway-1", "giveaway", &format!("key-stash:{hash}"));
+        apply_owner_key_commands(&dir, &dir, &dir.join("state.json")).unwrap();
+        saved["keys"][&hash]["owner_requested"] = serde_json::json!(false);
+        std::fs::write(&stash_path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        apply_owner_key_commands(&dir, &dir, &dir.join("state.json")).unwrap();
+        let loaded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&stash_path).unwrap()).unwrap();
+        assert_eq!(
+            loaded["keys"][&hash]["owner_requested"], false,
+            "a done request is not applied again"
+        );
+        owner_command(&dir, "giveaway-2", "giveaway", &format!("key-stash:{hash}"));
+        apply_owner_key_commands(&dir, &dir, &dir.join("state.json")).unwrap();
+        let loaded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&stash_path).unwrap()).unwrap();
+        assert_eq!(loaded["keys"][&hash]["owner_requested"], true);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

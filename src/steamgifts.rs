@@ -1,3 +1,4 @@
+use super::owner_keys::{Kind, OwnerKey};
 use super::{
     Asf, KeptKey, Offer, STEAM_KEY, State, Status, key_id, mask, redact, redeem_keys, save_state,
 };
@@ -31,11 +32,17 @@ pub(crate) struct Vault {
     #[serde(skip)]
     path: std::path::PathBuf,
     #[serde(default)]
-    keys: BTreeMap<String, KeptKey>,
+    pub(crate) keys: BTreeMap<String, KeptKey>,
     #[serde(default)]
     attempted: BTreeSet<String>,
     #[serde(default)]
     evidence: BTreeMap<String, u64>,
+    #[serde(default)]
+    used_ids: BTreeSet<String>,
+    #[serde(default)]
+    owner_used_hashes: BTreeSet<String>,
+    #[serde(default)]
+    offer_platform: BTreeMap<String, String>,
 }
 
 impl Vault {
@@ -77,6 +84,89 @@ impl Vault {
         std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
         open.open(&tmp)?.write_all(&serde_json::to_vec(self)?)?;
         std::fs::rename(&tmp, &self.path)?;
+        Ok(())
+    }
+
+    pub(crate) fn owner_used_hashes(&self, ids: &BTreeSet<String>) -> BTreeSet<String> {
+        self.keys
+            .iter()
+            .filter(|(id, kept)| {
+                ids.contains(*id) || ids.contains(&format!("key-stash:{}", key_id(&kept.key)))
+            })
+            .map(|(_, kept)| key_id(&kept.key))
+            .collect()
+    }
+
+    pub(crate) fn has_hash(&self, hash: &str) -> bool {
+        self.keys.values().any(|kept| key_id(&kept.key) == hash)
+    }
+
+    /// Removes every kept copy of a used key and remembers every used hash, including keys this
+    /// vault has never held, so no later comment can insert or redeem one.
+    pub(crate) fn apply_owner_used(&mut self, hashes: &BTreeSet<String>) -> Result<()> {
+        let before = self.keys.len();
+        self.keys
+            .retain(|_, kept| !hashes.contains(&key_id(&kept.key)));
+        let mut changed = self.keys.len() != before;
+        for hash in hashes {
+            changed |= self.owner_used_hashes.insert(hash.clone());
+            changed |= self.attempted.insert(hash.clone());
+        }
+        if changed {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn owner_keys(&self, offers: &[Offer]) -> Vec<OwnerKey> {
+        self.keys
+            .iter()
+            .filter(|(_, kept)| kept.refused)
+            .map(|(id, kept)| {
+                let kind = kept.owner_kind.unwrap_or_else(|| {
+                    match self.offer_platform.get(id).map(String::as_str) {
+                        Some("gog") => Kind::Gog,
+                        Some("steam") => Kind::SteamManual,
+                        _ => offers
+                            .iter()
+                            .find(|offer| offer.id == *id)
+                            .and_then(|offer| match offer.status {
+                                Status::NotSteam if offer.detail.starts_with("GOG ") => {
+                                    Some(Kind::Gog)
+                                }
+                                Status::NotSteam => Some(Kind::OtherPlatform),
+                                Status::Failed => Some(Kind::SteamManual),
+                                _ => None,
+                            })
+                            .unwrap_or(Kind::OtherPlatform),
+                    }
+                });
+                OwnerKey {
+                    id: id.clone(),
+                    key: kept.key.clone(),
+                    title: kept.title.clone(),
+                    site: kept.source.clone(),
+                    source_url: kept.url.clone(),
+                    kind,
+                    stashed_at: self.evidence.get(id).copied().unwrap_or_default(),
+                    giveaway: crate::owner_keys::Giveaway {
+                        state: crate::owner_keys::GiveawayState::Unsupported,
+                        reason: None,
+                        url: None,
+                        manual_allowed: false,
+                    },
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn keep_owned(&mut self, id: &str) -> Result<()> {
+        if let Some(kept) = self.keys.get_mut(id) {
+            kept.refused = true;
+            kept.owner_kind = Some(crate::owner_keys::Kind::SteamAlreadyOwned);
+            self.attempted.insert(key_id(&kept.key));
+            self.save()?;
+        }
         Ok(())
     }
 
@@ -1643,6 +1733,11 @@ fn upsert_offer(state: &mut State, offer: Offer) {
     }
 }
 
+/// A kept code the owner marked used, so a comment read again never brings it back.
+fn owner_used(vault: &Vault, id: &str, hash: &str) -> bool {
+    !vault.keys.contains_key(id) && vault.owner_used_hashes.contains(hash)
+}
+
 fn queue_candidate(
     state: &mut State,
     vault: &mut Vault,
@@ -1652,6 +1747,9 @@ fn queue_candidate(
     dry_run: bool,
 ) -> Result<bool> {
     let id = offer_id(&comment.id, &candidate.key);
+    if vault.used_ids.contains(&id) {
+        return Ok(false);
+    }
     let url = format!("https://www.steamgifts.com/go/comment/{}", comment.id);
     let mut offer = state
         .offers
@@ -1672,15 +1770,35 @@ fn queue_candidate(
     offer.title = title(&comment.text);
     offer.keys = vec![mask(&candidate.key)];
     let hash = key_id(&candidate.key);
+    if !dry_run {
+        vault.offer_platform.insert(
+            id.clone(),
+            if candidate.platform == Platform::Steam {
+                "steam".into()
+            } else {
+                match candidate.platform {
+                    Platform::Gog => "gog".into(),
+                    _ => "other".into(),
+                }
+            },
+        );
+    }
     let attempted =
         state.steamgifts_attempted_keys.contains(&hash) || vault.attempted.contains(&hash);
     if candidate.platform != Platform::Steam {
+        if let Some(kept) = vault.keys.get_mut(&id) {
+            kept.owner_kind = Some(if candidate.platform == Platform::Gog {
+                Kind::Gog
+            } else {
+                Kind::OtherPlatform
+            });
+        }
         offer.status = Status::NotSteam;
         offer.detail = format!(
             "{} code needs manual redemption; pqpsteam only redeems Steam keys",
             candidate.platform.label()
         );
-        if !dry_run {
+        if !dry_run && !owner_used(vault, &id, &hash) {
             if !vault.keys.contains_key(&id) {
                 vault
                     .keys
@@ -1694,7 +1812,7 @@ fn queue_candidate(
     if used {
         offer.status = Status::Failed;
         offer.detail = "comment says the key was already used or claimed; not sent to Steam".into();
-        if !dry_run {
+        if !dry_run && !owner_used(vault, &id, &hash) {
             if !vault.keys.contains_key(&id) {
                 vault
                     .keys
@@ -1914,7 +2032,7 @@ fn process_snapshot(
             continue;
         }
         if state.tried_keys.contains(&hash) {
-            vault.forget(&id)?;
+            vault.keep_owned(&id)?;
             if let Some(offer) = state.offers.iter_mut().find(|offer| offer.id == id) {
                 offer.status = Status::Owned;
                 offer.detail = "key was already registered on Steam".into();
@@ -1975,6 +2093,8 @@ fn process_snapshot(
             let detail = redeemed.details.join("\n");
             if status == Status::Failed {
                 vault.refuse(&id)?;
+            } else if status == Status::Owned {
+                vault.keep_owned(&id)?;
             } else {
                 vault.forget(&id)?;
             }
@@ -2645,6 +2765,99 @@ mod tests {
         assert!(state.offers.iter().any(|o| o.status == Status::Failed));
         assert!(state.offers.iter().any(|o| o.status == Status::NotSteam));
         assert!(!state.offers.iter().any(|o| o.id.contains("7HDb3Kl")));
+    }
+
+    #[test]
+    fn a_non_steam_key_is_listed_and_mark_used_keeps_it_gone() {
+        let (snapshot, state_path, vault_path) = paths("owner-gog");
+        write_snapshot(
+            &snapshot,
+            vec![comment("vvs1G79", "GOG key ABCDE-FGHIJ-KLMNO")],
+        );
+        let mut state = State::default();
+        let mut left = 3;
+        let mut limited = false;
+        consume_once(
+            &snapshot,
+            &state_path,
+            &vault_path,
+            &asf("OK").0,
+            &mut state,
+            &mut left,
+            &mut limited,
+        );
+        let mut vault = Vault::load(&vault_path).unwrap();
+        let listed = vault.owner_keys(&state.offers);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].kind, Kind::Gog);
+        assert_eq!(listed[0].key, "ABCDE-FGHIJ-KLMNO");
+        vault
+            .apply_owner_used(&BTreeSet::from([key_id("ABCDE-FGHIJ-KLMNO")]))
+            .unwrap();
+        assert!(vault.owner_keys(&state.offers).is_empty());
+        write_snapshot(
+            &snapshot,
+            vec![comment("vvs1G79", "GOG key ABCDE-FGHIJ-KLMNO")],
+        );
+        consume_once(
+            &snapshot,
+            &state_path,
+            &vault_path,
+            &asf("OK").0,
+            &mut state,
+            &mut left,
+            &mut limited,
+        );
+        assert!(
+            Vault::load(&vault_path)
+                .unwrap()
+                .owner_keys(&state.offers)
+                .is_empty(),
+            "the comment read again must not bring the used code back"
+        );
+    }
+
+    #[test]
+    fn a_key_marked_used_from_another_vault_is_never_kept_or_redeemed_here() {
+        let (snapshot, state_path, vault_path) = paths("owner-used-elsewhere");
+        let mut vault = Vault::load(&vault_path).unwrap();
+        vault
+            .apply_owner_used(&BTreeSet::from([
+                key_id("ABCDE-FGHIJ-KLMNO"),
+                key_id("PQRST-UVWXY-ZABCD"),
+            ]))
+            .unwrap();
+        write_snapshot(
+            &snapshot,
+            vec![
+                comment("vvs1G79", "GOG key ABCDE-FGHIJ-KLMNO"),
+                comment("tzcOEAQ", "PQRST-UVWXY-ZABCD"),
+            ],
+        );
+        let (asf, log) = asf("OK");
+        let mut state = State::default();
+        let mut left = 3;
+        let mut limited = false;
+        consume_once(
+            &snapshot,
+            &state_path,
+            &vault_path,
+            &asf,
+            &mut state,
+            &mut left,
+            &mut limited,
+        );
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "a used Steam key is not redeemed"
+        );
+        assert!(
+            Vault::load(&vault_path)
+                .unwrap()
+                .owner_keys(&state.offers)
+                .is_empty(),
+            "a used code is not kept again"
+        );
     }
 
     #[test]
