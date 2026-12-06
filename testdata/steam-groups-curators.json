@@ -1,0 +1,37 @@
+{
+  "written_at": 604800,
+  "complete": true,
+  "needs": {
+    "gasTasks-1504": [
+      { "kind": "follow_curator", "target": "111" },
+      { "kind": "follow_curator", "target": "666" }
+    ],
+    "gcTasks-941": [
+      { "kind": "follow_curator", "target": "111" },
+      { "kind": "follow_curator", "target": "222" }
+    ],
+    "https://www.keyjoker.com/giveaway/77": [
+      { "kind": "follow_curator", "target": "333" }
+    ]
+  },
+  "autotask": {},
+  "autotask_curators": {
+    "gasTasks-2075": [
+      "https://store.steampowered.com/curator/444/"
+    ]
+  },
+  "actions": [],
+  "followed_curators": ["111", "222", "333", "444", "555", "666"],
+  "curators_inventory_at": 604800,
+  "account": {
+    "wishlist": [],
+    "follow_game": [],
+    "follow_curator": ["111", "222", "333", "444", "555", "666"],
+    "join_group": []
+  },
+  "account_at": 604800,
+  "account_curators_complete": true,
+  "account_removed": {},
+  "steamgifts_inventory_at": 604800,
+  "steamgifts": []
+}
