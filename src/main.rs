@@ -36,7 +36,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(crate) const UA: &str = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36";
 // 10: Givee and GiveAway.su guide pages become licenses; paid unowned DLC giveaways become not_free.
-const CURRENT_SCHEMA_VERSION: u32 = 10;
+const CURRENT_SCHEMA_VERSION: u32 = 11;
 const ROUTE_CACHE_TTL_SECS: u64 = 14 * 86_400;
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -563,7 +563,16 @@ fn status_priority(s: Status) -> u8 {
 fn merge_offer_pair(existing: &mut Offer, mut incoming: Offer) {
     let inc_prio = status_priority(incoming.status);
     let cur_prio = status_priority(existing.status);
-    if inc_prio > cur_prio {
+    // An offer's key decides its outcome: a keyless listing that only waits never replaces it, and
+    // a keyed offer replaces a keyless one that only waits, whichever source came first. Any other
+    // pair goes by rank, so a keyless claim still beats a refused key.
+    let waiting = |s: Status| matches!(s, Status::NeedsYou | Status::Notified | Status::Tracking);
+    let take_incoming = match (!existing.keys.is_empty(), !incoming.keys.is_empty()) {
+        (true, false) if waiting(incoming.status) => false,
+        (false, true) if waiting(existing.status) => true,
+        _ => inc_prio > cur_prio,
+    };
+    if take_incoming {
         if incoming.claim_url.is_none() {
             incoming.claim_url = existing.claim_url.take();
         }
@@ -1789,6 +1798,35 @@ fn claim_held_licenses(
         close_held(state, vault, &id);
     }
     Ok(())
+}
+
+/// Schema v11: a waiting offer whose key the vault keeps as refused is one a keyless re-listing
+/// pulled back from the Failed outcome ASF gave that key (`merge_offer_pair` before v11). It goes
+/// back to Failed with the vault's note. A key still pending or held is not refused and stays. A
+/// paused entry saved for the offer would bring the waiting status back, so it goes too.
+fn settle_waiting_keyed_offers(state: &mut State, vault: &KeyVault) {
+    let refused: Vec<String> = vault
+        .keys
+        .values()
+        .filter(|kept| kept.refused)
+        .map(|kept| mask(&kept.key))
+        .collect();
+    for o in &mut state.offers {
+        let waiting = matches!(
+            o.status,
+            Status::NeedsYou | Status::Notified | Status::Tracking
+        );
+        if !waiting || !o.keys.iter().any(|k| refused.contains(k)) {
+            continue;
+        }
+        state.paused_offers.remove(&o.id);
+        o.status = Status::Failed;
+        o.detail = kept_key_note();
+        println!(
+            "{}: Failed {} (schema v11: its key was refused)",
+            o.id, o.title
+        );
+    }
 }
 
 fn kept_key_note() -> String {
@@ -3633,6 +3671,9 @@ fn main() -> Result<()> {
                 offer.detail = "이미 보유 중 · 키 수령 확인".into();
             }
         }
+    }
+    if state.schema_version < 11 {
+        settle_waiting_keyed_offers(&mut state, &vault);
     }
     let runner_retries_migrated = state.schema_version >= 8
         || migrate_failed_runner_offers(
@@ -9444,6 +9485,129 @@ mod tests {
             "{:?}",
             offers.iter().map(|o| &o.claim_url).collect::<Vec<_>>()
         );
+    }
+
+    // gamerpower:152 on the server (2026-12-06): the runner got the Alienware Arena key, ASF
+    // refused it, and GamerPower's next listing put the GET KEY step back on the owner list.
+    #[test]
+    fn a_listing_without_a_key_leaves_an_offer_settled_by_its_key() {
+        let awa = "https://eu.alienwarearena.com/ucf/show/1903025/boards/contest-and-giveaways-global/Giveaway/dream-of-mirror-online-summer-fun-dlc-pack";
+        let listed = |status: Status, detail: &str| {
+            let mut o = Offer::new(
+                "gamerpower:152".into(),
+                "GamerPower",
+                "Dream of Mirror Online Summer Fun DLC Pack Steam Keys".into(),
+                awa.into(),
+                status,
+                detail.into(),
+            );
+            o.claim_url = Some(awa.into());
+            o
+        };
+        let mut refused = listed(Status::Failed, "ASF: invalid key");
+        refused.keys = vec![mask("Q7RZK-4M2PX-9WBTD")];
+        let mut offers = vec![refused];
+        upsert_offer(
+            &mut offers,
+            listed(Status::NeedsYou, sites::AWA_GIVEAWAY_DETAIL),
+        );
+        assert_eq!(
+            (offers.len(), offers[0].status, offers[0].detail.as_str()),
+            (1, Status::Failed, "ASF: invalid key")
+        );
+
+        // The offer the old merge pulled back, as state.json held it on the server: v11 settles it.
+        let mut pulled_back = listed(Status::NeedsYou, sites::AWA_GIVEAWAY_DETAIL);
+        pulled_back.keys = vec![mask("Q7RZK-4M2PX-9WBTD")];
+        // Only a key the vault keeps as refused settles an offer. A key still pending (a
+        // SteamGifts candidate waiting for the key budget) or held stays; a Tracking row reopened
+        // over a refused key, paused with its site, is settled and its saved status goes; an
+        // offer already claimed keeps its outcome whatever a stale pause entry says.
+        let other = |id: &str, status: Status, key: &str| {
+            let mut o = listed(status, "waiting");
+            o.id = id.into();
+            o.claim_url = Some(format!("https://www.alienwarearena.com/ucf/show/{id}"));
+            o.keys = vec![mask(key)];
+            o
+        };
+        let mut state = State {
+            offers: vec![
+                pulled_back,
+                listed(Status::NeedsYou, sites::AWA_GIVEAWAY_DETAIL),
+                other("pending", Status::NeedsYou, "PEND1-4M2PX-9WBTD"),
+                other("reopened", Status::Tracking, "REFU2-4M2PX-9WBTD"),
+                other("claimed", Status::Claimed, "REFU3-4M2PX-9WBTD"),
+            ],
+            paused_offers: ["reopened", "claimed"]
+                .map(|id| {
+                    (
+                        id.to_string(),
+                        serde_json::from_value(json!({ "status": "needs_you" })).unwrap(),
+                    )
+                })
+                .into(),
+            ..State::default()
+        };
+        let refused = |i: usize, key: &str| {
+            let mut kept = KeptKey::of(&state.offers[i], key);
+            kept.refused = true;
+            kept
+        };
+        let vault = KeyVault {
+            path: PathBuf::new(),
+            keys: BTreeMap::from([
+                (
+                    "awa:giveaway:1903025".to_string(),
+                    refused(0, "Q7RZK-4M2PX-9WBTD"),
+                ),
+                (
+                    "awa:giveaway:2".to_string(),
+                    refused(3, "REFU2-4M2PX-9WBTD"),
+                ),
+                (
+                    "awa:giveaway:3".to_string(),
+                    refused(4, "REFU3-4M2PX-9WBTD"),
+                ),
+            ]),
+        };
+        settle_waiting_keyed_offers(&mut state, &vault);
+        assert_eq!(
+            (state.offers[0].status, state.offers[0].detail.clone()),
+            (Status::Failed, kept_key_note())
+        );
+        assert_eq!(
+            state.offers.iter().map(|o| o.status).collect::<Vec<_>>(),
+            [
+                Status::Failed,
+                Status::NeedsYou,
+                Status::NeedsYou,
+                Status::Failed,
+                Status::Claimed
+            ]
+        );
+        assert_eq!(
+            state.paused_offers.keys().collect::<Vec<_>>(),
+            ["claimed"],
+            "only the settled offer's saved status goes"
+        );
+
+        // Whichever source comes first, the refused key decides; a keyless claim still wins.
+        let mut offers = vec![listed(Status::NeedsYou, sites::AWA_GIVEAWAY_DETAIL)];
+        let mut keyed = listed(Status::Failed, "ASF: invalid key");
+        keyed.keys = vec![mask("Q7RZK-4M2PX-9WBTD")];
+        upsert_offer(&mut offers, keyed.clone());
+        assert_eq!(offers[0].status, Status::Failed);
+        let mut offers = vec![keyed];
+        upsert_offer(&mut offers, listed(Status::Claimed, "ASF: license granted"));
+        assert_eq!(offers[0].status, Status::Claimed);
+
+        // A failure with no key is still worth a fresh look when the source lists it again.
+        let mut offers = vec![listed(Status::Failed, "브라우저 러너: page did not load")];
+        upsert_offer(
+            &mut offers,
+            listed(Status::NeedsYou, sites::AWA_GIVEAWAY_DETAIL),
+        );
+        assert_eq!(offers[0].status, Status::NeedsYou);
     }
 
     #[test]
