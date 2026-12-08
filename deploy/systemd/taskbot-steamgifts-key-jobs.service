@@ -10,6 +10,7 @@ SupplementaryGroups=pqpsteam-steamgifts-key-runner
 WorkingDirectory=/var/lib/taskbot
 Environment=HOME=/var/lib/taskbot
 UMask=0027
+ExecStartPre=+/usr/local/sbin/pqpsteam-key-job-firewall --rules
 ExecStart=/usr/local/bin/taskbot-runner --poll-steamgifts-key-jobs
 TimeoutStartSec=infinity
 NoNewPrivileges=yes

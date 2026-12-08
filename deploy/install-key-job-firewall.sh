@@ -57,19 +57,7 @@ time.sleep(15)
     [[ "$taskbot_probe" == ok && "$other_probe" != ok ]]
 }
 
-case "${1:-install}" in
-    --remove)
-        remove_rules
-        exit 0
-        ;;
-    --check)
-        check
-        exit
-        ;;
-    install) ;;
-    *) echo "usage: $0 [install|--remove|--check]" >&2; exit 2 ;;
-esac
-
+install_rules() {
 remove_rules
 if command -v nft >/dev/null 2>&1; then
     nft -f - <<RULES
@@ -89,4 +77,22 @@ else
     echo "neither nft nor iptables is installed" >&2
     exit 1
 fi
-check
+}
+
+case "${1:-install}" in
+    --remove)
+        remove_rules
+        ;;
+    --check)
+        check
+        ;;
+    # Runtime rules vanish on reboot: the key-job unit reinstalls them before every run.
+    --rules)
+        install_rules
+        ;;
+    install)
+        install_rules
+        check
+        ;;
+    *) echo "usage: $0 [install|--rules|--remove|--check]" >&2; exit 2 ;;
+esac

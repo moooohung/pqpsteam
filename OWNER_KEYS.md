@@ -82,15 +82,16 @@ bash deploy/install-owner-keys-permissions.sh
 install -m 0644 deploy/systemd/taskbot-steamgifts-key-jobs.service /etc/systemd/system/
 install -m 0644 deploy/systemd/taskbot-steamgifts-key-jobs.path /etc/systemd/system/
 systemctl daemon-reload
+install -m 0755 deploy/install-key-job-firewall.sh /usr/local/sbin/pqpsteam-key-job-firewall
+/usr/local/sbin/pqpsteam-key-job-firewall
 systemctl enable --now taskbot-steamgifts-key-jobs.path
-bash deploy/install-key-job-firewall.sh
 ```
 
 Deploy in this order. Keep the automatic-creation switch off throughout.
 
 1. Install the groups and directories. Stop any existing key-job consumer.
 2. Install the new pqpsteam binary and run one pqpsteam pass. `migrate_legacy_jobs` moves an outstanding `/var/lib/pqpsteam/steamgifts-key-jobs.json` into the jobs directory and converts every Create to Reconcile without its key. The old jobs and results files stay in `/var/lib/pqpsteam` as `steamgifts-key-jobs.migrated.json` and `steamgifts-key-results.migrated.json`, mode 0600, for audit; every outstanding job is asked again, so no old result is carried into the taskbot-owned `results/`. Migration refuses to overwrite either new file or an earlier archive.
-3. Install the taskbot binary and bridge together, install both units, and install the bridge-port firewall rule. The rule drops loopback connections to port 18093 from any socket not owned by `taskbot`; the script ends with `--check`, which must print `taskbot: ok` and a refused `nobody` probe.
+3. Install the taskbot binary and bridge together, install both units, and install the bridge-port firewall rule. The rule drops loopback connections to port 18093 from any socket not owned by `taskbot`; the script ends with `--check`, which must print `taskbot: ok` and a refused `nobody` probe. Runtime rules do not survive a reboot, so the key-job unit runs `pqpsteam-key-job-firewall --rules` as root before every run; a failure there stops the run before the bridge starts.
 4. Enable the path unit. Do not move or replay an old Create manually.
 
 Every repository unit that invokes the binary carries the owner-key group and `ReadWritePaths=-/var/lib/pqpsteam-owner-keys -/var/lib/pqpsteam-steamgifts-key-jobs/jobs`. The runner producer units are `pqpsteam.service`, `pqpsteam-steamgifts-keys@.service`, and `pqpsteam-aliexpress.service`. The runner consumer is `taskbot-steamgifts-key-jobs.service`, started by `taskbot-steamgifts-key-jobs.path`.
