@@ -648,6 +648,10 @@ fn plan_with_options(
         let done = ready(&giveaway);
         let named = needs_of.entry(giveaway.clone()).or_default();
         for need in needs {
+            // A vote holds no account slot and cleanup never takes one back (see the proofs below).
+            if need.kind == "announcement_vote" {
+                continue;
+            }
             let target = (need.kind != "unknown")
                 .then(|| canonical(&need.kind, &need.target).ok())
                 .flatten();
@@ -721,6 +725,11 @@ fn plan_with_options(
     }
     if proofs {
         for action in &file.actions {
+            // taskbot proves giveaway.su announcement votes, but no ASF command takes a vote back
+            // and a vote holds no account slot, so its proof is never undone.
+            if action.kind == "announcement_vote" {
+                continue;
+            }
             let key = action_key(&action.kind, &action.target).context("invalid action proof")?;
             let target = canonical(&action.kind, &action.target)?;
             let key = (key.0, target);
@@ -1153,6 +1162,25 @@ mod tests {
     fn url() -> &'static str {
         "https://www.grabfreegame.com/giveaway/free-game-1/"
     }
+    #[test]
+    fn an_announcement_vote_proof_is_kept_and_never_blocks_other_cleanup() {
+        // taskbot's /steam-action record for a giveaway.su vote: kind and `<appid>/<gid>` target.
+        let mut f = file(vec![action(url(), "wishlist", "22", false, true)]);
+        f.actions.push(action(
+            url(),
+            "announcement_vote",
+            "1637740/4823907994305675133",
+            false,
+            true,
+        ));
+        let leave = plan(&f, &state(), &runner(), 604811, &BTreeMap::new())
+            .unwrap()
+            .leave;
+        assert_eq!(
+            leave.into_iter().collect::<Vec<_>>(),
+            [("wishlist".to_string(), "22".to_string())]
+        );
+    }
     fn state() -> State {
         State {
             offers: vec![offer(url(), Status::Claimed)],
@@ -1371,6 +1399,42 @@ mod tests {
         assert_eq!(
             lifecycle(page, &st, &HashMap::new(), 604810),
             Lifecycle::Finished
+        );
+    }
+
+    #[test]
+    fn an_announcement_vote_need_never_blocks_the_sweep_of_a_worked_giveaway() {
+        let mut f: File =
+            serde_json::from_str(include_str!("../testdata/steam-groups-curators.json")).unwrap();
+        let page = "https://giveaway.su/giveaway/view/2104";
+        // taskbot's /steam-needs keys a giveaway's needs by its URL; steam_need maps a vote row
+        // to kind announcement_vote, target `<appid>/<gid>`.
+        f.needs.insert(
+            page.into(),
+            vec![Need {
+                kind: "announcement_vote".into(),
+                target: "1637740/4823907994305675133".into(),
+            }],
+        );
+        let mut st = offers(vec![]);
+        st.running_lists.insert(
+            "giveawaysu".into(),
+            crate::RunningList {
+                read_at: 604805,
+                pages: BTreeSet::from([page.to_string()]),
+            },
+        );
+        let rows = HashMap::from([(
+            page.into(),
+            TaskbotResult {
+                retry_at: Some(604900),
+                ..row(page, Status::Failed, 604800)
+            },
+        )]);
+        assert_eq!(lifecycle(page, &st, &rows, 604810), Lifecycle::Running);
+        assert_eq!(
+            classify_curators(&f, &st, &rows, 604810).sweep_blocked,
+            None
         );
     }
 
