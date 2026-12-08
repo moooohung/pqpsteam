@@ -2522,8 +2522,20 @@ fn owner_step(o: &Offer, row: Option<&TaskbotResult>) -> bool {
             });
     }
     giveaways::is_key_giveaway(link)
-        && row.is_some_and(|r| step(r) && LAST_OWNER_STEP.is_match(&r.detail))
+        && row.is_some_and(|r| {
+            step(r)
+                && (LAST_OWNER_STEP.is_match(&r.detail)
+                    || ACCOUNT_OWNER_STEPS.contains(&r.detail.as_str()))
+        })
 }
+
+/// The bridge's words for an account step only the owner can take, which blocks the giveaway
+/// until it is done: relinking Discord on the PC (bridge.user.js DISCORD_LINK_EXPIRED) and linking
+/// Steam to KeyJoker (earnKeyJokerCredits).
+const ACCOUNT_OWNER_STEPS: [&str; 2] = [
+    "Discord link expired, sign-in needed: [KO_DISCORD_LINK_EXPIRED]",
+    "KeyJoker Steam account not linked",
+];
 
 /// The bridge's own words for an Epic order stopped at a check only a person passes.
 const EPIC_OWNER_STEPS: [&str; 2] = ["checkout captcha", "Epic showed a bot check"];
@@ -7882,6 +7894,50 @@ mod tests {
             (Status::NeedsYou, "브라우저 러너: captcha")
         );
         assert_eq!(state.offers[1].status, Status::Claimed);
+    }
+
+    #[test]
+    fn account_steps_only_the_owner_can_take_reach_the_owner_list() {
+        // The rows taskbot records for these bridge reports: needs_you with no revisit.
+        let row = |url: &str, detail: &str, retry_at: Option<u64>| TaskbotResult {
+            url: url.into(),
+            status: Status::NeedsYou,
+            key: None,
+            detail: detail.into(),
+            retry_at,
+            signin: None,
+            at: 1,
+        };
+        let keyjoker = "https://www.keyjoker.com/giveaways/kinglike";
+        let giveawaysu = "https://giveaway.su/giveaway/view/2104";
+        for (url, detail) in [
+            (keyjoker, "KeyJoker Steam account not linked"),
+            (
+                giveawaysu,
+                "Discord link expired, sign-in needed: [KO_DISCORD_LINK_EXPIRED]",
+            ),
+        ] {
+            let offer = runner_offer("x", url, Status::Tracking);
+            assert!(
+                owner_step(&offer, Some(&row(url, detail, None))),
+                "{detail}"
+            );
+            // A revisit means the runner comes back without the owner.
+            assert!(
+                !owner_step(&offer, Some(&row(url, detail, Some(86400)))),
+                "{detail}"
+            );
+        }
+        // Other KeyJoker stops wait on a revisit, not on the owner.
+        let offer = runner_offer("x", keyjoker, Status::Tracking);
+        assert!(!owner_step(
+            &offer,
+            Some(&row(
+                keyjoker,
+                "KeyJoker required credits could not be read; no credits spent",
+                None
+            ))
+        ));
     }
 
     #[test]
