@@ -69,7 +69,9 @@ pqpsteam remains the only writer of `/var/lib/pqpsteam-steamgifts-key-jobs/jobs/
 
 The dedicated `pqpsteam-steamgifts-key-runner` group separates the handoff from both key vaults. `asf` owns the producer directory and `taskbot` owns the consumer directory. The taskbot unit makes the jobs directory read-only, makes only the results directory writable, and denies `/var/lib/pqpsteam`, `/var/lib/pqpsteam-owner-keys`, and `/etc/pqpsteam/cookies`.
 
-Unknown or deny-list regions, empty allowlists, missing CV, missing app data, free promotions, and no-value CV never produce a Create job. Existing state and attempt rules prevent duplicate creation. A created URL is accepted only in the confirmed SteamGifts giveaway shape.
+Unknown or deny-list regions, empty allowlists, ambiguous multi-app packages, missing CV, missing app data, free promotions, and no-value CV never produce a Create job. Existing state and attempt rules prevent duplicate creation. A created URL is accepted only in the confirmed SteamGifts giveaway shape.
+
+`allowpurchasefromrestrictedcountries` and `purchaserestrictedcountries` describe sales, not activation. The runner derives `Allowed` only from `onlyallowrunincountries`, and `Denied` only from `prohibitrunincountries`. A complete package with neither field is Global. Legacy `restrictedcountries` and `onlyallowrestrictedcountries`, conflicting activation fields, and unrecognized country-related fields fail closed. The real ASF responses behind this rule are in `PICS_ACTIVATION_EVIDENCE.md`.
 
 ## Host preparation
 
@@ -81,7 +83,15 @@ install -m 0644 deploy/systemd/taskbot-steamgifts-key-jobs.service /etc/systemd/
 install -m 0644 deploy/systemd/taskbot-steamgifts-key-jobs.path /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now taskbot-steamgifts-key-jobs.path
+bash deploy/install-key-job-firewall.sh
 ```
+
+Deploy in this order. Keep the automatic-creation switch off throughout.
+
+1. Install the groups and directories. Stop any existing key-job consumer.
+2. Install the new pqpsteam binary and run one pqpsteam pass. `migrate_legacy_jobs` moves an outstanding `/var/lib/pqpsteam/steamgifts-key-jobs.json` into the jobs directory and converts every Create to Reconcile without its key. It moves old results too. The old jobs file stays at `/var/lib/pqpsteam/steamgifts-key-jobs.migrated.json` with mode 0600 for audit. Migration refuses to overwrite either new file or an earlier archive.
+3. Install the taskbot binary and bridge together, install both units, and install the bridge-port firewall rule.
+4. Enable the path unit. Do not move or replay an old Create manually.
 
 Every repository unit that invokes the binary carries the owner-key group and `ReadWritePaths=-/var/lib/pqpsteam-owner-keys -/var/lib/pqpsteam-steamgifts-key-jobs/jobs`. The runner producer units are `pqpsteam.service`, `pqpsteam-steamgifts-keys@.service`, and `pqpsteam-aliexpress.service`. The runner consumer is `taskbot-steamgifts-key-jobs.service`, started by `taskbot-steamgifts-key-jobs.path`.
 

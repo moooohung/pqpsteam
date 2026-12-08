@@ -3504,6 +3504,11 @@ fn main() -> Result<()> {
         .parent()
         .context("--state needs a parent directory")?;
     if !args.dry_run {
+        if key_stash::migrate_legacy_jobs(state_dir, Path::new(key_stash::RUNNER_DIR))? {
+            println!(
+                "migrated legacy SteamGifts key jobs; outstanding creates require reconciliation"
+            );
+        }
         apply_owner_key_commands(
             state_dir,
             &args.owner_keys_dir,
@@ -6059,6 +6064,8 @@ mod tests {
             std::env::temp_dir().join(format!("owner-giveaway-command-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("commands")).unwrap();
+        std::fs::create_dir_all(dir.join("jobs")).unwrap();
+        std::fs::create_dir_all(dir.join("results")).unwrap();
         let stash_path = dir.join(key_stash::FILE);
         let offer = runner_offer(
             "keylol:manual",
@@ -6117,6 +6124,8 @@ mod tests {
             std::env::temp_dir().join(format!("owner-used-all-copies-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("commands")).unwrap();
+        std::fs::create_dir_all(dir.join("jobs")).unwrap();
+        std::fs::create_dir_all(dir.join("results")).unwrap();
         let offer = runner_offer("keylol:9", "https://keylol.com/t9-1-1", Status::NeedsYou);
         let key = "ABCDE-FGHIJ-KLMNO";
         let stash_path = dir.join(key_stash::FILE);
@@ -6156,8 +6165,8 @@ mod tests {
             serde_json::to_vec(&sg).unwrap(),
         )
         .unwrap();
-        std::fs::write(dir.join(key_stash::JOBS_FILE), format!(r#"{{"version":2,"jobs":[{{"id":"{hash}","action":"create","attempt":1,"app_id":440,"name":"Conclusion","region":"Global","key":"{key}"}}]}}"#)).unwrap();
-        std::fs::write(dir.join(key_stash::RESULTS_FILE), format!(r#"[{{"id":"{hash}","action":"reconcile","attempt":1,"ok":true,"outcome":"not_created"}}]"#)).unwrap();
+        std::fs::write(key_stash::jobs_path(&dir), format!(r#"{{"version":2,"jobs":[{{"id":"{hash}","action":"create","attempt":1,"app_id":440,"name":"Conclusion","region":"Global","key":"{key}"}}]}}"#)).unwrap();
+        std::fs::write(key_stash::results_path(&dir), format!(r#"[{{"id":"{hash}","action":"reconcile","attempt":1,"ok":true,"outcome":"not_created"}}]"#)).unwrap();
         owner_command(&dir, "used-1", "used", "keylol:9");
         apply_owner_key_commands(&dir, &dir, &dir.join("state.json"), &dir).unwrap();
         assert_eq!(owner_view(&dir)["commands"]["used-1"], "done");
@@ -6176,7 +6185,7 @@ mod tests {
                 .is_empty()
         );
         let jobs: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join(key_stash::JOBS_FILE)).unwrap())
+            serde_json::from_str(&std::fs::read_to_string(key_stash::jobs_path(&dir)).unwrap())
                 .unwrap();
         assert_eq!(jobs["jobs"], serde_json::json!([]));
         let view: serde_json::Value = serde_json::from_str(
@@ -6192,6 +6201,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("owner-used-reconcile-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("commands")).unwrap();
+        std::fs::create_dir_all(dir.join("jobs")).unwrap();
+        std::fs::create_dir_all(dir.join("results")).unwrap();
         let offer = runner_offer("keylol:9", "https://keylol.com/t9-1-1", Status::NeedsYou);
         let stash_path = dir.join(key_stash::FILE);
         let mut stash = key_stash::Stash::load(&stash_path).unwrap();
@@ -6232,7 +6243,7 @@ mod tests {
             1
         );
         let jobs: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join(key_stash::JOBS_FILE)).unwrap())
+            serde_json::from_str(&std::fs::read_to_string(key_stash::jobs_path(&dir)).unwrap())
                 .unwrap();
         assert_eq!(jobs["jobs"][0]["action"], "reconcile");
         let view = owner_view(&dir);
@@ -6245,7 +6256,7 @@ mod tests {
             serde_json::json!([]),
             "the used key is never listed again"
         );
-        std::fs::write(dir.join(key_stash::RESULTS_FILE), format!(r#"[{{"id":"{hash}","action":"reconcile","attempt":1,"ok":true,"outcome":"not_created"}}]"#)).unwrap();
+        std::fs::write(key_stash::results_path(&dir), format!(r#"[{{"id":"{hash}","action":"reconcile","attempt":1,"ok":true,"outcome":"not_created"}}]"#)).unwrap();
         apply_owner_key_commands(&dir, &dir, &dir.join("state.json"), &dir).unwrap();
         assert!(
             key_stash::Stash::load(&stash_path)
@@ -6262,6 +6273,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("owner-used-returns-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("commands")).unwrap();
+        std::fs::create_dir_all(dir.join("jobs")).unwrap();
+        std::fs::create_dir_all(dir.join("results")).unwrap();
         let offer = runner_offer("keylol:9", "https://keylol.com/t9-1-1", Status::NeedsYou);
         let mut kept = KeptKey::of(&offer, "ABCDE-FGHIJ-KLMNO");
         kept.refused = true;
@@ -6300,6 +6313,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("owner-command-once-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("commands")).unwrap();
+        std::fs::create_dir_all(dir.join("jobs")).unwrap();
+        std::fs::create_dir_all(dir.join("results")).unwrap();
         let stash_path = dir.join(key_stash::FILE);
         let mut stash = key_stash::Stash::load(&stash_path).unwrap();
         let offer = runner_offer(

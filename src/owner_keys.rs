@@ -36,6 +36,7 @@ pub enum GiveawayReason {
     DenyList,
     EmptyAllowlist,
     RegionUnknown,
+    AppAmbiguous,
 }
 
 impl GiveawayReason {
@@ -46,6 +47,7 @@ impl GiveawayReason {
             "key has an unsupported activation deny-list" => Some(Self::DenyList),
             "key has an empty region allowlist" => Some(Self::EmptyAllowlist),
             "key region is unknown" => Some(Self::RegionUnknown),
+            "key package contains more than one app" => Some(Self::AppAmbiguous),
             _ => None,
         }
     }
@@ -294,6 +296,7 @@ mod tests {
             (GiveawayReason::DenyList, "deny_list"),
             (GiveawayReason::EmptyAllowlist, "empty_allowlist"),
             (GiveawayReason::RegionUnknown, "region_unknown"),
+            (GiveawayReason::AppAmbiguous, "app_ambiguous"),
         ] {
             let value = serde_json::to_value(reason).unwrap();
             assert_eq!(value, code);
