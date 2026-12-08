@@ -24,7 +24,7 @@ Quasarzone challenges the server's non-browser clients. The taskbot Chromium rea
 }
 ```
 
-An incomplete read has `complete: false`, no posts, and `error` set to `challenge`, `http_error`, `list_mismatch`, `post_mismatch`, `timeout`, `handoff`, `desktop_busy`, or `producer_error`. Every attempt replaces the previous snapshot, including a skipped handoff, busy desktop, or failed browser start. pqpsteam therefore reports the latest attempt instead of reusing an older success. If the producer cannot run at all, pqpsteam rejects the last file after 90 minutes. The age limit is two 30-minute producer periods plus the timer's 30-second randomized delay. `written_at` is Unix seconds from the same server clock used by pqpsteam, checked when the consumer reads the file.
+Only a complete read replaces the snapshot. Every run also writes `/var/lib/taskbot/quasarzone-snapshot.attempt.json`, `{"schema_version":1,"attempted_at":<unix>,"error":null|"<reason>"}`, where the reason is `challenge`, `http_error`, `list_mismatch`, `post_mismatch`, `timeout`, `incomplete`, `handoff`, `desktop_busy`, or `producer_error`. A skipped or failed run therefore never hides posts the last complete read found from a hunt that has not consumed them yet; `seen_threads` keeps a post from being offered twice. pqpsteam rejects a snapshot older than 90 minutes and names the last attempt's reason in that error. The age limit is two 30-minute producer periods plus the timer's 30-second randomized delay. `written_at` is Unix seconds from the same server clock used by pqpsteam, compared with a clock read after the file is opened.
 
 A file was chosen over a socket because this is a one-way handoff, the consumer runs every 30 minutes, and an atomic file preserves an explicit stale state when the producer is down. No consumer socket service or connection lifecycle is needed.
 
@@ -32,19 +32,19 @@ A file was chosen over a socket because this is a one-way handoff, the consumer 
 
 | Component | Reads | Writes |
 | --- | --- | --- |
-| `taskbot-quasarzone-snapshot.service` | Public Quasarzone list and selected posts through Chromium; `/var/lib/taskbot/handoff` and the runner settings | `/var/lib/taskbot/quasarzone-snapshot.json` and its same-directory temporary file |
+| `taskbot-quasarzone-snapshot.service` | Public Quasarzone list and selected posts through Chromium; `/var/lib/taskbot/handoff` and the runner settings | `/var/lib/taskbot/quasarzone-snapshot.json`, `/var/lib/taskbot/quasarzone-snapshot.attempt.json`, and their same-directory temporary files |
 | `taskbot-quasarzone-snapshot.timer` | Calendar | Starts the producer every 30 minutes |
-| pqpsteam hunt | `/var/lib/taskbot/quasarzone-snapshot.json` | Existing `state.json`, including unchanged offer IDs and `seen_threads` entries |
+| pqpsteam hunt | `/var/lib/taskbot/quasarzone-snapshot.json`; the attempt file only to explain a missing or stale snapshot | Existing `state.json`, including unchanged offer IDs and `seen_threads` entries |
 
 The bridge action string is `quasarzone-snapshot`. The runner endpoint is `/quasarzone-snapshot`. The CLI flags are `--quasarzone-snapshot` and `--output`. The pqpsteam override is `--quasarzone-snapshot <path>`. The read-only `quasarzone-snapshot` command prints the parsed records as JSON without contacting ASF or changing state. The source key remains `quasarzone`; the displayed source remains `퀘이사존 핫딜`; offer IDs remain `quasarzone:qz<number>` and `seen_threads` entries remain `qz<number>`.
 
 The title filter is the existing Steam-plus-free filter. The producer sends every matching row on the page. pqpsteam removes seen posts before applying `pqpsteam.limits.max_threads_per_run`, so an old row cannot hide a newer match. The other board scanners are unchanged.
 
-A complete list must contain 30 unique sale rows and the rendered pagination footer with page 1 active and page 2 available. Those markers come from the captured first-page Chromium shape. A post must finish at the requested URL and name that same post in its canonical link.
+A complete list must show at least one sale row and, after the last row, the rendered pagination footer with page 1 active and page 2 available, so any number of pinned or duplicated rows is read once each. Those markers come from the captured first-page Chromium shape. A post must finish at the requested URL and name that same post in its canonical link. The producer reads at most 30 matching posts; more fail the read as `list_mismatch`. The runner allows `60 + 31 × 30` seconds (`QUASARZONE_TIMEOUT`: browser start plus the list and 30 posts at the bridge's 30-second request limit).
 
 ## Desktop and failure behavior
 
-The producer takes `/var/lib/taskbot/desktop.lock` before starting Chromium. It skips while a handoff is waiting and checks for a handoff every 100 ms during desktop startup and bridge readiness, then every 2 seconds while reading. A preempted or timed-out read publishes an incomplete snapshot, never an empty success. A busy desktop is left for the next timer period rather than starting a second profile session.
+The producer takes `/var/lib/taskbot/desktop.lock` before starting Chromium. It skips while a handoff is waiting and checks for a handoff every 100 ms during desktop startup and bridge readiness, then every 2 seconds while reading. A preempted or timed-out read records its reason in the attempt file and keeps the last complete snapshot, never an empty success. A busy desktop is left for the next timer period rather than starting a second profile session.
 
 pqpsteam rejects missing, malformed, unsupported, incomplete, erroneous, future-dated, and stale snapshots. The failure is appended to `state.last_errors` as `퀘이사존 핫딜: ...`. It never records zero Quasarzone deals as a successful scan. Other boards continue their existing scans.
 

@@ -1146,18 +1146,36 @@ fn quasarzone_board() -> &'static Board {
         .unwrap()
 }
 
+/// Why the producer's last run wrote no snapshot, from the attempt file taskbot writes beside it
+/// (`quasarzone_attempt_path`); empty when that run succeeded or the file cannot be read.
+fn quasarzone_last_attempt(path: &Path) -> String {
+    #[derive(Deserialize)]
+    struct Attempt {
+        error: Option<String>,
+    }
+    std::fs::read(path.with_extension("attempt.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<Attempt>(&raw).ok())
+        .and_then(|a| a.error)
+        .filter(|e| e.len() <= 64 && e.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        .map(|e| format!(" (last attempt: {e})"))
+        .unwrap_or_default()
+}
+
 fn scan_quasarzone_snapshot(
     path: &Path,
     seen: &BTreeSet<String>,
     max_threads: usize,
 ) -> Result<Vec<Found>> {
-    let read_at = now();
     let raw = std::fs::read(path).with_context(|| {
         format!(
-            "{}: cannot read taskbot snapshot",
-            quasarzone_board().source
+            "{}: cannot read taskbot snapshot{}",
+            quasarzone_board().source,
+            quasarzone_last_attempt(path)
         )
     })?;
+    // Read after the file, so a snapshot replaced just before is never later than this.
+    let read_at = now();
     let snapshot: QuasarzoneSnapshot = serde_json::from_slice(&raw)
         .with_context(|| format!("{}: invalid taskbot snapshot", quasarzone_board().source))?;
     let board = quasarzone_board();
@@ -1181,7 +1199,11 @@ fn scan_quasarzone_snapshot(
         bail!("{}: taskbot snapshot is future-dated", board.source);
     }
     if read_at.saturating_sub(snapshot.written_at) > QUASARZONE_MAX_AGE_SECS {
-        bail!("{}: taskbot snapshot is stale", board.source);
+        bail!(
+            "{}: taskbot snapshot is stale{}",
+            board.source,
+            quasarzone_last_attempt(path)
+        );
     }
     let mut out = Vec::new();
     let mut numbers = BTreeSet::new();
@@ -8482,10 +8504,13 @@ mod tests {
 
     #[test]
     fn quasarzone_snapshot_matches_a_direct_fetch_of_the_same_captured_pages() {
-        let list = include_str!("../testdata/quasarzone/list.html").replace(
-            "[지마켓] 디저털.가전 장바구니 쿠폰",
-            "[스팀] Dead Space (6,600원/무료)",
-        );
+        // The captured Steam post's canonical number is 2003937; its list row carries the same one.
+        let list = include_str!("../testdata/quasarzone/list.html")
+            .replace(
+                "[지마켓] 디저털.가전 장바구니 쿠폰",
+                "[스팀] Dead Space (6,600원/무료)",
+            )
+            .replacen("/views/2007202\"", "/views/2003937\"", 1);
         let post = include_str!("../testdata/quasarzone/steam-post.html");
         let board = quasarzone_board();
         let direct = board
@@ -8508,8 +8533,8 @@ mod tests {
         write_quasarzone_test_snapshot(
             &path,
             vec![serde_json::json!({
-                "number": "2007202", "title": "[스팀] Dead Space (6,600원/무료)",
-                "url": "https://quasarzone.com/bbs/qb_saleinfo/views/2007202", "body": body,
+                "number": "2003937", "title": "[스팀] Dead Space (6,600원/무료)",
+                "url": "https://quasarzone.com/bbs/qb_saleinfo/views/2003937", "body": body,
             })],
             now(),
         );
@@ -8580,8 +8605,27 @@ mod tests {
         snapshot["written_at"] = serde_json::json!(now() - QUASARZONE_MAX_AGE_SECS - 1);
         std::fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
         assert!(scan_quasarzone_snapshot(&path, &BTreeSet::new(), 12).is_err());
+        // The producer's attempt file says why the snapshot went stale.
+        let attempt = path.with_extension("attempt.json");
+        std::fs::write(
+            &attempt,
+            br#"{"schema_version":1,"attempted_at":1,"error":"handoff"}"#,
+        )
+        .unwrap();
+        let error = scan_quasarzone_snapshot(&path, &BTreeSet::new(), 12)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("stale (last attempt: handoff)"), "{error}");
         std::fs::remove_file(&path).unwrap();
-        assert!(scan_quasarzone_snapshot(&path, &BTreeSet::new(), 12).is_err());
+        let error = format!(
+            "{:#}",
+            scan_quasarzone_snapshot(&path, &BTreeSet::new(), 12)
+                .err()
+                .unwrap()
+        );
+        assert!(error.contains("(last attempt: handoff)"), "{error}");
+        std::fs::remove_file(attempt).unwrap();
     }
 
     #[test]
