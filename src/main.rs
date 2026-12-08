@@ -6096,7 +6096,7 @@ mod tests {
         saved["keys"][&hash]["cv"] = serde_json::json!("full");
         saved["keys"][&hash]["app_ids"] = serde_json::json!([440]);
         saved["region_evidence"][&hash] =
-            serde_json::json!({"package_id":113572,"source":"pics","raw_codes":[],"read_at":1});
+            serde_json::json!({"package_id":113572,"source":"pics_run_countries","raw_codes":[],"read_at":1});
         std::fs::write(&stash_path, serde_json::to_vec(&saved).unwrap()).unwrap();
         owner_command(&dir, "giveaway-1", "giveaway", &format!("key-stash:{hash}"));
         apply_owner_key_commands(&dir, &dir, &dir.join("state.json"), &dir).unwrap();

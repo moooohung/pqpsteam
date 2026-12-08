@@ -881,14 +881,17 @@ fn apply_result(key: &mut StashedKey, result: &RunnerResult) {
             if result.ok == Some(true)
                 && let Some(cv) = result.cv
             {
-                key.cv = cv;
                 match result.free_promotion {
                     Some(free_promotion) => {
+                        key.cv = cv;
                         key.free_promotion = free_promotion;
                         key.job = None;
                     }
                     // No contributor value blocks the key whatever the promotion state.
-                    None if cv == Cv::NoValue => key.job = None,
+                    None if cv == Cv::NoValue => {
+                        key.cv = cv;
+                        key.job = None;
+                    }
                     None => {
                         key.state = StashState::Waiting;
                         key.job = Some(JobAction::Prepare);
