@@ -1924,9 +1924,21 @@ mod tests {
         // taskbot reports free_promotion only with evidence: false for full or reduced value,
         // absent for no value or an unrecognised value.
         for (raw, cv, job) in [
-            (r#"{"id":"hash","action":"prepare","attempt":0,"ok":true,"cv":"full","free_promotion":false}"#, Cv::Full, None),
-            (r#"{"id":"hash","action":"prepare","attempt":0,"ok":true,"cv":"no_value"}"#, Cv::NoValue, None),
-            (r#"{"id":"hash","action":"prepare","attempt":0,"ok":true,"cv":"unknown"}"#, Cv::Unknown, Some(JobAction::Prepare)),
+            (
+                r#"{"id":"hash","action":"prepare","attempt":0,"ok":true,"cv":"full","free_promotion":false}"#,
+                Cv::Full,
+                None,
+            ),
+            (
+                r#"{"id":"hash","action":"prepare","attempt":0,"ok":true,"cv":"no_value"}"#,
+                Cv::NoValue,
+                None,
+            ),
+            (
+                r#"{"id":"hash","action":"prepare","attempt":0,"ok":true,"cv":"unknown"}"#,
+                Cv::Unknown,
+                Some(JobAction::Prepare),
+            ),
         ] {
             let mut stashed = key(Region::Global);
             stashed.job = Some(JobAction::Prepare);
@@ -1934,7 +1946,10 @@ mod tests {
             apply_result(&mut stashed, &result);
             assert_eq!(stashed.cv, cv, "{raw}");
             assert_eq!(stashed.job, job, "{raw}");
-            assert!(!matches!(stashed.state, StashState::Blocked { .. }), "{raw}");
+            assert!(
+                !matches!(stashed.state, StashState::Blocked { .. }),
+                "{raw}"
+            );
             assert!(!stashed.free_promotion, "{raw}");
         }
     }
