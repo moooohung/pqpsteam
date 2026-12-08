@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh the Quasarzone snapshot for each pqpsteam hunt
+
+[Timer]
+OnCalendar=*:00/30
+RandomizedDelaySec=30
+Persistent=true
+Unit=taskbot-quasarzone-snapshot.service
+
+[Install]
+WantedBy=timers.target
