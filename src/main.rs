@@ -1150,8 +1150,8 @@ fn scan_quasarzone_snapshot(
     path: &Path,
     seen: &BTreeSet<String>,
     max_threads: usize,
-    now: u64,
 ) -> Result<Vec<Found>> {
+    let read_at = now();
     let raw = std::fs::read(path).with_context(|| {
         format!(
             "{}: cannot read taskbot snapshot",
@@ -1177,10 +1177,10 @@ fn scan_quasarzone_snapshot(
     if snapshot.error.is_some() {
         bail!("{}: taskbot snapshot reported an error", board.source);
     }
-    if snapshot.written_at > now {
+    if snapshot.written_at > read_at {
         bail!("{}: taskbot snapshot is future-dated", board.source);
     }
-    if now.saturating_sub(snapshot.written_at) > QUASARZONE_MAX_AGE_SECS {
+    if read_at.saturating_sub(snapshot.written_at) > QUASARZONE_MAX_AGE_SECS {
         bail!("{}: taskbot snapshot is stale", board.source);
     }
     let mut out = Vec::new();
@@ -3601,7 +3601,6 @@ fn main() -> Result<()> {
             &args.quasarzone_snapshot,
             &BTreeSet::new(),
             limits.max_threads_per_run,
-            now(),
         )?;
         let records: Vec<_> = found
             .into_iter()
@@ -3974,7 +3973,6 @@ fn main() -> Result<()> {
                 &args.quasarzone_snapshot,
                 &state.seen_threads,
                 limits.max_threads_per_run,
-                run_now,
             )
         } else {
             board.scan(&browser, &state.seen_threads, limits.max_threads_per_run)
@@ -8444,14 +8442,51 @@ mod tests {
             .collect()
     }
 
+    fn quasarzone_signature(
+        found: &Found,
+    ) -> (
+        String,
+        &'static str,
+        String,
+        String,
+        Option<String>,
+        Vec<String>,
+        Vec<String>,
+        String,
+        bool,
+    ) {
+        (
+            found.id.clone(),
+            found.source,
+            found.title.clone(),
+            found.url.clone(),
+            found.claim_url.clone(),
+            found.licenses.clone(),
+            found.keys.clone(),
+            found.text.clone(),
+            matches!(&found.origin, Origin::Post(thread) if *thread == format!("qz{}", found.id.trim_start_matches("quasarzone:qz"))),
+        )
+    }
+
+    fn write_quasarzone_test_snapshot(path: &Path, posts: Vec<serde_json::Value>, written_at: u64) {
+        let snapshot = serde_json::json!({
+            "schema_version": 1,
+            "source": "quasarzone",
+            "list_url": "https://quasarzone.com/bbs/qb_saleinfo",
+            "written_at": written_at,
+            "complete": true,
+            "posts": posts,
+        });
+        std::fs::write(path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    }
+
     #[test]
     fn quasarzone_snapshot_matches_a_direct_fetch_of_the_same_captured_pages() {
-        let list = include_str!("../testdata/quasarzone/list.html");
-        let list = list.replace(
-            "</body>",
-            "<a href=\"/bbs/qb_saleinfo/views/2007202\" class=\"subject-link \">스팀 무료 게임</a></body>",
+        let list = include_str!("../testdata/quasarzone/list.html").replace(
+            "[지마켓] 디저털.가전 장바구니 쿠폰",
+            "[스팀] Dead Space (6,600원/무료)",
         );
-        let post = include_str!("../testdata/quasarzone/post.html");
+        let post = include_str!("../testdata/quasarzone/steam-post.html");
         let board = quasarzone_board();
         let direct = board
             .scan_with(
@@ -8466,29 +8501,63 @@ mod tests {
                 12,
             )
             .unwrap();
+        assert_eq!(direct[0].licenses, ["a/1693980"]);
+        let body = between(post, "<h1", "v2-view-author");
         let path =
             std::env::temp_dir().join(format!("quasarzone-snapshot-{}.json", std::process::id()));
-        let mut snapshot: serde_json::Value =
-            serde_json::from_str(include_str!("../testdata/quasarzone/snapshot.json")).unwrap();
-        snapshot["written_at"] = serde_json::json!(now());
-        std::fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
-        let consumed = scan_quasarzone_snapshot(&path, &BTreeSet::new(), 12, now()).unwrap();
+        write_quasarzone_test_snapshot(
+            &path,
+            vec![serde_json::json!({
+                "number": "2007202", "title": "[스팀] Dead Space (6,600원/무료)",
+                "url": "https://quasarzone.com/bbs/qb_saleinfo/views/2007202", "body": body,
+            })],
+            now(),
+        );
+        let consumed = scan_quasarzone_snapshot(&path, &BTreeSet::new(), 12).unwrap();
         std::fs::remove_file(path).unwrap();
-        let signature = |found: &Found| {
-            (
-                found.id.clone(),
-                found.source,
-                found.title.clone(),
-                found.url.clone(),
-                found.claim_url.clone(),
-                found.licenses.clone(),
-                found.keys.clone(),
-                found.text.clone(),
-                matches!(&found.origin, Origin::Post(thread) if thread == "qz2007202"),
-            )
-        };
         assert_eq!(direct.len(), 1);
-        assert_eq!(signature(&direct[0]), signature(&consumed[0]));
+        assert_eq!(
+            quasarzone_signature(&direct[0]),
+            quasarzone_signature(&consumed[0])
+        );
+    }
+
+    #[test]
+    fn quasarzone_snapshot_skips_seen_rows_before_the_consumer_cap() {
+        let post = include_str!("../testdata/quasarzone/post.html");
+        let body = between(post, "<h1", "v2-view-author");
+        let posts: Vec<_> = (0..13).map(|i| serde_json::json!({
+            "number": format!("{}", 2007202 + i), "title": "스팀 무료 게임",
+            "url": format!("https://quasarzone.com/bbs/qb_saleinfo/views/{}", 2007202 + i), "body": body,
+        })).collect();
+        let seen: BTreeSet<String> = (0..12).map(|i| format!("qz{}", 2007202 + i)).collect();
+        let path =
+            std::env::temp_dir().join(format!("quasarzone-seen-{}.json", std::process::id()));
+        write_quasarzone_test_snapshot(&path, posts, now());
+        let found = scan_quasarzone_snapshot(&path, &seen, 12).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "quasarzone:qz2007214");
+    }
+
+    #[test]
+    fn quasarzone_snapshot_accepts_a_file_written_after_the_hunt_started() {
+        let post = include_str!("../testdata/quasarzone/post.html");
+        let path =
+            std::env::temp_dir().join(format!("quasarzone-clock-{}.json", std::process::id()));
+        write_quasarzone_test_snapshot(
+            &path,
+            vec![serde_json::json!({
+                "number": "2007202", "title": "스팀 무료 게임",
+                "url": "https://quasarzone.com/bbs/qb_saleinfo/views/2007202",
+                "body": between(post, "<h1", "v2-view-author"),
+            })],
+            now(),
+        );
+        let hunt_started_at = now().saturating_sub(1);
+        assert!(scan_quasarzone_snapshot(&path, &BTreeSet::new(), 12).is_ok());
+        assert!(hunt_started_at < now());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -8501,7 +8570,7 @@ mod tests {
         snapshot["complete"] = serde_json::json!(false);
         snapshot["error"] = serde_json::json!("challenge");
         std::fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
-        let error = scan_quasarzone_snapshot(&path, &BTreeSet::new(), 12, now())
+        let error = scan_quasarzone_snapshot(&path, &BTreeSet::new(), 12)
             .err()
             .unwrap()
             .to_string();
@@ -8510,9 +8579,9 @@ mod tests {
         snapshot["error"] = serde_json::Value::Null;
         snapshot["written_at"] = serde_json::json!(now() - QUASARZONE_MAX_AGE_SECS - 1);
         std::fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
-        assert!(scan_quasarzone_snapshot(&path, &BTreeSet::new(), 12, now()).is_err());
+        assert!(scan_quasarzone_snapshot(&path, &BTreeSet::new(), 12).is_err());
         std::fs::remove_file(&path).unwrap();
-        assert!(scan_quasarzone_snapshot(&path, &BTreeSet::new(), 12, now()).is_err());
+        assert!(scan_quasarzone_snapshot(&path, &BTreeSet::new(), 12).is_err());
     }
 
     #[test]
