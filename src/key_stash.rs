@@ -35,7 +35,10 @@ enum Region {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum RegionSource {
+    /// Older builds derived regions from purchase restrictions; such evidence is never trusted.
+    #[allow(dead_code)]
     Pics,
+    PicsRunCountries,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,13 +173,17 @@ impl Stash {
                 BTreeMap::new(),
             )
         };
-        // Older builds stored regions without recording the package response that proved them.
+        // Older builds stored regions without evidence or from purchase restrictions: those keys
+        // are inspected again on the next watch.
+        region_evidence.retain(|hash, evidence| {
+            keys.contains_key(hash) && evidence.source == RegionSource::PicsRunCountries
+        });
         for (hash, key) in &mut keys {
             if key.region != Region::Unknown && !region_evidence.contains_key(hash) {
                 key.region = Region::Unknown;
+                key.checked_at = 0;
             }
         }
-        region_evidence.retain(|hash, _| keys.contains_key(hash));
         Ok(Self {
             keys,
             region_evidence,
@@ -872,11 +879,21 @@ fn apply_result(key: &mut StashedKey, result: &RunnerResult) {
     match result.action {
         JobAction::Prepare => {
             if result.ok == Some(true)
-                && let (Some(cv), Some(free_promotion)) = (result.cv, result.free_promotion)
+                && let Some(cv) = result.cv
             {
                 key.cv = cv;
-                key.free_promotion = free_promotion;
-                key.job = None;
+                match result.free_promotion {
+                    Some(free_promotion) => {
+                        key.free_promotion = free_promotion;
+                        key.job = None;
+                    }
+                    // No contributor value blocks the key whatever the promotion state.
+                    None if cv == Cv::NoValue => key.job = None,
+                    None => {
+                        key.state = StashState::Waiting;
+                        key.job = Some(JobAction::Prepare);
+                    }
+                }
             } else if result.ok == Some(true) {
                 key.state = StashState::Waiting;
                 key.job = Some(JobAction::Prepare);
@@ -928,16 +945,19 @@ fn apply_result(key: &mut StashedKey, result: &RunnerResult) {
 }
 
 /// Moves the pre-handoff files once. An outstanding Create becomes Reconcile, so deployment never
-/// repeats a key submission. The old jobs file remains as a 0600 audit copy outside the handoff.
+/// repeats a key submission. The old files remain as 0600 audit copies in the state directory: the
+/// runner owns `results/`, and every outstanding job is asked again, so no old result is needed.
 pub fn migrate_legacy_jobs(state_dir: &Path, runner_dir: &Path) -> Result<bool> {
     let old_jobs = state_dir.join(JOBS_FILE);
     let old_results = state_dir.join(RESULTS_FILE);
     if !old_jobs.exists() {
         return Ok(false);
     }
+    let results_archive = state_dir.join("steamgifts-key-results.migrated.json");
     if jobs_path(runner_dir).exists()
         || results_path(runner_dir).exists()
         || state_dir.join("steamgifts-key-jobs.migrated.json").exists()
+        || results_archive.exists()
     {
         bail!("both legacy and dedicated SteamGifts key-job files exist; migrate them manually");
     }
@@ -953,16 +973,17 @@ pub fn migrate_legacy_jobs(state_dir: &Path, runner_dir: &Path) -> Result<bool> 
             job.key = None;
         }
     }
-    if old_results.exists() {
-        std::fs::create_dir_all(results_path(runner_dir).parent().unwrap())?;
-        std::fs::rename(&old_results, results_path(runner_dir))?;
-    }
     std::fs::create_dir_all(jobs_path(runner_dir).parent().unwrap())?;
     save_runner_json(&jobs_path(runner_dir), &jobs)?;
     let archive = state_dir.join("steamgifts-key-jobs.migrated.json");
     std::fs::rename(&old_jobs, &archive)?;
+    let mut archives = vec![archive];
+    if old_results.exists() {
+        std::fs::rename(&old_results, &results_archive)?;
+        archives.push(results_archive);
+    }
     #[cfg(unix)]
-    {
+    for archive in archives {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o600))?;
     }
@@ -1046,7 +1067,7 @@ pub fn watch(
                             hash.clone(),
                             RegionEvidence {
                                 package_id: key.package_ids[0],
-                                source: RegionSource::Pics,
+                                source: RegionSource::PicsRunCountries,
                                 raw_codes: Vec::new(),
                                 read_at: now,
                             },
@@ -1142,7 +1163,7 @@ fn inspect_package(
         region,
         RegionEvidence {
             package_id,
-            source: RegionSource::Pics,
+            source: RegionSource::PicsRunCountries,
             raw_codes,
             read_at: now,
         },
@@ -1239,7 +1260,7 @@ mod tests {
             stash.region_evidence["hash"],
             RegionEvidence {
                 package_id: 821665,
-                source: RegionSource::Pics,
+                source: RegionSource::PicsRunCountries,
                 raw_codes: Vec::new(),
                 read_at: RECHECK_SECS + 1,
             }
@@ -1281,7 +1302,7 @@ mod tests {
             stash.region_evidence["hash"],
             RegionEvidence {
                 package_id: 275453,
-                source: RegionSource::Pics,
+                source: RegionSource::PicsRunCountries,
                 raw_codes: Vec::new(),
                 read_at: now,
             }
@@ -1522,7 +1543,7 @@ mod tests {
             "hash".into(),
             RegionEvidence {
                 package_id: 113572,
-                source: RegionSource::Pics,
+                source: RegionSource::PicsRunCountries,
                 raw_codes: Vec::new(),
                 read_at: 1,
             },
@@ -1571,7 +1592,7 @@ mod tests {
             "hash".into(),
             RegionEvidence {
                 package_id: 113572,
-                source: RegionSource::Pics,
+                source: RegionSource::PicsRunCountries,
                 raw_codes: Vec::new(),
                 read_at: 1,
             },
@@ -1629,7 +1650,7 @@ mod tests {
                 "hash".into(),
                 RegionEvidence {
                     package_id: 113572,
-                    source: RegionSource::Pics,
+                    source: RegionSource::PicsRunCountries,
                     raw_codes: Vec::new(),
                     read_at: 1,
                 },
@@ -1664,7 +1685,7 @@ mod tests {
             "hash".into(),
             RegionEvidence {
                 package_id: 113572,
-                source: RegionSource::Pics,
+                source: RegionSource::PicsRunCountries,
                 raw_codes: Vec::new(),
                 read_at: 1,
             },
@@ -1870,9 +1891,49 @@ mod tests {
         let jobs = result_jobs(&dir);
         assert_eq!(jobs[0]["action"], "reconcile");
         assert!(jobs[0].get("key").is_none());
-        assert!(results_path(&dir).exists());
+        // The runner owns results/: migration must not need to write there.
+        assert!(!results_path(&dir).exists());
+        assert!(!dir.join(RESULTS_FILE).exists());
+        assert!(dir.join("steamgifts-key-results.migrated.json").exists());
         assert!(!migrate_legacy_jobs(&dir, &dir).unwrap());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn purchase_derived_regions_from_older_builds_are_inspected_again() {
+        let dir = watch_fixture("purchase-evidence");
+        let mut stashed = key(Region::Allowed(vec!["US".into()]));
+        stashed.checked_at = 5;
+        let document = serde_json::json!({
+            "keys": { "hash": stashed },
+            "region_evidence": { "hash": { "package_id": 113572, "source": "pics", "raw_codes": ["US"], "read_at": 5 } },
+        });
+        std::fs::write(dir.join(FILE), document.to_string()).unwrap();
+        let loaded = Stash::load(&dir.join(FILE)).unwrap();
+        assert_eq!(loaded.keys["hash"].region, Region::Unknown);
+        assert_eq!(loaded.keys["hash"].checked_at, 0);
+        assert!(loaded.region_evidence.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn prepare_results_the_runner_emits_settle_or_keep_the_check() {
+        // taskbot reports free_promotion only with evidence: false for full or reduced value,
+        // absent for no value or an unrecognised value.
+        for (raw, cv, job) in [
+            (r#"{"id":"hash","action":"prepare","attempt":0,"ok":true,"cv":"full","free_promotion":false}"#, Cv::Full, None),
+            (r#"{"id":"hash","action":"prepare","attempt":0,"ok":true,"cv":"no_value"}"#, Cv::NoValue, None),
+            (r#"{"id":"hash","action":"prepare","attempt":0,"ok":true,"cv":"unknown"}"#, Cv::Unknown, Some(JobAction::Prepare)),
+        ] {
+            let mut stashed = key(Region::Global);
+            stashed.job = Some(JobAction::Prepare);
+            let result: RunnerResult = serde_json::from_str(raw).unwrap();
+            apply_result(&mut stashed, &result);
+            assert_eq!(stashed.cv, cv, "{raw}");
+            assert_eq!(stashed.job, job, "{raw}");
+            assert!(!matches!(stashed.state, StashState::Blocked { .. }), "{raw}");
+            assert!(!stashed.free_promotion, "{raw}");
+        }
     }
 
     #[test]
@@ -2340,7 +2401,7 @@ mod tests {
                 "hash".into(),
                 RegionEvidence {
                     package_id: 113572,
-                    source: RegionSource::Pics,
+                    source: RegionSource::PicsRunCountries,
                     raw_codes: match &region {
                         Region::Global => Vec::new(),
                         Region::Allowed(codes) | Region::Denied(codes) => codes.clone(),

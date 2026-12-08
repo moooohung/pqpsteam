@@ -4,16 +4,57 @@ set -euo pipefail
 uid="$(id -u taskbot)"
 port=18093
 
+# The bridge hands a key to whoever connects, so the sender is checked where its socket owner is
+# known: locally generated packets on the output hook.
+owner_rule=(-o lo -p tcp --dport "$port" -m owner ! --uid-owner "$uid" -j DROP)
+
 remove_rules() {
     if command -v nft >/dev/null 2>&1; then
         nft delete table inet taskbot-runner 2>/dev/null || true
     fi
-    if command -v iptables >/dev/null 2>&1; then
-        iptables -C INPUT -p tcp --dport "$port" -m owner --uid-owner "$uid" -j ACCEPT 2>/dev/null \
-            && iptables -D INPUT -p tcp --dport "$port" -m owner --uid-owner "$uid" -j ACCEPT || true
-        iptables -C INPUT -p tcp --dport "$port" -j DROP 2>/dev/null \
-            && iptables -D INPUT -p tcp --dport "$port" -j DROP || true
+    for tool in iptables ip6tables; do
+        if command -v "$tool" >/dev/null 2>&1; then
+            while "$tool" -C OUTPUT "${owner_rule[@]}" 2>/dev/null; do
+                "$tool" -D OUTPUT "${owner_rule[@]}"
+            done
+        fi
+    done
+}
+
+# Connects to the port as a user; prints "ok" or the error.
+probe() {
+    runuser -u "$1" -- python3 -c '
+import socket, sys
+try:
+    socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=3).close()
+    print("ok")
+except OSError as e:
+    print(type(e).__name__)
+' "$port"
+}
+
+check() {
+    if ss -Hltn "sport = :$port" | grep -q .; then
+        echo "port $port is in use; stop the runner before --check" >&2
+        exit 1
     fi
+    python3 -c '
+import socket, sys, time
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+s.listen(8)
+time.sleep(15)
+' "$port" &
+    listener=$!
+    sleep 1
+    taskbot_probe="$(probe taskbot)"
+    other_probe="$(probe nobody)"
+    kill "$listener" 2>/dev/null || true
+    wait "$listener" 2>/dev/null || true
+    echo "taskbot: $taskbot_probe"
+    echo "nobody: $other_probe"
+    [[ "$taskbot_probe" == ok && "$other_probe" != ok ]]
 }
 
 case "${1:-install}" in
@@ -21,25 +62,31 @@ case "${1:-install}" in
         remove_rules
         exit 0
         ;;
+    --check)
+        check
+        exit
+        ;;
     install) ;;
-    *) echo "usage: $0 [install|--remove]" >&2; exit 2 ;;
+    *) echo "usage: $0 [install|--remove|--check]" >&2; exit 2 ;;
 esac
 
 remove_rules
 if command -v nft >/dev/null 2>&1; then
     nft -f - <<RULES
 table inet taskbot-runner {
-    chain input_taskbot {
-        type filter hook input priority filter; policy accept;
-        tcp dport $port meta skuid $uid accept
-        tcp dport $port drop
+    chain output_taskbot {
+        type filter hook output priority filter; policy accept;
+        oifname "lo" tcp dport $port meta skuid != $uid drop
     }
 }
 RULES
 elif command -v iptables >/dev/null 2>&1; then
-    iptables -I INPUT -p tcp --dport "$port" -m owner --uid-owner "$uid" -j ACCEPT
-    iptables -I INPUT -p tcp --dport "$port" -j DROP
+    iptables -A OUTPUT "${owner_rule[@]}"
+    if command -v ip6tables >/dev/null 2>&1; then
+        ip6tables -A OUTPUT "${owner_rule[@]}"
+    fi
 else
     echo "neither nft nor iptables is installed" >&2
     exit 1
 fi
+check
