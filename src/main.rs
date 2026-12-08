@@ -2586,9 +2586,11 @@ fn sort_owner_list(state: &mut State, runner: &HashMap<String, TaskbotResult>) {
         let row = runner.get(&link);
         let retrying = o.status == Status::Failed
             && row.is_some_and(|r| r.status == Status::Failed && r.retry_at.is_some());
-        // An Epic order closed before such stops reached the owner comes back while it runs.
+        // An Epic order closed before such stops reached the owner comes back while it runs, and so
+        // does an offer an earlier version closed at an account step only the owner can take.
         let epic_stop = o.status == Status::Failed
-            && epic_store_page(o.claim_url.as_deref().unwrap_or(&o.url))
+            && (epic_store_page(o.claim_url.as_deref().unwrap_or(&o.url))
+                || row.is_some_and(|r| ACCOUNT_OWNER_STEPS.contains(&r.detail.as_str())))
             && owner_step(o, row);
         if !(retrying
             || epic_stop
@@ -7928,6 +7930,21 @@ mod tests {
                 "{detail}"
             );
         }
+        // An offer the previous version closed at that step comes back to the list.
+        let mut state = State {
+            offers: vec![runner_offer("x", giveawaysu, Status::Failed)],
+            ..State::default()
+        };
+        let runner = HashMap::from([(
+            runner_key(giveawaysu),
+            row(
+                giveawaysu,
+                "Discord link expired, sign-in needed: [KO_DISCORD_LINK_EXPIRED]",
+                None,
+            ),
+        )]);
+        sort_owner_list(&mut state, &runner);
+        assert_eq!(state.offers[0].status, Status::NeedsYou);
         // Other KeyJoker stops wait on a revisit, not on the owner.
         let offer = runner_offer("x", keyjoker, Status::Tracking);
         assert!(!owner_step(
