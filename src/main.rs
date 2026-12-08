@@ -36,7 +36,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(crate) const UA: &str = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36";
 // 10: Givee and GiveAway.su guide pages become licenses; paid unowned DLC giveaways become not_free.
-const CURRENT_SCHEMA_VERSION: u32 = 10;
+const CURRENT_SCHEMA_VERSION: u32 = 11;
 const ROUTE_CACHE_TTL_SECS: u64 = 14 * 86_400;
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -1791,6 +1791,33 @@ fn claim_held_licenses(
         close_held(state, vault, &id);
     }
     Ok(())
+}
+
+/// Schema v11: a waiting offer holding a key is one a keyless re-listing pulled back from the
+/// Failed outcome ASF gave its key (`merge_offer_pair` before v11), since every other outcome
+/// outranks a waiting one. It goes back to Failed, with the vault's note when the vault keeps
+/// that key as refused.
+fn settle_waiting_keyed_offers(state: &mut State, vault: &KeyVault) {
+    for o in state.offers.iter_mut().filter(|o| {
+        !o.keys.is_empty()
+            && matches!(
+                o.status,
+                Status::NeedsYou | Status::Notified | Status::Tracking
+            )
+    }) {
+        o.status = Status::Failed;
+        if vault
+            .keys
+            .values()
+            .any(|kept| kept.refused && o.keys.contains(&mask(&kept.key)))
+        {
+            o.detail = kept_key_note();
+        }
+        println!(
+            "{}: Failed {} (schema v11: its key was refused)",
+            o.id, o.title
+        );
+    }
 }
 
 fn kept_key_note() -> String {
@@ -3635,6 +3662,9 @@ fn main() -> Result<()> {
                 offer.detail = "이미 보유 중 · 키 수령 확인".into();
             }
         }
+    }
+    if state.schema_version < 11 {
+        settle_waiting_keyed_offers(&mut state, &vault);
     }
     let runner_retries_migrated = state.schema_version >= 8
         || migrate_failed_runner_offers(
@@ -9475,6 +9505,33 @@ mod tests {
         assert_eq!(
             (offers.len(), offers[0].status, offers[0].detail.as_str()),
             (1, Status::Failed, "ASF: invalid key")
+        );
+
+        // The offer the old merge pulled back, as state.json held it on the server: v11 settles it.
+        let mut pulled_back = listed(Status::NeedsYou, sites::AWA_GIVEAWAY_DETAIL);
+        pulled_back.keys = vec![mask("Q7RZK-4M2PX-9WBTD")];
+        let mut state = State {
+            offers: vec![
+                pulled_back,
+                listed(Status::NeedsYou, sites::AWA_GIVEAWAY_DETAIL),
+            ],
+            ..State::default()
+        };
+        let mut refused = KeptKey::of(&state.offers[0], "Q7RZK-4M2PX-9WBTD");
+        refused.refused = true;
+        let vault = KeyVault {
+            path: PathBuf::new(),
+            keys: BTreeMap::from([("awa:giveaway:1903025".to_string(), refused)]),
+        };
+        settle_waiting_keyed_offers(&mut state, &vault);
+        assert_eq!(
+            (state.offers[0].status, state.offers[0].detail.clone()),
+            (Status::Failed, kept_key_note())
+        );
+        assert_eq!(
+            state.offers[1].status,
+            Status::NeedsYou,
+            "no key, still waiting"
         );
 
         // A failure with no key is still worth a fresh look when the source lists it again.
