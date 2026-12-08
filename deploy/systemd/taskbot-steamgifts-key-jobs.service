@@ -1,0 +1,22 @@
+[Unit]
+Description=Create and reconcile owner-requested SteamGifts key giveaways
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=taskbot
+Group=taskbot
+SupplementaryGroups=pqpsteam-steamgifts-key-runner
+WorkingDirectory=/var/lib/taskbot
+Environment=HOME=/var/lib/taskbot
+UMask=0027
+ExecStartPre=+/usr/local/sbin/pqpsteam-key-job-firewall --rules
+ExecStart=/usr/local/bin/taskbot-runner --poll-steamgifts-key-jobs
+TimeoutStartSec=infinity
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/taskbot /var/lib/pqpsteam-steamgifts-key-jobs/results
+ReadOnlyPaths=/var/lib/pqpsteam-steamgifts-key-jobs/jobs
+InaccessiblePaths=/var/lib/pqpsteam /var/lib/pqpsteam-owner-keys /etc/pqpsteam/cookies
+ProtectHome=yes
+PrivateTmp=yes

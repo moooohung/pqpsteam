@@ -65,20 +65,36 @@ pqpsteam applies it once through the same ledger as `used` commands. It sets `ow
 
 A manual request for a key with recorded region evidence, an app ID, and unknown CV queues Prepare. Prepare carries no key. Only its successful CV/free-promotion result can advance that key to Create. Region evidence, an app ID, non-free promotion, and usable CV remain mandatory for Create. The card offers the manual action for this Prepare path while evidence is incomplete only in CV.
 
-pqpsteam remains the only writer of `/var/lib/pqpsteam/steamgifts-key-jobs.json`, mode 0600. Schema version 2 contains `jobs[]`; each job has `id` (the key hash without `key-stash:`), `action` (`prepare`, `create`, `reconcile`), `attempt`, optional `app_id`, `name`, `region`, and `key` only for Create. The taskbot scope will consume this file and write `/var/lib/pqpsteam/steamgifts-key-results.json`. A result has `id`, `action`, `attempt`, optional `ok`, `cv`, `free_promotion`, `url`, and `outcome` (`not_created`, `created`, `unknown`). pqpsteam alone applies results to `state`, `job`, `create_attempt`, and `region_evidence`.
+pqpsteam remains the only writer of `/var/lib/pqpsteam-steamgifts-key-jobs/jobs/steamgifts-key-jobs.json`, mode 0640. Schema version 2 contains `jobs[]`; each job has `id` (the key hash without `key-stash:`), `action` (`prepare`, `create`, `reconcile`), `attempt`, optional `app_id`, `name`, `region`, and `key` only for Create. The taskbot scope consumes only this file and writes only `/var/lib/pqpsteam-steamgifts-key-jobs/results/steamgifts-key-results.json`, mode 0640. A result has `id`, `action`, `attempt`, optional `ok`, `cv`, `free_promotion`, `url`, and `outcome` (`not_created`, `created`, `unknown`). pqpsteam alone applies results to `state`, `job`, `create_attempt`, and `region_evidence`.
 
-Unknown or deny-list regions, empty allowlists, missing CV, missing app data, free promotions, and no-value CV never produce a Create job. Existing state and attempt rules prevent duplicate creation. A created URL is accepted only in the confirmed SteamGifts giveaway shape.
+The dedicated `pqpsteam-steamgifts-key-runner` group separates the handoff from both key vaults. `asf` owns the producer directory and `taskbot` owns the consumer directory. The taskbot unit makes the jobs directory read-only, makes only the results directory writable, and denies `/var/lib/pqpsteam`, `/var/lib/pqpsteam-owner-keys`, and `/etc/pqpsteam/cookies`.
+
+Unknown or deny-list regions, empty allowlists, ambiguous multi-app packages, missing CV, missing app data, free promotions, and no-value CV never produce a Create job. Existing state and attempt rules prevent duplicate creation. A created URL is accepted only in the confirmed SteamGifts giveaway shape.
+
+`allowpurchasefromrestrictedcountries` and `purchaserestrictedcountries` describe sales, not activation. The owner chose to take the key's region from Steam's run restriction: the runner derives `Allowed` only from `onlyallowrunincountries`. A complete package without it is Global. `prohibitrunincountries`, `allowrunincountries`, `onlyallowincountries`, legacy `restrictedcountries` and `onlyallowrestrictedcountries`, and unrecognized country-related fields fail closed. Regions recorded by older builds came from purchase restrictions; on load they become Unknown and the package is inspected again. The real ASF responses behind this rule are in `PICS_ACTIVATION_EVIDENCE.md`.
 
 ## Host preparation
 
-Run as root after reviewing the script. It creates the group, grants it only to `asf` and `avr-dashboard`, creates the setgid directories, and installs the pqpsteam drop-in. The avr unit adds the same supplementary group and read-only access to the view plus read-write access only to `commands`.
+Run as root after reviewing the script. It creates the owner-key and runner groups, grants runner access to `asf` and `taskbot`, creates the setgid directories, and installs the pqpsteam drop-in. The avr unit adds the owner-key group and read-only access to the view plus read-write access only to `commands`.
 
 ```bash
 bash deploy/install-owner-keys-permissions.sh
-systemctl restart pqpsteam.service avr-dashboard.service
+install -m 0644 deploy/systemd/taskbot-steamgifts-key-jobs.service /etc/systemd/system/
+install -m 0644 deploy/systemd/taskbot-steamgifts-key-jobs.path /etc/systemd/system/
+systemctl daemon-reload
+install -m 0755 deploy/install-key-job-firewall.sh /usr/local/sbin/pqpsteam-key-job-firewall
+/usr/local/sbin/pqpsteam-key-job-firewall
+systemctl enable --now taskbot-steamgifts-key-jobs.path
 ```
 
-Every repository unit that invokes the binary carries the group and `ReadWritePaths=-/var/lib/pqpsteam-owner-keys`.
+Deploy in this order. Keep the automatic-creation switch off throughout.
+
+1. Install the groups and directories. Stop any existing key-job consumer.
+2. Install the new pqpsteam binary and run one pqpsteam pass. `migrate_legacy_jobs` moves an outstanding `/var/lib/pqpsteam/steamgifts-key-jobs.json` into the jobs directory and converts every Create to Reconcile without its key. The old jobs and results files stay in `/var/lib/pqpsteam` as `steamgifts-key-jobs.migrated.json` and `steamgifts-key-results.migrated.json`, mode 0600, for audit; every outstanding job is asked again, so no old result is carried into the taskbot-owned `results/`. Migration refuses to overwrite either new file or an earlier archive.
+3. Install the taskbot binary and bridge together, install both units, and install the bridge-port firewall rule. The rule drops loopback connections to port 18093 from any socket not owned by `taskbot`; the script ends with `--check`, which must print `taskbot: ok` and a refused `nobody` probe. Runtime rules do not survive a reboot, so the key-job unit runs `pqpsteam-key-job-firewall --rules` as root before every run; a failure there stops the run before the bridge starts.
+4. Enable the path unit. Do not move or replay an old Create manually.
+
+Every repository unit that invokes the binary carries the owner-key group and `ReadWritePaths=-/var/lib/pqpsteam-owner-keys -/var/lib/pqpsteam-steamgifts-key-jobs/jobs`. The runner producer units are `pqpsteam.service`, `pqpsteam-steamgifts-keys@.service`, and `pqpsteam-aliexpress.service`. The runner consumer is `taskbot-steamgifts-key-jobs.service`, started by `taskbot-steamgifts-key-jobs.path`.
 
 | Invoking unit | Command | Owner-key writes | Other state writes |
 | --- | --- | --- | --- |

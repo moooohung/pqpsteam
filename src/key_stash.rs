@@ -13,6 +13,15 @@ use std::path::{Path, PathBuf};
 pub const FILE: &str = "stashed-keys.json";
 pub const JOBS_FILE: &str = "steamgifts-key-jobs.json";
 pub const RESULTS_FILE: &str = "steamgifts-key-results.json";
+pub const RUNNER_DIR: &str = "/var/lib/pqpsteam-steamgifts-key-jobs";
+
+pub fn jobs_path(dir: impl AsRef<Path>) -> PathBuf {
+    dir.as_ref().join("jobs").join(JOBS_FILE)
+}
+
+pub fn results_path(dir: impl AsRef<Path>) -> PathBuf {
+    dir.as_ref().join("results").join(RESULTS_FILE)
+}
 const RECHECK_SECS: u64 = 24 * 3600;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,7 +35,10 @@ enum Region {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum RegionSource {
+    /// Older builds derived regions from purchase restrictions; such evidence is never trusted.
+    #[allow(dead_code)]
     Pics,
+    PicsRunCountries,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,13 +173,17 @@ impl Stash {
                 BTreeMap::new(),
             )
         };
-        // Older builds stored regions without recording the package response that proved them.
+        // Older builds stored regions without evidence or from purchase restrictions: those keys
+        // are inspected again on the next watch.
+        region_evidence.retain(|hash, evidence| {
+            keys.contains_key(hash) && evidence.source == RegionSource::PicsRunCountries
+        });
         for (hash, key) in &mut keys {
             if key.region != Region::Unknown && !region_evidence.contains_key(hash) {
                 key.region = Region::Unknown;
+                key.checked_at = 0;
             }
         }
-        region_evidence.retain(|hash, _| keys.contains_key(hash));
         Ok(Self {
             keys,
             region_evidence,
@@ -300,7 +316,7 @@ impl Stash {
             return Ok(());
         }
         let results = runner_results(dir)?;
-        let jobs_path = dir.join(JOBS_FILE);
+        let jobs_path = jobs_path(&dir);
         let mut jobs: RunnerJobs = match std::fs::read_to_string(&jobs_path) {
             Ok(raw) => serde_json::from_str(&raw).context("parsing SteamGifts key jobs")?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => RunnerJobs::default(),
@@ -342,7 +358,7 @@ impl Stash {
                 key: None,
             });
         }
-        save_secret_json(&jobs_path, &jobs)?;
+        save_runner_json(&jobs_path, &jobs)?;
         self.keys
             .retain(|hash, _| !hashes.contains(hash) || unsettled.contains(hash));
         self.region_evidence
@@ -673,21 +689,48 @@ fn parse_pics_package_info(
     {
         bail!("Steam package has unsupported legacy activation country gates");
     }
-    let region = match (
-        kv_value(extended, "purchaserestrictedcountries")?,
-        kv_value(extended, "allowpurchasefromrestrictedcountries")?,
-    ) {
-        (None, None) => Region::Global,
-        (Some(value), Some(allow)) => {
-            let codes = country_codes(value)?;
-            match allow {
-                "1" => Region::Allowed(codes),
-                "0" => Region::Denied(codes),
-                _ => bail!("Steam purchase restrictions have an invalid allow/deny mode"),
-            }
-        }
-        _ => bail!("Steam purchase restrictions are missing their allow/deny mode"),
+    if let Some(value) = kv_value(extended, "purchaserestrictedcountries")? {
+        country_codes(value)?;
+    }
+    if let Some(allow) = kv_value(extended, "allowpurchasefromrestrictedcountries")?
+        && !matches!(allow, "0" | "1")
+    {
+        bail!("Steam purchase restrictions have an invalid allow/deny mode");
+    }
+    let allowed = kv_value(extended, "onlyallowrunincountries")?;
+    if kv_value(extended, "prohibitrunincountries")?.is_some()
+        || kv_value(extended, "allowrunincountries")?.is_some()
+        || kv_value(extended, "onlyallowincountries")?.is_some()
+    {
+        bail!("Steam activation country fields need manual review");
+    }
+    let region = match allowed {
+        None => Region::Global,
+        Some(value) => Region::Allowed(country_codes(value)?),
     };
+    let known = [
+        "purchaserestrictedcountries",
+        "allowpurchasefromrestrictedcountries",
+        "onlyallowrunincountries",
+        "prohibitrunincountries",
+        "allowrunincountries",
+        "onlyallowincountries",
+        "restrictedcountries",
+        "onlyallowrestrictedcountries",
+    ];
+    for child in extended
+        .get("Children")
+        .and_then(|children| children.as_array())
+        .context("Steam returned malformed extended children")?
+    {
+        let name = child
+            .get("Name")
+            .and_then(|name| name.as_str())
+            .context("Steam returned an unnamed package field")?;
+        if name.contains("countr") && !known.contains(&name) {
+            bail!("Steam package has an unsupported activation country field");
+        }
+    }
     Ok((apps, region))
 }
 
@@ -699,7 +742,9 @@ enum Decision {
 }
 
 fn decision(key: &StashedKey, cv: Cv, free_promotion: bool) -> Decision {
-    if free_promotion {
+    if key.app_ids.len() > 1 {
+        Decision::Block("key package contains more than one app")
+    } else if free_promotion {
         Decision::Block("SteamGifts blocks games in a free promotion")
     } else if cv == Cv::NoValue {
         Decision::Block("SteamGifts reports no contributor value")
@@ -783,12 +828,12 @@ struct RunnerResult {
     attempt: Option<u64>,
 }
 
-fn save_secret_json(path: &Path, value: &impl Serialize) -> Result<()> {
+fn save_runner_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let tmp = path.with_extension("json.tmp");
     let mut open = std::fs::OpenOptions::new();
     open.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o640);
     open.open(&tmp)?.write_all(&serde_json::to_vec(value)?)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
@@ -834,11 +879,27 @@ fn apply_result(key: &mut StashedKey, result: &RunnerResult) {
     match result.action {
         JobAction::Prepare => {
             if result.ok == Some(true)
-                && let (Some(cv), Some(free_promotion)) = (result.cv, result.free_promotion)
+                && let Some(cv) = result.cv
             {
-                key.cv = cv;
-                key.free_promotion = free_promotion;
-                key.job = None;
+                match result.free_promotion {
+                    Some(free_promotion) => {
+                        key.cv = cv;
+                        key.free_promotion = free_promotion;
+                        key.job = None;
+                    }
+                    // No contributor value blocks the key whatever the promotion state.
+                    None if cv == Cv::NoValue => {
+                        key.cv = cv;
+                        key.job = None;
+                    }
+                    None => {
+                        key.state = StashState::Waiting;
+                        key.job = Some(JobAction::Prepare);
+                    }
+                }
+            } else if result.ok == Some(true) {
+                key.state = StashState::Waiting;
+                key.job = Some(JobAction::Prepare);
             } else {
                 key.state = StashState::Blocked {
                     reason: "SteamGifts runner did not complete the contributor-value check".into(),
@@ -886,21 +947,67 @@ fn apply_result(key: &mut StashedKey, result: &RunnerResult) {
     }
 }
 
+/// Moves the pre-handoff files once. An outstanding Create becomes Reconcile, so deployment never
+/// repeats a key submission. The old files remain as 0600 audit copies in the state directory: the
+/// runner owns `results/`, and every outstanding job is asked again, so no old result is needed.
+pub fn migrate_legacy_jobs(state_dir: &Path, runner_dir: &Path) -> Result<bool> {
+    let old_jobs = state_dir.join(JOBS_FILE);
+    let old_results = state_dir.join(RESULTS_FILE);
+    if !old_jobs.exists() {
+        return Ok(false);
+    }
+    let results_archive = state_dir.join("steamgifts-key-results.migrated.json");
+    if jobs_path(runner_dir).exists()
+        || results_path(runner_dir).exists()
+        || state_dir.join("steamgifts-key-jobs.migrated.json").exists()
+        || results_archive.exists()
+    {
+        bail!("both legacy and dedicated SteamGifts key-job files exist; migrate them manually");
+    }
+    let raw = std::fs::read(&old_jobs).context("reading legacy SteamGifts key jobs")?;
+    let mut jobs: RunnerJobs =
+        serde_json::from_slice(&raw).context("parsing legacy SteamGifts key jobs")?;
+    if jobs.version != 2 {
+        bail!("unsupported legacy SteamGifts key job version");
+    }
+    for job in &mut jobs.jobs {
+        if job.action == JobAction::Create {
+            job.action = JobAction::Reconcile;
+            job.key = None;
+        }
+    }
+    std::fs::create_dir_all(jobs_path(runner_dir).parent().unwrap())?;
+    save_runner_json(&jobs_path(runner_dir), &jobs)?;
+    let archive = state_dir.join("steamgifts-key-jobs.migrated.json");
+    std::fs::rename(&old_jobs, &archive)?;
+    let mut archives = vec![archive];
+    if old_results.exists() {
+        std::fs::rename(&old_results, &results_archive)?;
+        archives.push(results_archive);
+    }
+    #[cfg(unix)]
+    for archive in archives {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(true)
+}
+
 /// Removes every job the runner could still pick up, key-bearing ones included.
 pub fn withdraw_jobs(dir: &Path) -> Result<()> {
-    match std::fs::remove_file(dir.join(JOBS_FILE)) {
+    match std::fs::remove_file(jobs_path(&dir)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            Err(e).with_context(|| format!("removing {}", dir.join(JOBS_FILE).display()))
+            Err(e).with_context(|| format!("removing {}", jobs_path(&dir).display()))
         }
         _ => Ok(()),
     }
 }
 
 fn runner_results(dir: &Path) -> Result<Vec<RunnerResult>> {
-    match std::fs::read_to_string(dir.join(RESULTS_FILE)) {
+    match std::fs::read_to_string(results_path(&dir)) {
         Ok(raw) => serde_json::from_str(&raw).context("parsing SteamGifts key job results"),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(e).with_context(|| format!("reading {}", dir.join(RESULTS_FILE).display())),
+        Err(e) => Err(e).with_context(|| format!("reading {}", results_path(&dir).display())),
     }
 }
 
@@ -963,7 +1070,7 @@ pub fn watch(
                             hash.clone(),
                             RegionEvidence {
                                 package_id: key.package_ids[0],
-                                source: RegionSource::Pics,
+                                source: RegionSource::PicsRunCountries,
                                 raw_codes: Vec::new(),
                                 read_at: now,
                             },
@@ -997,7 +1104,7 @@ pub fn watch(
             Decision::Wait
                 if creation_allowed
                     && key.cv == Cv::Unknown
-                    && !key.app_ids.is_empty()
+                    && key.app_ids.len() == 1
                     && !matches!(key.region, Region::Unknown | Region::Denied(_))
                     && !matches!(&key.region, Region::Allowed(codes) if codes.is_empty()) =>
             {
@@ -1033,7 +1140,7 @@ pub fn watch(
     if create_dispatched {
         stash.save()?;
     }
-    save_secret_json(&dir.join(JOBS_FILE), &jobs)?;
+    save_runner_json(&jobs_path(&dir), &jobs)?;
     stash.save()?;
     stash.sync_public(offers);
     Ok(())
@@ -1059,7 +1166,7 @@ fn inspect_package(
         region,
         RegionEvidence {
             package_id,
-            source: RegionSource::Pics,
+            source: RegionSource::PicsRunCountries,
             raw_codes,
             read_at: now,
         },
@@ -1156,7 +1263,7 @@ mod tests {
             stash.region_evidence["hash"],
             RegionEvidence {
                 package_id: 821665,
-                source: RegionSource::Pics,
+                source: RegionSource::PicsRunCountries,
                 raw_codes: Vec::new(),
                 read_at: RECHECK_SECS + 1,
             }
@@ -1172,7 +1279,7 @@ mod tests {
     }
 
     #[test]
-    fn a_captured_pics_read_persists_source_package_codes_and_time() {
+    fn a_captured_pics_read_persists_only_activation_evidence() {
         let dir = watch_fixture("pics-evidence");
         let mut stash = Stash::load(&dir.join(FILE)).unwrap();
         let mut stashed = key(Region::Unknown);
@@ -1193,32 +1300,13 @@ mod tests {
         let mut offers = Vec::new();
         let now = RECHECK_SECS + 1;
         watch(&mut stash, &mut offers, &dir, Some(&asf), now, false).unwrap();
-        assert_eq!(
-            stash.keys["hash"].region,
-            Region::Allowed(vec![
-                "KR".into(),
-                "TH".into(),
-                "MY".into(),
-                "ID".into(),
-                "HK".into(),
-                "TW".into(),
-                "SG".into()
-            ])
-        );
+        assert_eq!(stash.keys["hash"].region, Region::Global);
         assert_eq!(
             stash.region_evidence["hash"],
             RegionEvidence {
                 package_id: 275453,
-                source: RegionSource::Pics,
-                raw_codes: vec![
-                    "KR".into(),
-                    "TH".into(),
-                    "MY".into(),
-                    "ID".into(),
-                    "HK".into(),
-                    "TW".into(),
-                    "SG".into()
-                ],
+                source: RegionSource::PicsRunCountries,
+                raw_codes: Vec::new(),
                 read_at: now,
             }
         );
@@ -1369,7 +1457,8 @@ mod tests {
     fn runner_jobs_never_expose_the_key_during_cv_preparation_and_require_explicit_opt_in() {
         let dir = std::env::temp_dir().join(format!("stash-jobs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("jobs")).unwrap();
+        std::fs::create_dir_all(dir.join("results")).unwrap();
         let path = dir.join(FILE);
         let mut stash = Stash::load(&path).unwrap();
         stash.keys.insert("hash".into(), key(Region::Global));
@@ -1384,7 +1473,7 @@ mod tests {
         )
         .unwrap();
         let jobs: RunnerJobs =
-            serde_json::from_str(&std::fs::read_to_string(dir.join(JOBS_FILE)).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(jobs_path(&dir)).unwrap()).unwrap();
         assert!(jobs.jobs.is_empty());
         assert!(matches!(stash.keys["hash"].state, StashState::Waiting));
         watch(
@@ -1396,14 +1485,16 @@ mod tests {
             true,
         )
         .unwrap();
-        let raw = std::fs::read_to_string(dir.join(JOBS_FILE)).unwrap();
+        let raw = std::fs::read_to_string(jobs_path(&dir)).unwrap();
+        assert!(!dir.join(JOBS_FILE).exists());
+        assert!(!dir.join(RESULTS_FILE).exists());
         assert!(!raw.contains("Q7RZK-4M2PX-9WBTD"));
         let jobs: RunnerJobs = serde_json::from_str(&raw).unwrap();
         assert_eq!(jobs.jobs.len(), 1);
         assert_eq!(jobs.jobs[0].action, JobAction::Prepare);
         assert!(jobs.jobs[0].key.is_none());
         std::fs::write(
-            dir.join(RESULTS_FILE),
+            results_path(&dir),
             r#"[{"id":"hash","action":"prepare","ok":true,"cv":"full","free_promotion":false}]"#,
         )
         .unwrap();
@@ -1418,12 +1509,12 @@ mod tests {
         .unwrap();
         assert_eq!(stash.keys["hash"].cv, Cv::Full);
         assert_eq!(stash.keys["hash"].job, Some(JobAction::Create));
-        let raw = std::fs::read_to_string(dir.join(JOBS_FILE)).unwrap();
+        let raw = std::fs::read_to_string(jobs_path(&dir)).unwrap();
         assert!(raw.contains("Q7RZK-4M2PX-9WBTD"));
         let jobs: RunnerJobs = serde_json::from_str(&raw).unwrap();
         assert_eq!(jobs.jobs[0].action, JobAction::Create);
         assert_eq!(jobs.jobs[0].region, Region::Global);
-        std::fs::write(dir.join(RESULTS_FILE), r#"[{"id":"hash","action":"create","attempt":1,"ok":true,"url":"https://www.steamgifts.com/giveaway/Xc5Rt/half-life-2"}]"#).unwrap();
+        std::fs::write(results_path(&dir), r#"[{"id":"hash","action":"create","attempt":1,"ok":true,"url":"https://www.steamgifts.com/giveaway/Xc5Rt/half-life-2"}]"#).unwrap();
         watch(
             &mut stash,
             &mut state.offers,
@@ -1438,7 +1529,7 @@ mod tests {
             StashState::Created { .. }
         ));
         let jobs: RunnerJobs =
-            serde_json::from_str(&std::fs::read_to_string(dir.join(JOBS_FILE)).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(jobs_path(&dir)).unwrap()).unwrap();
         assert!(jobs.jobs.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1455,7 +1546,7 @@ mod tests {
             "hash".into(),
             RegionEvidence {
                 package_id: 113572,
-                source: RegionSource::Pics,
+                source: RegionSource::PicsRunCountries,
                 raw_codes: Vec::new(),
                 read_at: 1,
             },
@@ -1466,7 +1557,7 @@ mod tests {
         let mut offers = Vec::new();
         watch(&mut stash, &mut offers, &dir, None, RECHECK_SECS + 1, false).unwrap();
         let jobs: RunnerJobs =
-            serde_json::from_str(&std::fs::read_to_string(dir.join(JOBS_FILE)).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(jobs_path(&dir)).unwrap()).unwrap();
         assert_eq!(jobs.jobs.len(), 1);
         assert_eq!(jobs.jobs[0].action, JobAction::Create);
         assert_eq!(jobs.jobs[0].attempt, 1);
@@ -1487,7 +1578,7 @@ mod tests {
         )
         .unwrap();
         let jobs: RunnerJobs =
-            serde_json::from_str(&std::fs::read_to_string(dir.join(JOBS_FILE)).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(jobs_path(&dir)).unwrap()).unwrap();
         assert_eq!(jobs.jobs.len(), 1);
         assert_eq!(stash.keys["hash"].create_attempt, 1);
         std::fs::remove_dir_all(dir).unwrap();
@@ -1504,7 +1595,7 @@ mod tests {
             "hash".into(),
             RegionEvidence {
                 package_id: 113572,
-                source: RegionSource::Pics,
+                source: RegionSource::PicsRunCountries,
                 raw_codes: Vec::new(),
                 read_at: 1,
             },
@@ -1516,7 +1607,7 @@ mod tests {
         let mut offers = Vec::new();
         watch(&mut stash, &mut offers, &dir, None, RECHECK_SECS + 1, false).unwrap();
         let jobs: RunnerJobs =
-            serde_json::from_str(&std::fs::read_to_string(dir.join(JOBS_FILE)).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(jobs_path(&dir)).unwrap()).unwrap();
         assert_eq!(jobs.jobs.len(), 1);
         assert_eq!(jobs.jobs[0].action, JobAction::Prepare);
         assert!(jobs.jobs[0].key.is_none());
@@ -1524,7 +1615,7 @@ mod tests {
             stash.owner_keys()[0].giveaway.state,
             crate::owner_keys::GiveawayState::Queued
         );
-        std::fs::write(dir.join(RESULTS_FILE), r#"[{"id":"hash","action":"prepare","attempt":0,"ok":true,"cv":"full","free_promotion":false}]"#).unwrap();
+        std::fs::write(results_path(&dir), r#"[{"id":"hash","action":"prepare","attempt":0,"ok":true,"cv":"full","free_promotion":false}]"#).unwrap();
         watch(
             &mut stash,
             &mut offers,
@@ -1535,7 +1626,7 @@ mod tests {
         )
         .unwrap();
         let jobs: RunnerJobs =
-            serde_json::from_str(&std::fs::read_to_string(dir.join(JOBS_FILE)).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(jobs_path(&dir)).unwrap()).unwrap();
         assert_eq!(jobs.jobs.len(), 1);
         assert_eq!(jobs.jobs[0].action, JobAction::Create);
         assert_eq!(jobs.jobs[0].key.as_deref(), Some("Q7RZK-4M2PX-9WBTD"));
@@ -1562,7 +1653,7 @@ mod tests {
                 "hash".into(),
                 RegionEvidence {
                     package_id: 113572,
-                    source: RegionSource::Pics,
+                    source: RegionSource::PicsRunCountries,
                     raw_codes: Vec::new(),
                     read_at: 1,
                 },
@@ -1580,8 +1671,7 @@ mod tests {
             )
             .unwrap();
             let jobs: RunnerJobs =
-                serde_json::from_str(&std::fs::read_to_string(dir.join(JOBS_FILE)).unwrap())
-                    .unwrap();
+                serde_json::from_str(&std::fs::read_to_string(jobs_path(&dir)).unwrap()).unwrap();
             assert!(!jobs.jobs.iter().any(|job| job.action == JobAction::Create));
             std::fs::remove_dir_all(dir).unwrap();
         }
@@ -1598,7 +1688,7 @@ mod tests {
             "hash".into(),
             RegionEvidence {
                 package_id: 113572,
-                source: RegionSource::Pics,
+                source: RegionSource::PicsRunCountries,
                 raw_codes: Vec::new(),
                 read_at: 1,
             },
@@ -1608,7 +1698,7 @@ mod tests {
             .unwrap();
         let mut offers = Vec::new();
         watch(&mut stash, &mut offers, &dir, None, RECHECK_SECS + 1, false).unwrap();
-        std::fs::write(dir.join(RESULTS_FILE), br#"[{"id":"hash","action":"create","attempt":1,"ok":true,"url":"https://www.steamgifts.com/giveaway/Xc5Rt/half-life-2"}]"#).unwrap();
+        std::fs::write(results_path(&dir), br#"[{"id":"hash","action":"create","attempt":1,"ok":true,"url":"https://www.steamgifts.com/giveaway/Xc5Rt/half-life-2"}]"#).unwrap();
         for now in [
             2 * RECHECK_SECS + 1,
             3 * RECHECK_SECS + 1,
@@ -1617,7 +1707,7 @@ mod tests {
             watch(&mut stash, &mut offers, &dir, None, now, false).unwrap();
         }
         let jobs: RunnerJobs =
-            serde_json::from_str(&std::fs::read_to_string(dir.join(JOBS_FILE)).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(jobs_path(&dir)).unwrap()).unwrap();
         assert!(jobs.jobs.is_empty());
         assert_eq!(stash.keys["hash"].create_attempt, 1);
         assert!(!stash.keys["hash"].owner_requested);
@@ -1722,22 +1812,146 @@ mod tests {
 
     // ASF FreePackages captures from 2026-12-05T16:10:48Z; token refusal from 16:19:00Z.
     #[test]
-    fn captured_pics_owned_allowlist_resolves_its_exact_countries_and_apps() {
+    fn captured_pics_purchase_allowlist_does_not_define_activation_or_target_app() {
         let (apps, region) =
             parse_package_info(include_bytes!("../testdata/pqpsteam-pics-275453.json")).unwrap();
         assert_eq!(apps, [440900, 931180]);
+        assert_eq!(region, Region::Global);
+        let mut stashed = key(region);
+        stashed.app_ids = apps.to_vec();
+        assert!(matches!(
+            decision(&stashed, Cv::Full, false),
+            Decision::Block("key package contains more than one app")
+        ));
+    }
+
+    #[test]
+    fn real_run_allowlist_resolves_the_activation_countries() {
+        let (_, region) =
+            parse_package_info(include_bytes!("../testdata/pqpsteam-pics-37431.json")).unwrap();
+        assert_eq!(region, Region::Allowed(vec!["TW".into(), "IN".into()]));
+    }
+
+    #[test]
+    fn multi_app_packages_are_blocked_with_a_stable_reason_and_never_prepare() {
+        let dir = watch_fixture("multi-app");
+        let mut stash = Stash::load(&dir.join(FILE)).unwrap();
+        let mut stashed = key(Region::Global);
+        stashed.app_ids = vec![10, 20];
+        stash.keys.insert("hash".into(), stashed);
+        stash
+            .request_giveaways(&BTreeSet::from(["key-stash:hash".into()]))
+            .unwrap();
+        let mut offers = Vec::new();
+        watch(&mut stash, &mut offers, &dir, None, RECHECK_SECS + 1, true).unwrap();
+        assert!(result_jobs(&dir).is_empty());
+        let listed = stash.owner_keys();
         assert_eq!(
-            region,
-            Region::Allowed(vec![
-                "KR".into(),
-                "TH".into(),
-                "MY".into(),
-                "ID".into(),
-                "HK".into(),
-                "TW".into(),
-                "SG".into()
-            ])
+            listed[0].giveaway.reason,
+            Some(GiveawayReason::AppAmbiguous)
         );
+        assert_eq!(
+            listed[0].giveaway.state,
+            crate::owner_keys::GiveawayState::Blocked
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unknown_prepare_evidence_keeps_the_key_waiting_without_create() {
+        let dir = watch_fixture("unknown-prepare");
+        let mut stash = Stash::load(&dir.join(FILE)).unwrap();
+        let mut stashed = key(Region::Global);
+        stashed.region = Region::Global;
+        stash.keys.insert("hash".into(), stashed);
+        stash
+            .request_giveaways(&BTreeSet::from(["key-stash:hash".into()]))
+            .unwrap();
+        let mut offers = Vec::new();
+        watch(&mut stash, &mut offers, &dir, None, RECHECK_SECS + 1, true).unwrap();
+        assert_eq!(result_jobs(&dir)[0]["action"], "prepare");
+        std::fs::write(
+            results_path(&dir),
+            r#"[{"id":"hash","action":"prepare","attempt":0,"ok":true,"cv":"unknown"}]"#,
+        )
+        .unwrap();
+        watch(&mut stash, &mut offers, &dir, None, RECHECK_SECS + 2, true).unwrap();
+        assert_eq!(stash.keys["hash"].job, Some(JobAction::Prepare));
+        assert_eq!(stash.keys["hash"].state, StashState::Waiting);
+        assert_eq!(result_jobs(&dir)[0]["action"], "prepare");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_create_migrates_as_reconcile_without_replaying_the_key() {
+        let dir = watch_fixture("legacy-migration");
+        let old = dir.join(JOBS_FILE);
+        std::fs::write(&old, r#"{"version":2,"jobs":[{"id":"hash","action":"create","attempt":1,"app_id":440,"name":"Conclusion","region":"Global","key":"Q7RZK-4M2PX-9WBTD"}]}"#).unwrap();
+        std::fs::write(dir.join(RESULTS_FILE), "[]").unwrap();
+        assert!(migrate_legacy_jobs(&dir, &dir).unwrap());
+        assert!(!old.exists());
+        assert!(dir.join("steamgifts-key-jobs.migrated.json").exists());
+        let jobs = result_jobs(&dir);
+        assert_eq!(jobs[0]["action"], "reconcile");
+        assert!(jobs[0].get("key").is_none());
+        // The runner owns results/: migration must not need to write there.
+        assert!(!results_path(&dir).exists());
+        assert!(!dir.join(RESULTS_FILE).exists());
+        assert!(dir.join("steamgifts-key-results.migrated.json").exists());
+        assert!(!migrate_legacy_jobs(&dir, &dir).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn purchase_derived_regions_from_older_builds_are_inspected_again() {
+        let dir = watch_fixture("purchase-evidence");
+        let mut stashed = key(Region::Allowed(vec!["US".into()]));
+        stashed.checked_at = 5;
+        let document = serde_json::json!({
+            "keys": { "hash": stashed },
+            "region_evidence": { "hash": { "package_id": 113572, "source": "pics", "raw_codes": ["US"], "read_at": 5 } },
+        });
+        std::fs::write(dir.join(FILE), document.to_string()).unwrap();
+        let loaded = Stash::load(&dir.join(FILE)).unwrap();
+        assert_eq!(loaded.keys["hash"].region, Region::Unknown);
+        assert_eq!(loaded.keys["hash"].checked_at, 0);
+        assert!(loaded.region_evidence.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn prepare_results_the_runner_emits_settle_or_keep_the_check() {
+        // taskbot reports free_promotion only with evidence: false for full or reduced value,
+        // absent for no value or an unrecognised value.
+        for (raw, cv, job) in [
+            (
+                r#"{"id":"hash","action":"prepare","attempt":0,"ok":true,"cv":"full","free_promotion":false}"#,
+                Cv::Full,
+                None,
+            ),
+            (
+                r#"{"id":"hash","action":"prepare","attempt":0,"ok":true,"cv":"no_value"}"#,
+                Cv::NoValue,
+                None,
+            ),
+            (
+                r#"{"id":"hash","action":"prepare","attempt":0,"ok":true,"cv":"unknown"}"#,
+                Cv::Unknown,
+                Some(JobAction::Prepare),
+            ),
+        ] {
+            let mut stashed = key(Region::Global);
+            stashed.job = Some(JobAction::Prepare);
+            let result: RunnerResult = serde_json::from_str(raw).unwrap();
+            apply_result(&mut stashed, &result);
+            assert_eq!(stashed.cv, cv, "{raw}");
+            assert_eq!(stashed.job, job, "{raw}");
+            assert!(
+                !matches!(stashed.state, StashState::Blocked { .. }),
+                "{raw}"
+            );
+            assert!(!stashed.free_promotion, "{raw}");
+        }
     }
 
     #[test]
@@ -1887,9 +2101,12 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .retain(|child| child["Name"] != "allowpurchasefromrestrictedcountries");
-        assert!(
-            parse_package_info(&serde_json::to_vec(&response).unwrap()).is_err(),
-            "accepted purchase countries without an allow/deny mode"
+        assert_eq!(
+            parse_package_info(&serde_json::to_vec(&response).unwrap())
+                .unwrap()
+                .1,
+            Region::Global,
+            "purchase metadata without a mode does not restrict activation"
         );
 
         let mut response = pics_capture(275453);
@@ -1898,9 +2115,12 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .retain(|child| child["Name"] != "purchaserestrictedcountries");
-        assert!(
-            parse_package_info(&serde_json::to_vec(&response).unwrap()).is_err(),
-            "accepted an allow/deny mode without purchase countries"
+        assert_eq!(
+            parse_package_info(&serde_json::to_vec(&response).unwrap())
+                .unwrap()
+                .1,
+            Region::Global,
+            "a purchase mode without countries does not restrict activation"
         );
     }
 
@@ -2032,7 +2252,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pics_deny_list_is_recorded_and_blocks_creation() {
+    fn purchase_deny_lists_do_not_define_activation_regions() {
         let mut response: serde_json::Value =
             serde_json::from_slice(include_bytes!("../testdata/pqpsteam-pics-275453.json"))
                 .unwrap();
@@ -2041,22 +2261,7 @@ mod tests {
             .unwrap()[4]["Children"];
         extended.as_array_mut().unwrap()[1]["Value"] = serde_json::json!("0");
         let (_, region) = parse_package_info(&serde_json::to_vec(&response).unwrap()).unwrap();
-        assert_eq!(
-            region,
-            Region::Denied(vec![
-                "KR".into(),
-                "TH".into(),
-                "MY".into(),
-                "ID".into(),
-                "HK".into(),
-                "TW".into(),
-                "SG".into()
-            ])
-        );
-        assert!(matches!(
-            decision(&key(region), Cv::Full, false),
-            Decision::Block(_)
-        ));
+        assert_eq!(region, Region::Global);
 
         let mut response = pics_capture(275453);
         let extended = pics_extended_mut(&mut response, 275453);
@@ -2064,25 +2269,27 @@ mod tests {
             serde_json::json!("0");
         pics_field_mut(extended, "purchaserestrictedcountries")["Value"] = serde_json::json!("");
         let (_, region) = parse_package_info(&serde_json::to_vec(&response).unwrap()).unwrap();
-        assert_eq!(region, Region::Denied(Vec::new()));
-        assert!(matches!(
-            decision(&key(region), Cv::Full, false),
-            Decision::Block(_)
-        ));
+        assert_eq!(region, Region::Global);
     }
 
     #[test]
-    fn run_only_restrictions_do_not_change_activation() {
+    fn run_allowlists_define_activation_and_conflicts_fail_closed() {
         let mut response: serde_json::Value =
             serde_json::from_slice(include_bytes!("../testdata/pqpsteam-pics-19077.json")).unwrap();
         response["Result"][0]["Packages"]["19077"]["KeyValues"]["Children"]
             .as_array_mut()
             .unwrap()[4]["Children"] = serde_json::json!([
-            {"Name":"onlyallowrunincountries","Value":"KR JP","Children":[]},
-            {"Name":"prohibitrunincountries","Value":"US","Children":[]}
+            {"Name":"onlyallowrunincountries","Value":"KR JP","Children":[]}
         ]);
         let (_, region) = parse_package_info(&serde_json::to_vec(&response).unwrap()).unwrap();
-        assert_eq!(region, Region::Global);
+        assert_eq!(region, Region::Allowed(vec!["KR".into(), "JP".into()]));
+        response["Result"][0]["Packages"]["19077"]["KeyValues"]["Children"]
+            .as_array_mut()
+            .unwrap()[4]["Children"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"Name":"prohibitrunincountries","Value":"US","Children":[]}));
+        assert!(parse_package_info(&serde_json::to_vec(&response).unwrap()).is_err());
     }
 
     #[test]
@@ -2143,12 +2350,13 @@ mod tests {
     fn watch_fixture(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("stash-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("jobs")).unwrap();
+        std::fs::create_dir_all(dir.join("results")).unwrap();
         dir
     }
 
     fn result_jobs(dir: &Path) -> Vec<serde_json::Value> {
-        serde_json::from_str::<RunnerJobs>(&std::fs::read_to_string(dir.join(JOBS_FILE)).unwrap())
+        serde_json::from_str::<RunnerJobs>(&std::fs::read_to_string(jobs_path(&dir)).unwrap())
             .unwrap()
             .jobs
             .into_iter()
@@ -2187,19 +2395,7 @@ mod tests {
                     false,
                 )
                 .unwrap();
-                assert_eq!(
-                    loaded.keys["hash"].region,
-                    Region::Allowed(vec![
-                        "KR".into(),
-                        "TH".into(),
-                        "MY".into(),
-                        "ID".into(),
-                        "HK".into(),
-                        "TW".into(),
-                        "SG".into()
-                    ]),
-                    "{name}"
-                );
+                assert_eq!(loaded.keys["hash"].region, Region::Global, "{name}");
                 assert_eq!(loaded.region_evidence["hash"].package_id, 275453);
                 assert!(result_jobs(&dir).is_empty());
                 let reloaded = Stash::load(&dir.join(FILE)).unwrap();
@@ -2223,7 +2419,7 @@ mod tests {
                 "hash".into(),
                 RegionEvidence {
                     package_id: 113572,
-                    source: RegionSource::Pics,
+                    source: RegionSource::PicsRunCountries,
                     raw_codes: match &region {
                         Region::Global => Vec::new(),
                         Region::Allowed(codes) | Region::Denied(codes) => codes.clone(),
@@ -2281,7 +2477,7 @@ mod tests {
             stash.keys.insert("hash".into(), key(Region::Global));
             let mut offers = Vec::new();
             watch(&mut stash, &mut offers, &dir, None, RECHECK_SECS + 1, true).unwrap();
-            std::fs::write(dir.join(RESULTS_FILE), result).unwrap();
+            std::fs::write(results_path(&dir), result).unwrap();
             watch(
                 &mut stash,
                 &mut offers,
@@ -2319,7 +2515,7 @@ mod tests {
         assert!(result_jobs(&dir).is_empty());
         assert_eq!(stash.keys["hash"].job, None);
         assert!(
-            !std::fs::read_to_string(dir.join(JOBS_FILE))
+            !std::fs::read_to_string(jobs_path(&dir))
                 .unwrap()
                 .contains("Q7RZK-4M2PX-9WBTD")
         );
@@ -2340,7 +2536,7 @@ mod tests {
             .apply_owner_used(&BTreeSet::from(["hash".to_string()]), &dir)
             .unwrap();
         std::fs::write(
-            dir.join(RESULTS_FILE),
+            results_path(&dir),
             r#"[{"id":"hash","action":"reconcile","attempt":1,"ok":true,"outcome":"not_created"}]"#,
         )
         .unwrap();
@@ -2353,7 +2549,7 @@ mod tests {
             "a used key gets no new Prepare or Create"
         );
         assert!(
-            !std::fs::read_to_string(dir.join(JOBS_FILE))
+            !std::fs::read_to_string(jobs_path(&dir))
                 .unwrap()
                 .contains("Q7RZK-4M2PX-9WBTD")
         );
@@ -2371,7 +2567,7 @@ mod tests {
         stashed.create_attempt = 1;
         stash.keys.insert("hash".into(), stashed);
         let mut offers = Vec::new();
-        std::fs::write(dir.join(RESULTS_FILE), r#"[{"id":"hash","action":"create","attempt":1,"ok":false,"error":"token Q7RZK-4M2PX-9WBTD xsrf=secret"}]"#).unwrap();
+        std::fs::write(results_path(&dir), r#"[{"id":"hash","action":"create","attempt":1,"ok":false,"error":"token Q7RZK-4M2PX-9WBTD xsrf=secret"}]"#).unwrap();
         for now in [RECHECK_SECS + 1, 2 * RECHECK_SECS + 1] {
             watch(&mut stash, &mut offers, &dir, None, now, true).unwrap();
         }
@@ -2401,7 +2597,7 @@ mod tests {
         stashed.checked_at = RECHECK_SECS + 1;
         stash.keys.insert("hash".into(), stashed);
         let mut offers = Vec::new();
-        std::fs::write(dir.join(RESULTS_FILE), r#"[{"id":"hash","action":"create","attempt":1,"ok":false,"error":"xsrf=secret token Q7RZK-4M2PX-9WBTD"}]"#).unwrap();
+        std::fs::write(results_path(&dir), r#"[{"id":"hash","action":"create","attempt":1,"ok":false,"error":"xsrf=secret token Q7RZK-4M2PX-9WBTD"}]"#).unwrap();
         watch(&mut stash, &mut offers, &dir, None, RECHECK_SECS + 1, true).unwrap();
         let public = serde_json::to_string(&offers).unwrap();
         assert!(!public.contains("xsrf=secret"));
@@ -2426,7 +2622,7 @@ mod tests {
         assert_eq!(jobs[0]["action"], "reconcile");
         assert!(jobs[0]["key"].is_null());
         assert!(
-            !std::fs::read_to_string(dir.join(JOBS_FILE))
+            !std::fs::read_to_string(jobs_path(&dir))
                 .unwrap()
                 .contains("Q7RZK-4M2PX-9WBTD")
         );
@@ -2445,12 +2641,12 @@ mod tests {
         stash.keys.insert("hash".into(), stashed);
         let mut offers = Vec::new();
         std::fs::write(
-            dir.join(RESULTS_FILE),
+            results_path(&dir),
             r#"[{"id":"hash","action":"create","attempt":1,"ok":false}]"#,
         )
         .unwrap();
         watch(&mut stash, &mut offers, &dir, None, RECHECK_SECS + 1, true).unwrap();
-        std::fs::write(dir.join(RESULTS_FILE), r#"[{"id":"hash","action":"create","attempt":1,"ok":false},{"id":"hash","action":"reconcile","attempt":1,"ok":true,"outcome":"not_created"}]"#).unwrap();
+        std::fs::write(results_path(&dir), r#"[{"id":"hash","action":"create","attempt":1,"ok":false},{"id":"hash","action":"reconcile","attempt":1,"ok":true,"outcome":"not_created"}]"#).unwrap();
         watch(
             &mut stash,
             &mut offers,
@@ -2493,7 +2689,7 @@ mod tests {
         stashed.create_attempt = 1;
         stash.keys.insert("hash".into(), stashed);
         let mut offers = Vec::new();
-        std::fs::write(dir.join(RESULTS_FILE), r#"[{"id":"hash","action":"create","attempt":1,"ok":true,"url":"https://www.steamgifts.com/giveaway/abc/game?token=secret"}]"#).unwrap();
+        std::fs::write(results_path(&dir), r#"[{"id":"hash","action":"create","attempt":1,"ok":true,"url":"https://www.steamgifts.com/giveaway/abc/game?token=secret"}]"#).unwrap();
         watch(&mut stash, &mut offers, &dir, None, RECHECK_SECS + 1, true).unwrap();
         assert_eq!(stash.keys["hash"].state, StashState::Creating);
         assert_eq!(
@@ -2511,9 +2707,9 @@ mod tests {
     #[test]
     fn withdrawing_removes_a_key_bearing_job_file_and_tolerates_none() {
         let dir = watch_fixture("withdraw");
-        std::fs::write(dir.join(JOBS_FILE), r#"{"version":2,"jobs":[{"id":"hash","action":"create","attempt":1,"key":"Q7RZK-4M2PX-9WBTD"}]}"#).unwrap();
+        std::fs::write(jobs_path(&dir), r#"{"version":2,"jobs":[{"id":"hash","action":"create","attempt":1,"key":"Q7RZK-4M2PX-9WBTD"}]}"#).unwrap();
         withdraw_jobs(&dir).unwrap();
-        assert!(!dir.join(JOBS_FILE).exists());
+        assert!(!jobs_path(&dir).exists());
         withdraw_jobs(&dir).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
