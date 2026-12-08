@@ -1068,7 +1068,16 @@ impl Board {
         seen: &BTreeSet<String>,
         max_threads: usize,
     ) -> Result<Vec<Found>> {
-        let page = browser.get(self.list, Some(self.list))?;
+        self.scan_with(|url| browser.get(url, Some(self.list)), seen, max_threads)
+    }
+
+    fn scan_with(
+        &self,
+        mut get: impl FnMut(&str) -> Result<String>,
+        seen: &BTreeSet<String>,
+        max_threads: usize,
+    ) -> Result<Vec<Found>> {
+        let page = get(self.list)?;
         let mut out = Vec::new();
         for (no, title) in self.rows(&page) {
             let thread = format!("{}{no}", self.tag);
@@ -1079,29 +1088,149 @@ impl Board {
                 break;
             }
             let url = self.post.replace("{}", &no);
-            let body = browser.get(&url, Some(self.list))?;
-            let post = between(&body, self.body.0, self.body.1);
-            out.push(Found {
-                id: format!("{}:{thread}", self.key),
-                source: self.source,
-                title,
-                url,
-                claim_url: sites::extract_external_claim_url(post),
-                ends: None,
-                licenses: licenses_in(post),
-                keys: keys_in(post),
-                offer_type: String::new(),
-                description: String::new(),
-                instructions: String::new(),
-                text: post.to_string(),
-                from_giveaway_list: false,
-                pre_status: None,
-                dungeonloot_claim: false,
-                origin: Origin::Post(thread),
-            });
+            let body = get(&url)?;
+            out.push(self.found(&no, title, between(&body, self.body.0, self.body.1)));
         }
         Ok(out)
     }
+
+    fn found(&self, no: &str, title: String, post: &str) -> Found {
+        let thread = format!("{}{no}", self.tag);
+        Found {
+            id: format!("{}:{thread}", self.key),
+            source: self.source,
+            title,
+            url: self.post.replace("{}", no),
+            claim_url: sites::extract_external_claim_url(post),
+            ends: None,
+            licenses: licenses_in(post),
+            keys: keys_in(post),
+            offer_type: String::new(),
+            description: String::new(),
+            instructions: String::new(),
+            text: post.to_string(),
+            from_giveaway_list: false,
+            pre_status: None,
+            dungeonloot_claim: false,
+            origin: Origin::Post(thread),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct QuasarzoneSnapshot {
+    schema_version: u32,
+    source: String,
+    list_url: String,
+    written_at: u64,
+    complete: bool,
+    posts: Vec<QuasarzoneSnapshotPost>,
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct QuasarzoneSnapshotPost {
+    number: String,
+    title: String,
+    url: String,
+    body: String,
+}
+
+// Two 30-minute producer periods plus the timer's 30-second randomized delay.
+const QUASARZONE_MAX_AGE_SECS: u64 = 2 * 30 * 60 + 30;
+
+fn quasarzone_board() -> &'static Board {
+    BOARDS
+        .iter()
+        .find(|board| board.key == "quasarzone")
+        .unwrap()
+}
+
+/// Why the producer's last run wrote no snapshot, from the attempt file taskbot writes beside it
+/// (`quasarzone_attempt_path`); empty when that run succeeded or the file cannot be read.
+fn quasarzone_last_attempt(path: &Path) -> String {
+    #[derive(Deserialize)]
+    struct Attempt {
+        error: Option<String>,
+    }
+    std::fs::read(path.with_extension("attempt.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<Attempt>(&raw).ok())
+        .and_then(|a| a.error)
+        .filter(|e| e.len() <= 64 && e.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        .map(|e| format!(" (last attempt: {e})"))
+        .unwrap_or_default()
+}
+
+fn scan_quasarzone_snapshot(
+    path: &Path,
+    seen: &BTreeSet<String>,
+    max_threads: usize,
+) -> Result<Vec<Found>> {
+    let raw = std::fs::read(path).with_context(|| {
+        format!(
+            "{}: cannot read taskbot snapshot{}",
+            quasarzone_board().source,
+            quasarzone_last_attempt(path)
+        )
+    })?;
+    // Read after the file, so a snapshot replaced just before is never later than this.
+    let read_at = now();
+    let snapshot: QuasarzoneSnapshot = serde_json::from_slice(&raw)
+        .with_context(|| format!("{}: invalid taskbot snapshot", quasarzone_board().source))?;
+    let board = quasarzone_board();
+    if snapshot.schema_version != 1
+        || snapshot.source != board.key
+        || snapshot.list_url != board.list
+    {
+        bail!("{}: unsupported taskbot snapshot", board.source);
+    }
+    if !snapshot.complete {
+        bail!(
+            "{}: taskbot snapshot incomplete ({})",
+            board.source,
+            snapshot.error.as_deref().unwrap_or("unknown")
+        );
+    }
+    if snapshot.error.is_some() {
+        bail!("{}: taskbot snapshot reported an error", board.source);
+    }
+    if snapshot.written_at > read_at {
+        bail!("{}: taskbot snapshot is future-dated", board.source);
+    }
+    if read_at.saturating_sub(snapshot.written_at) > QUASARZONE_MAX_AGE_SECS {
+        bail!(
+            "{}: taskbot snapshot is stale{}",
+            board.source,
+            quasarzone_last_attempt(path)
+        );
+    }
+    let mut out = Vec::new();
+    let mut numbers = BTreeSet::new();
+    for post in snapshot.posts {
+        if !post.number.bytes().all(|b| b.is_ascii_digit())
+            || post.number.is_empty()
+            || post.url != board.post.replace("{}", &post.number)
+            || !post.body.contains("<h1")
+            || post.body.contains("v2-view-author")
+            || !numbers.insert(post.number.clone())
+            || !board
+                .wanted
+                .iter()
+                .all(|wanted| wanted.is_match(&post.title))
+        {
+            bail!("{}: invalid post in taskbot snapshot", board.source);
+        }
+        let thread = format!("{}{}", board.tag, post.number);
+        if seen.contains(&thread) {
+            continue;
+        }
+        if out.len() >= max_threads {
+            break;
+        }
+        out.push(board.found(&post.number, post.title, &post.body));
+    }
+    Ok(out)
 }
 
 // ------------------------------------------------------------------ ASF
@@ -3230,6 +3359,7 @@ struct Args {
     cookies: PathBuf,
     taskbot_results: PathBuf,
     steamgifts_snapshot: PathBuf,
+    quasarzone_snapshot: PathBuf,
     steamgifts_stdin: bool,
     steam_groups: PathBuf,
     settings: PathBuf,
@@ -3239,6 +3369,8 @@ struct Args {
 
 enum Command {
     Hunt,
+    /// Prints the Quasarzone snapshot records without contacting ASF or changing state.
+    QuasarzoneSnapshot,
     /// Prints the finished-giveaway curator sweep without contacting ASF or changing state.
     ClassifyCurators,
     AliExpressDaily,
@@ -3269,6 +3401,7 @@ where
         cookies: PathBuf::from("/etc/pqpsteam/cookies"),
         taskbot_results: PathBuf::from("/var/lib/taskbot/results.json"),
         steamgifts_snapshot: PathBuf::from(steamgifts::DEFAULT_SNAPSHOT),
+        quasarzone_snapshot: PathBuf::from("/var/lib/taskbot/quasarzone-snapshot.json"),
         steamgifts_stdin: false,
         steam_groups: PathBuf::from("/var/lib/taskbot/steam-groups.json"),
         settings: PathBuf::from(settings::PATH),
@@ -3296,6 +3429,7 @@ where
             }
             "--notify-discord" => args.notify_discord = true,
             "--dry-run" => args.dry_run = true,
+            "quasarzone-snapshot" => args.command = Command::QuasarzoneSnapshot,
             "classify-curators" => args.command = Command::ClassifyCurators,
             "--import-fgc" => {
                 args.command =
@@ -3309,6 +3443,12 @@ where
                 args.steamgifts_snapshot = it
                     .next()
                     .context("--steamgifts-snapshot needs a path")?
+                    .into()
+            }
+            "--quasarzone-snapshot" => {
+                args.quasarzone_snapshot = it
+                    .next()
+                    .context("--quasarzone-snapshot needs a path")?
                     .into()
             }
             "--steamgifts-stdin" => args.steamgifts_stdin = true,
@@ -3491,6 +3631,36 @@ fn apply_owner_key_commands(
 
 fn main() -> Result<()> {
     let args = parse_args()?;
+    if matches!(&args.command, Command::QuasarzoneSnapshot) {
+        let limits = settings::Settings::load(&args.settings).limits;
+        let found = scan_quasarzone_snapshot(
+            &args.quasarzone_snapshot,
+            &BTreeSet::new(),
+            limits.max_threads_per_run,
+        )?;
+        let records: Vec<_> = found
+            .into_iter()
+            .map(|found| {
+                let thread = match &found.origin {
+                    Origin::Post(thread) => thread.clone(),
+                    _ => String::new(),
+                };
+                serde_json::json!({
+                    "id": found.id,
+                    "source": found.source,
+                    "title": found.title,
+                    "url": found.url,
+                    "claim_url": found.claim_url,
+                    "licenses": found.licenses,
+                    "keys": found.keys,
+                    "text": found.text,
+                    "seen_thread": thread,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&records)?);
+        return Ok(());
+    }
     if matches!(&args.command, Command::ClassifyCurators) {
         let state = load_state(&args.state)?;
         let runner = runner_rows(&args.taskbot_results)?.unwrap_or_default();
@@ -3532,7 +3702,7 @@ fn main() -> Result<()> {
     }
     match &args.command {
         Command::Hunt => {}
-        Command::ClassifyCurators => unreachable!(),
+        Command::QuasarzoneSnapshot | Command::ClassifyCurators => unreachable!(),
         Command::AliExpressDaily => return run_aliexpress_daily(args),
         Command::SteamGiftsKeys => {
             let settings = settings::Settings::load(&args.settings);
@@ -3834,9 +4004,24 @@ fn main() -> Result<()> {
         }
     }
     for board in BOARDS.iter().filter(|b| settings.sources.board(b.key)) {
-        match board.scan(&browser, &state.seen_threads, limits.max_threads_per_run) {
+        let scanned = if board.key == "quasarzone" {
+            scan_quasarzone_snapshot(
+                &args.quasarzone_snapshot,
+                &state.seen_threads,
+                limits.max_threads_per_run,
+            )
+        } else {
+            board.scan(&browser, &state.seen_threads, limits.max_threads_per_run)
+        };
+        match scanned {
             Ok(f) => found.extend(f),
-            Err(e) => errors.push(format!("{}: {e:#}", board.source)),
+            Err(e) => {
+                if board.key == "quasarzone" {
+                    errors.push(format!("{e:#}"));
+                } else {
+                    errors.push(format!("{}: {e:#}", board.source));
+                }
+            }
         }
     }
     match settings
@@ -8335,6 +8520,170 @@ mod tests {
             .iter()
             .map(|l| l.split_whitespace().nth(1).unwrap_or_default().to_string())
             .collect()
+    }
+
+    fn quasarzone_signature(
+        found: &Found,
+    ) -> (
+        String,
+        &'static str,
+        String,
+        String,
+        Option<String>,
+        Vec<String>,
+        Vec<String>,
+        String,
+        bool,
+    ) {
+        (
+            found.id.clone(),
+            found.source,
+            found.title.clone(),
+            found.url.clone(),
+            found.claim_url.clone(),
+            found.licenses.clone(),
+            found.keys.clone(),
+            found.text.clone(),
+            matches!(&found.origin, Origin::Post(thread) if *thread == format!("qz{}", found.id.trim_start_matches("quasarzone:qz"))),
+        )
+    }
+
+    fn write_quasarzone_test_snapshot(path: &Path, posts: Vec<serde_json::Value>, written_at: u64) {
+        let snapshot = serde_json::json!({
+            "schema_version": 1,
+            "source": "quasarzone",
+            "list_url": "https://quasarzone.com/bbs/qb_saleinfo",
+            "written_at": written_at,
+            "complete": true,
+            "posts": posts,
+        });
+        std::fs::write(path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn quasarzone_snapshot_matches_a_direct_fetch_of_the_same_captured_pages() {
+        // The captured Steam post's canonical number is 2003937; its list row carries the same one.
+        let list = include_str!("../testdata/quasarzone/list.html")
+            .replace(
+                "[지마켓] 디저털.가전 장바구니 쿠폰",
+                "[스팀] Dead Space (6,600원/무료)",
+            )
+            .replacen("/views/2007202\"", "/views/2003937\"", 1);
+        let post = include_str!("../testdata/quasarzone/steam-post.html");
+        let board = quasarzone_board();
+        let direct = board
+            .scan_with(
+                |url| {
+                    if url == board.list {
+                        Ok(list.clone())
+                    } else {
+                        Ok(post.into())
+                    }
+                },
+                &BTreeSet::new(),
+                12,
+            )
+            .unwrap();
+        assert_eq!(direct[0].licenses, ["a/1693980"]);
+        let body = between(post, "<h1", "v2-view-author");
+        let path =
+            std::env::temp_dir().join(format!("quasarzone-snapshot-{}.json", std::process::id()));
+        write_quasarzone_test_snapshot(
+            &path,
+            vec![serde_json::json!({
+                "number": "2003937", "title": "[스팀] Dead Space (6,600원/무료)",
+                "url": "https://quasarzone.com/bbs/qb_saleinfo/views/2003937", "body": body,
+            })],
+            now(),
+        );
+        let consumed = scan_quasarzone_snapshot(&path, &BTreeSet::new(), 12).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(direct.len(), 1);
+        assert_eq!(
+            quasarzone_signature(&direct[0]),
+            quasarzone_signature(&consumed[0])
+        );
+    }
+
+    #[test]
+    fn quasarzone_snapshot_skips_seen_rows_before_the_consumer_cap() {
+        let post = include_str!("../testdata/quasarzone/post.html");
+        let body = between(post, "<h1", "v2-view-author");
+        let posts: Vec<_> = (0..13).map(|i| serde_json::json!({
+            "number": format!("{}", 2007202 + i), "title": "스팀 무료 게임",
+            "url": format!("https://quasarzone.com/bbs/qb_saleinfo/views/{}", 2007202 + i), "body": body,
+        })).collect();
+        let seen: BTreeSet<String> = (0..12).map(|i| format!("qz{}", 2007202 + i)).collect();
+        let path =
+            std::env::temp_dir().join(format!("quasarzone-seen-{}.json", std::process::id()));
+        write_quasarzone_test_snapshot(&path, posts, now());
+        let found = scan_quasarzone_snapshot(&path, &seen, 12).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "quasarzone:qz2007214");
+    }
+
+    #[test]
+    fn quasarzone_snapshot_accepts_a_file_written_after_the_hunt_started() {
+        let post = include_str!("../testdata/quasarzone/post.html");
+        let path =
+            std::env::temp_dir().join(format!("quasarzone-clock-{}.json", std::process::id()));
+        write_quasarzone_test_snapshot(
+            &path,
+            vec![serde_json::json!({
+                "number": "2007202", "title": "스팀 무료 게임",
+                "url": "https://quasarzone.com/bbs/qb_saleinfo/views/2007202",
+                "body": between(post, "<h1", "v2-view-author"),
+            })],
+            now(),
+        );
+        let hunt_started_at = now().saturating_sub(1);
+        assert!(scan_quasarzone_snapshot(&path, &BTreeSet::new(), 12).is_ok());
+        assert!(hunt_started_at < now());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn quasarzone_snapshot_never_treats_incomplete_or_stale_data_as_no_deals() {
+        let path =
+            std::env::temp_dir().join(format!("quasarzone-invalid-{}.json", std::process::id()));
+        let mut snapshot: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/quasarzone/snapshot.json")).unwrap();
+        snapshot["written_at"] = serde_json::json!(now());
+        snapshot["complete"] = serde_json::json!(false);
+        snapshot["error"] = serde_json::json!("challenge");
+        std::fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        let error = scan_quasarzone_snapshot(&path, &BTreeSet::new(), 12)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("incomplete (challenge)"), "{error}");
+        snapshot["complete"] = serde_json::json!(true);
+        snapshot["error"] = serde_json::Value::Null;
+        snapshot["written_at"] = serde_json::json!(now() - QUASARZONE_MAX_AGE_SECS - 1);
+        std::fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        assert!(scan_quasarzone_snapshot(&path, &BTreeSet::new(), 12).is_err());
+        // The producer's attempt file says why the snapshot went stale.
+        let attempt = path.with_extension("attempt.json");
+        std::fs::write(
+            &attempt,
+            br#"{"schema_version":1,"attempted_at":1,"error":"handoff"}"#,
+        )
+        .unwrap();
+        let error = scan_quasarzone_snapshot(&path, &BTreeSet::new(), 12)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("stale (last attempt: handoff)"), "{error}");
+        std::fs::remove_file(&path).unwrap();
+        let error = format!(
+            "{:#}",
+            scan_quasarzone_snapshot(&path, &BTreeSet::new(), 12)
+                .err()
+                .unwrap()
+        );
+        assert!(error.contains("(last attempt: handoff)"), "{error}");
+        std::fs::remove_file(attempt).unwrap();
     }
 
     #[test]

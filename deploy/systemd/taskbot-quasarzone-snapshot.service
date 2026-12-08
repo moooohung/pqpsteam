@@ -1,0 +1,19 @@
+[Unit]
+Description=Read the public Quasarzone hot-deal board in the taskbot browser
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=taskbot
+Group=taskbot
+WorkingDirectory=/var/lib/taskbot
+Environment=HOME=/var/lib/taskbot
+UMask=0027
+ExecStart=/usr/local/bin/taskbot-runner --quasarzone-snapshot --output /var/lib/taskbot/quasarzone-snapshot.json
+TimeoutStartSec=infinity
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/taskbot
+InaccessiblePaths=/var/lib/pqpsteam /var/lib/pqpsteam-owner-keys /etc/pqpsteam/cookies
+ProtectHome=yes
+PrivateTmp=yes

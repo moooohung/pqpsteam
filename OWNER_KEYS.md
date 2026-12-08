@@ -130,3 +130,7 @@ cargo test --locked owned_key_giveaway_creation_is_opt_in
 ```
 
 On the host, compare `stat` ownership and modes, then use `nsenter` with each service's UID, GID, and supplementary groups. `avr-dashboard` must open `owner-keys.json` read-only and create and delete files in `commands`. `asf` must list and read `commands`, and replace the view and the ledger. `sts2-dashboard`, `taskbot`, and `ubuntu` must fail to open the view. Never print file contents during these checks.
+
+## Quasarzone public-board snapshot
+
+The Quasarzone handoff is independent of owner keys. Its producer, consumer, permissions, compatibility, and verification contract are in `docs/QUASARZONE_SNAPSHOT.md`.
