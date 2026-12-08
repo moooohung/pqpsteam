@@ -9446,6 +9446,44 @@ mod tests {
         );
     }
 
+    // gamerpower:152 on the server (2026-12-06): the runner got the Alienware Arena key, ASF
+    // refused it, and GamerPower's next listing put the GET KEY step back on the owner list.
+    #[test]
+    fn a_listing_without_a_key_leaves_an_offer_settled_by_its_key() {
+        let awa = "https://eu.alienwarearena.com/ucf/show/1903025/boards/contest-and-giveaways-global/Giveaway/dream-of-mirror-online-summer-fun-dlc-pack";
+        let listed = |status: Status, detail: &str| {
+            let mut o = Offer::new(
+                "gamerpower:152".into(),
+                "GamerPower",
+                "Dream of Mirror Online Summer Fun DLC Pack Steam Keys".into(),
+                awa.into(),
+                status,
+                detail.into(),
+            );
+            o.claim_url = Some(awa.into());
+            o
+        };
+        let mut refused = listed(Status::Failed, "ASF: invalid key");
+        refused.keys = vec![mask("Q7RZK-4M2PX-9WBTD")];
+        let mut offers = vec![refused];
+        upsert_offer(
+            &mut offers,
+            listed(Status::NeedsYou, sites::AWA_GIVEAWAY_DETAIL),
+        );
+        assert_eq!(
+            (offers.len(), offers[0].status, offers[0].detail.as_str()),
+            (1, Status::Failed, "ASF: invalid key")
+        );
+
+        // A failure with no key is still worth a fresh look when the source lists it again.
+        let mut offers = vec![listed(Status::Failed, "브라우저 러너: page did not load")];
+        upsert_offer(
+            &mut offers,
+            listed(Status::NeedsYou, sites::AWA_GIVEAWAY_DETAIL),
+        );
+        assert_eq!(offers[0].status, Status::NeedsYou);
+    }
+
     #[test]
     fn a_dungeonloot_offer_waiting_for_an_account_survives_dedup_for_the_retry() {
         let waiting = || {
