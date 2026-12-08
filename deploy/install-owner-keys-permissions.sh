@@ -12,11 +12,14 @@ install -d -o asf -g pqpsteam-steamgifts-key-runner -m 2750 /var/lib/pqpsteam-st
 install -d -o taskbot -g pqpsteam-steamgifts-key-runner -m 2750 /var/lib/pqpsteam-steamgifts-key-jobs/results
 install -d -o asf -g pqpsteam-owner-keys -m 2750 /var/lib/pqpsteam-owner-keys
 install -d -o avr-dashboard -g pqpsteam-owner-keys -m 2750 /var/lib/pqpsteam-owner-keys/commands
-install -d -m 0755 /etc/systemd/system/pqpsteam.service.d
-cat > /etc/systemd/system/pqpsteam.service.d/70-owner-keys.conf <<'UNIT'
+# Units installed outside this repository get the same access through a drop-in.
+for unit in pqpsteam.service pqpsteam-aliexpress.service; do
+install -d -m 0755 "/etc/systemd/system/$unit.d"
+cat > "/etc/systemd/system/$unit.d/70-owner-keys.conf" <<'UNIT'
 [Service]
 SupplementaryGroups=taskbot pqpsteam-owner-keys pqpsteam-steamgifts-key-runner
 ReadWritePaths=-/var/lib/pqpsteam-owner-keys -/var/lib/pqpsteam-steamgifts-key-jobs/jobs
 ProtectSystem=strict
 UNIT
+done
 systemctl daemon-reload
