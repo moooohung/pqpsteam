@@ -563,7 +563,9 @@ fn status_priority(s: Status) -> u8 {
 fn merge_offer_pair(existing: &mut Offer, mut incoming: Offer) {
     let inc_prio = status_priority(incoming.status);
     let cur_prio = status_priority(existing.status);
-    if inc_prio > cur_prio {
+    // A key ASF already answered for ends the offer; a listing without a key tells nothing newer.
+    let settled_by_key = !existing.keys.is_empty() && incoming.keys.is_empty();
+    if inc_prio > cur_prio && !settled_by_key {
         if incoming.claim_url.is_none() {
             incoming.claim_url = existing.claim_url.take();
         }
