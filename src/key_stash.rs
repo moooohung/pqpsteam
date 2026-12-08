@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 pub const FILE: &str = "stashed-keys.json";
 pub const JOBS_FILE: &str = "steamgifts-key-jobs.json";
 pub const RESULTS_FILE: &str = "steamgifts-key-results.json";
+pub const RUNNER_DIR: &str = "/var/lib/pqpsteam-steamgifts-key-jobs";
 const RECHECK_SECS: u64 = 24 * 3600;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,7 +343,7 @@ impl Stash {
                 key: None,
             });
         }
-        save_secret_json(&jobs_path, &jobs)?;
+        save_runner_json(&jobs_path, &jobs)?;
         self.keys
             .retain(|hash, _| !hashes.contains(hash) || unsettled.contains(hash));
         self.region_evidence
@@ -783,12 +784,12 @@ struct RunnerResult {
     attempt: Option<u64>,
 }
 
-fn save_secret_json(path: &Path, value: &impl Serialize) -> Result<()> {
+fn save_runner_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let tmp = path.with_extension("json.tmp");
     let mut open = std::fs::OpenOptions::new();
     open.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o640);
     open.open(&tmp)?.write_all(&serde_json::to_vec(value)?)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
@@ -1033,7 +1034,7 @@ pub fn watch(
     if create_dispatched {
         stash.save()?;
     }
-    save_secret_json(&dir.join(JOBS_FILE), &jobs)?;
+    save_runner_json(&dir.join(JOBS_FILE), &jobs)?;
     stash.save()?;
     stash.sync_public(offers);
     Ok(())

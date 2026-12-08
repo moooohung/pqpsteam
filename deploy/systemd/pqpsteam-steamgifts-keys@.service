@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 User=asf
-SupplementaryGroups=taskbot pqpsteam-owner-keys
+SupplementaryGroups=taskbot pqpsteam-owner-keys pqpsteam-steamgifts-key-runner
 ExecStart=/usr/bin/flock --nonblock --conflict-exit-code 0 /var/lib/pqpsteam/pqpsteam.lock /usr/local/bin/pqpsteam steamgifts-keys --steamgifts-stdin
 StandardInput=socket
 StandardOutput=journal
@@ -16,7 +16,7 @@ StateDirectoryMode=0755
 UMask=0022
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=-/var/lib/pqpsteam-owner-keys
+ReadWritePaths=-/var/lib/pqpsteam-owner-keys -/var/lib/pqpsteam-steamgifts-key-jobs/jobs
 ProtectHome=yes
 PrivateTmp=yes
 ReadOnlyPaths=/opt/asf/config

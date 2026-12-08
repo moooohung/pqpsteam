@@ -3401,7 +3401,12 @@ fn publish_owner_keys(
 /// Applies the owner's requests from avr. avr writes each request as its own file and removes it
 /// only after the published view reports it done; this side only reads those files and keeps its
 /// own ledger, so neither side ever rewrites the other's file.
-fn apply_owner_key_commands(state_dir: &Path, owner_dir: &Path, state_path: &Path) -> Result<()> {
+fn apply_owner_key_commands(
+    state_dir: &Path,
+    owner_dir: &Path,
+    state_path: &Path,
+    runner_dir: &Path,
+) -> Result<()> {
     use owner_keys::{CommandKind, CommandState};
     let commands = owner_keys::read_commands(owner_dir)?;
     let mut ledger = owner_keys::Ledger::load(owner_dir)?;
@@ -3442,7 +3447,7 @@ fn apply_owner_key_commands(state_dir: &Path, owner_dir: &Path, state_path: &Pat
         .flat_map(|entry| entry.ids.iter().cloned())
         .collect();
     stash.request_giveaways(&requested)?;
-    stash.apply_owner_used(&ledger.used_hashes, state_dir)?;
+    stash.apply_owner_used(&ledger.used_hashes, runner_dir)?;
     vault.apply_owner_used(&ledger.used_hashes)?;
     steamgifts_vault.apply_owner_used(&ledger.used_hashes)?;
     for entry in ledger.commands.values_mut() {
@@ -3499,7 +3504,12 @@ fn main() -> Result<()> {
         .parent()
         .context("--state needs a parent directory")?;
     if !args.dry_run {
-        apply_owner_key_commands(state_dir, &args.owner_keys_dir, &args.state)?;
+        apply_owner_key_commands(
+            state_dir,
+            &args.owner_keys_dir,
+            &args.state,
+            Path::new(key_stash::RUNNER_DIR),
+        )?;
     }
     match &args.command {
         Command::Hunt => {}
@@ -3602,7 +3612,7 @@ fn main() -> Result<()> {
     let settings = settings::Settings::load(&args.settings);
     // Before any early exit: with a switch off, no job may wait for the runner.
     if !settings.stores.steam_keys && !args.dry_run {
-        key_stash::withdraw_jobs(state_dir)?;
+        key_stash::withdraw_jobs(Path::new(key_stash::RUNNER_DIR))?;
     }
     if !settings.enabled {
         println!("disabled in settings");
@@ -4522,7 +4532,7 @@ fn main() -> Result<()> {
         if let Err(e) = key_stash::watch(
             &mut state.stash,
             &mut state.offers,
-            state_dir,
+            Path::new(key_stash::RUNNER_DIR),
             Some(&asf),
             now(),
             settings.create_owned_key_giveaways,
@@ -6082,7 +6092,7 @@ mod tests {
             serde_json::json!({"package_id":113572,"source":"pics","raw_codes":[],"read_at":1});
         std::fs::write(&stash_path, serde_json::to_vec(&saved).unwrap()).unwrap();
         owner_command(&dir, "giveaway-1", "giveaway", &format!("key-stash:{hash}"));
-        apply_owner_key_commands(&dir, &dir, &dir.join("state.json")).unwrap();
+        apply_owner_key_commands(&dir, &dir, &dir.join("state.json"), &dir).unwrap();
         assert_eq!(owner_view(&dir)["commands"]["giveaway-1"], "done");
         let loaded = key_stash::Stash::load(&stash_path).unwrap();
         let listed = loaded.owner_keys();
@@ -6149,7 +6159,7 @@ mod tests {
         std::fs::write(dir.join(key_stash::JOBS_FILE), format!(r#"{{"version":2,"jobs":[{{"id":"{hash}","action":"create","attempt":1,"app_id":440,"name":"Conclusion","region":"Global","key":"{key}"}}]}}"#)).unwrap();
         std::fs::write(dir.join(key_stash::RESULTS_FILE), format!(r#"[{{"id":"{hash}","action":"reconcile","attempt":1,"ok":true,"outcome":"not_created"}}]"#)).unwrap();
         owner_command(&dir, "used-1", "used", "keylol:9");
-        apply_owner_key_commands(&dir, &dir, &dir.join("state.json")).unwrap();
+        apply_owner_key_commands(&dir, &dir, &dir.join("state.json"), &dir).unwrap();
         assert_eq!(owner_view(&dir)["commands"]["used-1"], "done");
         let stash = key_stash::Stash::load(&stash_path).unwrap();
         assert!(stash.owner_keys().is_empty());
@@ -6213,7 +6223,7 @@ mod tests {
         revealed.keys.insert("keylol:9".into(), kept);
         revealed.save().unwrap();
         owner_command(&dir, "used-1", "used", "keylol:9");
-        apply_owner_key_commands(&dir, &dir, &dir.join("state.json")).unwrap();
+        apply_owner_key_commands(&dir, &dir, &dir.join("state.json"), &dir).unwrap();
         assert_eq!(
             key_stash::Stash::load(&stash_path)
                 .unwrap()
@@ -6236,7 +6246,7 @@ mod tests {
             "the used key is never listed again"
         );
         std::fs::write(dir.join(key_stash::RESULTS_FILE), format!(r#"[{{"id":"{hash}","action":"reconcile","attempt":1,"ok":true,"outcome":"not_created"}}]"#)).unwrap();
-        apply_owner_key_commands(&dir, &dir, &dir.join("state.json")).unwrap();
+        apply_owner_key_commands(&dir, &dir, &dir.join("state.json"), &dir).unwrap();
         assert!(
             key_stash::Stash::load(&stash_path)
                 .unwrap()
@@ -6260,7 +6270,7 @@ mod tests {
         revealed.keys.insert("keylol:9".into(), kept.clone());
         revealed.save().unwrap();
         owner_command(&dir, "used-1", "used", "keylol:9");
-        apply_owner_key_commands(&dir, &dir, &dir.join("state.json")).unwrap();
+        apply_owner_key_commands(&dir, &dir, &dir.join("state.json"), &dir).unwrap();
         assert!(
             KeyVault::load(&dir.join(REVEALED_KEYS_FILE))
                 .unwrap()
@@ -6274,7 +6284,7 @@ mod tests {
             serde_json::to_vec(&sg).unwrap(),
         )
         .unwrap();
-        apply_owner_key_commands(&dir, &dir, &dir.join("state.json")).unwrap();
+        apply_owner_key_commands(&dir, &dir, &dir.join("state.json"), &dir).unwrap();
         assert!(
             steamgifts::Vault::load(&dir.join(steamgifts::KEYS_FILE))
                 .unwrap()
@@ -6315,10 +6325,10 @@ mod tests {
             .unwrap()
             .clone();
         owner_command(&dir, "giveaway-1", "giveaway", &format!("key-stash:{hash}"));
-        apply_owner_key_commands(&dir, &dir, &dir.join("state.json")).unwrap();
+        apply_owner_key_commands(&dir, &dir, &dir.join("state.json"), &dir).unwrap();
         saved["keys"][&hash]["owner_requested"] = serde_json::json!(false);
         std::fs::write(&stash_path, serde_json::to_vec(&saved).unwrap()).unwrap();
-        apply_owner_key_commands(&dir, &dir, &dir.join("state.json")).unwrap();
+        apply_owner_key_commands(&dir, &dir, &dir.join("state.json"), &dir).unwrap();
         let loaded: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&stash_path).unwrap()).unwrap();
         assert_eq!(
@@ -6326,7 +6336,7 @@ mod tests {
             "a done request is not applied again"
         );
         owner_command(&dir, "giveaway-2", "giveaway", &format!("key-stash:{hash}"));
-        apply_owner_key_commands(&dir, &dir, &dir.join("state.json")).unwrap();
+        apply_owner_key_commands(&dir, &dir, &dir.join("state.json"), &dir).unwrap();
         let loaded: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&stash_path).unwrap()).unwrap();
         assert_eq!(loaded["keys"][&hash]["owner_requested"], true);

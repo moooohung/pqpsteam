@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch the pqpsteam SteamGifts key job handoff
+
+[Path]
+PathChanged=/var/lib/pqpsteam-steamgifts-key-jobs/jobs/steamgifts-key-jobs.json
+Unit=taskbot-steamgifts-key-jobs.service
+
+[Install]
+WantedBy=multi-user.target
