@@ -50,7 +50,7 @@ pqpsteam rejects missing, malformed, unsupported, incomplete, erroneous, future-
 
 ## Installation
 
-Install the taskbot binary and bridge together. The bridge must report version 1.36.1 or newer. Then install both units. No deploy or merge is part of opening the pull requests.
+Install the taskbot binary and bridge together. The bridge must report version 1.38.0 or newer (taskbot #15). Then install both units. No deploy or merge is part of opening the pull requests.
 
 ```bash
 install -m 0644 deploy/systemd/taskbot-quasarzone-snapshot.service /etc/systemd/system/
