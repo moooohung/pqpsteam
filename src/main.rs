@@ -2586,17 +2586,11 @@ fn sort_owner_list(state: &mut State, runner: &HashMap<String, TaskbotResult>) {
         let row = runner.get(&link);
         let retrying = o.status == Status::Failed
             && row.is_some_and(|r| r.status == Status::Failed && r.retry_at.is_some());
-        // An Epic order closed before such stops reached the owner comes back while it runs, and so
-        // does a running offer an earlier version closed at an account step only the owner can take.
-        let running = o
-            .ends
-            .as_deref()
-            .and_then(sites::parse_iso_utc)
-            .is_none_or(|ends| now() < ends);
+        // An Epic order closed before such stops reached the owner comes back while it runs. An
+        // offer closed at an account step stays closed: listed offers carry no end time to tell an
+        // ended giveaway, and the next job that meets the same account step lists a new offer.
         let epic_stop = o.status == Status::Failed
-            && (epic_store_page(o.claim_url.as_deref().unwrap_or(&o.url))
-                || (running
-                    && row.is_some_and(|r| ACCOUNT_OWNER_STEPS.contains(&r.detail.as_str()))))
+            && epic_store_page(o.claim_url.as_deref().unwrap_or(&o.url))
             && owner_step(o, row);
         if !(retrying
             || epic_stop
@@ -7936,30 +7930,6 @@ mod tests {
                 "{detail}"
             );
         }
-        // An offer the previous version closed at that step comes back to the list.
-        let mut state = State {
-            offers: vec![runner_offer("x", giveawaysu, Status::Failed)],
-            ..State::default()
-        };
-        let runner = HashMap::from([(
-            runner_key(giveawaysu),
-            row(
-                giveawaysu,
-                "Discord link expired, sign-in needed: [KO_DISCORD_LINK_EXPIRED]",
-                None,
-            ),
-        )]);
-        sort_owner_list(&mut state, &runner);
-        assert_eq!(state.offers[0].status, Status::NeedsYou);
-        // One whose giveaway has ended stays closed.
-        let mut ended = runner_offer("x", giveawaysu, Status::Failed);
-        ended.ends = Some("2020-01-01T00:00:00Z".into());
-        let mut state = State {
-            offers: vec![ended],
-            ..State::default()
-        };
-        sort_owner_list(&mut state, &runner);
-        assert_eq!(state.offers[0].status, Status::Failed);
         // Other KeyJoker stops wait on a revisit, not on the owner.
         let offer = runner_offer("x", keyjoker, Status::Tracking);
         assert!(!owner_step(
