@@ -1800,28 +1800,28 @@ fn claim_held_licenses(
     Ok(())
 }
 
-/// Schema v11: an offer on the owner list holding a key is one a keyless re-listing pulled back
-/// from the Failed outcome ASF gave its key (`merge_offer_pair` before v11), since every other
-/// key outcome outranks it; a held key waits as Tracking and stays. The offer goes back to
-/// Failed, with the vault's note when the vault keeps that key as refused. An offer paused with
-/// its site keeps that owner-list status in `paused_offers`, which would bring it back.
+/// Schema v11: a waiting offer whose key the vault keeps as refused is one a keyless re-listing
+/// pulled back from the Failed outcome ASF gave that key (`merge_offer_pair` before v11). It goes
+/// back to Failed with the vault's note. A key still pending or held is not refused and stays. A
+/// paused entry saved for the offer would bring the waiting status back, so it goes too.
 fn settle_waiting_keyed_offers(state: &mut State, vault: &KeyVault) {
-    let owner_list = |s: Status| matches!(s, Status::NeedsYou | Status::Notified);
-    let paused = &mut state.paused_offers;
+    let refused: Vec<String> = vault
+        .keys
+        .values()
+        .filter(|kept| kept.refused)
+        .map(|kept| mask(&kept.key))
+        .collect();
     for o in &mut state.offers {
-        let paused_on_list = paused.get(&o.id).is_some_and(|p| owner_list(p.status));
-        if o.keys.is_empty() || !(owner_list(o.status) || paused_on_list) {
+        let waiting = matches!(
+            o.status,
+            Status::NeedsYou | Status::Notified | Status::Tracking
+        );
+        if !waiting || !o.keys.iter().any(|k| refused.contains(k)) {
             continue;
         }
-        paused.remove(&o.id);
+        state.paused_offers.remove(&o.id);
         o.status = Status::Failed;
-        if vault
-            .keys
-            .values()
-            .any(|kept| kept.refused && o.keys.contains(&mask(&kept.key)))
-        {
-            o.detail = kept_key_note();
-        }
+        o.detail = kept_key_note();
         println!(
             "{}: Failed {} (schema v11: its key was refused)",
             o.id, o.title
@@ -9519,34 +9519,56 @@ mod tests {
         // The offer the old merge pulled back, as state.json held it on the server: v11 settles it.
         let mut pulled_back = listed(Status::NeedsYou, sites::AWA_GIVEAWAY_DETAIL);
         pulled_back.keys = vec![mask("Q7RZK-4M2PX-9WBTD")];
-        // A key held while Steam keys are switched off waits as Tracking and stays; one paused
-        // with its site keeps its owner-list status aside, which v11 settles too.
-        let mut held = listed(Status::Tracking, "held");
-        held.id = "gamerpower:7".into();
-        held.claim_url = Some("https://www.alienwarearena.com/ucf/show/7".into());
-        held.keys = vec![mask("HELD1-4M2PX-9WBTD")];
-        let mut paused = held.clone();
-        paused.id = "gamerpower:8".into();
-        paused.claim_url = Some("https://www.alienwarearena.com/ucf/show/8".into());
+        // Only a key the vault keeps as refused settles an offer. A key still pending (a
+        // SteamGifts candidate waiting for the key budget) or held stays; a Tracking row reopened
+        // over a refused key, paused with its site, is settled and its saved status goes; an
+        // offer already claimed keeps its outcome whatever a stale pause entry says.
+        let other = |id: &str, status: Status, key: &str| {
+            let mut o = listed(status, "waiting");
+            o.id = id.into();
+            o.claim_url = Some(format!("https://www.alienwarearena.com/ucf/show/{id}"));
+            o.keys = vec![mask(key)];
+            o
+        };
         let mut state = State {
             offers: vec![
                 pulled_back,
                 listed(Status::NeedsYou, sites::AWA_GIVEAWAY_DETAIL),
-                held,
-                paused,
+                other("pending", Status::NeedsYou, "PEND1-4M2PX-9WBTD"),
+                other("reopened", Status::Tracking, "REFU2-4M2PX-9WBTD"),
+                other("claimed", Status::Claimed, "REFU3-4M2PX-9WBTD"),
             ],
-            paused_offers: [(
-                "gamerpower:8".to_string(),
-                serde_json::from_value(json!({ "status": "needs_you" })).unwrap(),
-            )]
-            .into(),
+            paused_offers: ["reopened", "claimed"]
+                .map(|id| {
+                    (
+                        id.to_string(),
+                        serde_json::from_value(json!({ "status": "needs_you" })).unwrap(),
+                    )
+                })
+                .into(),
             ..State::default()
         };
-        let mut refused = KeptKey::of(&state.offers[0], "Q7RZK-4M2PX-9WBTD");
-        refused.refused = true;
+        let refused = |i: usize, key: &str| {
+            let mut kept = KeptKey::of(&state.offers[i], key);
+            kept.refused = true;
+            kept
+        };
         let vault = KeyVault {
             path: PathBuf::new(),
-            keys: BTreeMap::from([("awa:giveaway:1903025".to_string(), refused)]),
+            keys: BTreeMap::from([
+                (
+                    "awa:giveaway:1903025".to_string(),
+                    refused(0, "Q7RZK-4M2PX-9WBTD"),
+                ),
+                (
+                    "awa:giveaway:2".to_string(),
+                    refused(3, "REFU2-4M2PX-9WBTD"),
+                ),
+                (
+                    "awa:giveaway:3".to_string(),
+                    refused(4, "REFU3-4M2PX-9WBTD"),
+                ),
+            ]),
         };
         settle_waiting_keyed_offers(&mut state, &vault);
         assert_eq!(
@@ -9554,13 +9576,20 @@ mod tests {
             (Status::Failed, kept_key_note())
         );
         assert_eq!(
-            state.offers[1].status,
-            Status::NeedsYou,
-            "no key, still waiting"
+            state.offers.iter().map(|o| o.status).collect::<Vec<_>>(),
+            [
+                Status::Failed,
+                Status::NeedsYou,
+                Status::NeedsYou,
+                Status::Failed,
+                Status::Claimed
+            ]
         );
-        assert_eq!(state.offers[2].status, Status::Tracking, "a held key stays");
-        assert_eq!(state.offers[3].status, Status::Failed);
-        assert!(state.paused_offers.is_empty());
+        assert_eq!(
+            state.paused_offers.keys().collect::<Vec<_>>(),
+            ["claimed"],
+            "only the settled offer's saved status goes"
+        );
 
         // Whichever source comes first, the refused key decides; a keyless claim still wins.
         let mut offers = vec![listed(Status::NeedsYou, sites::AWA_GIVEAWAY_DETAIL)];
