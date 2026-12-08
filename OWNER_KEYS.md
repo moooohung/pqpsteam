@@ -94,7 +94,7 @@ Deploy in this order. Keep the automatic-creation switch off throughout.
 3. Install the taskbot binary and bridge together, install both units, and install the bridge-port firewall rule. The rule drops loopback connections to port 18093 from any socket not owned by `taskbot`; the script ends with `--check`, which must print `taskbot: ok` and a refused `nobody` probe. Runtime rules do not survive a reboot, so the key-job unit runs `pqpsteam-key-job-firewall --rules` as root before every run; a failure there stops the run before the bridge starts.
 4. Enable the path unit. Do not move or replay an old Create manually.
 
-Every repository unit that invokes the binary carries the owner-key group and `ReadWritePaths=-/var/lib/pqpsteam-owner-keys -/var/lib/pqpsteam-steamgifts-key-jobs/jobs`. The runner producer units are `pqpsteam.service`, `pqpsteam-steamgifts-keys@.service`, and `pqpsteam-aliexpress.service`. The runner consumer is `taskbot-steamgifts-key-jobs.service`, started by `taskbot-steamgifts-key-jobs.path`.
+Every repository unit that invokes the binary carries the owner-key group and `ReadWritePaths=-/var/lib/pqpsteam-owner-keys -/var/lib/pqpsteam-steamgifts-key-jobs/jobs`. The runner producer units are `pqpsteam.service`, `pqpsteam-steamgifts-keys@.service`, and `pqpsteam-aliexpress.service`; the installer writes the access for `pqpsteam.service` and `pqpsteam-aliexpress.service` as `70-owner-keys.conf` drop-ins. The runner consumer is `taskbot-steamgifts-key-jobs.service`, started by `taskbot-steamgifts-key-jobs.path`.
 
 | Invoking unit | Command | Owner-key writes | Other state writes |
 | --- | --- | --- | --- |
