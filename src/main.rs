@@ -2817,13 +2817,24 @@ fn in_play(status: Status) -> bool {
     )
 }
 
-/// Keeps the newest `keep` offers, dropping settled ones first: an offer still in play leaves only
-/// once it is settled.
-fn keep_recent(offers: &mut Vec<Offer>, keep: usize) {
+/// Keeps the newest `keep` offers, dropping settled ones first: an offer still in play, or whose
+/// giveaway its site's list still runs, leaves only once neither holds. A dropped page stays in
+/// `seen_threads`, so a running giveaway dropped here could never be listed or retried again.
+fn keep_recent(offers: &mut Vec<Offer>, keep: usize, running: &BTreeMap<String, RunningList>) {
+    let running: HashSet<String> = running
+        .values()
+        .flat_map(|list| &list.pages)
+        .filter_map(|page| giveaways::page_of(page))
+        .collect();
+    let held = |o: &Offer| {
+        in_play(o.status)
+            || giveaways::page_of(o.claim_url.as_deref().unwrap_or(&o.url))
+                .is_some_and(|page| running.contains(&page))
+    };
     offers.sort_by_key(|o| std::cmp::Reverse(o.first_seen));
-    let mut room = keep.saturating_sub(offers.iter().filter(|o| in_play(o.status)).count());
+    let mut room = keep.saturating_sub(offers.iter().filter(|o| held(o)).count());
     offers.retain(|o| {
-        if in_play(o.status) {
+        if held(o) {
             return true;
         }
         let keep = room > 0;
@@ -4960,7 +4971,7 @@ fn main() -> Result<()> {
         }
     }
 
-    keep_recent(&mut state.offers, limits.keep_offers);
+    keep_recent(&mut state.offers, limits.keep_offers, &state.running_lists);
     state.last_run = now();
     for e in &errors {
         eprintln!("{e}");
@@ -7006,13 +7017,70 @@ mod tests {
             (0..limits().keep_offers as u64)
                 .map(|i| offer(format!("claimed:{i}"), Status::Claimed, 10 + i)),
         );
-        keep_recent(&mut offers, limits().keep_offers);
+        keep_recent(&mut offers, limits().keep_offers, &BTreeMap::new());
 
         assert_eq!(offers.len(), limits().keep_offers);
         let kept = |id: &str| offers.iter().any(|o| o.id == id);
         assert!(kept("entered") && kept("tracking"));
         assert!(!kept("claimed:0") && !kept("claimed:1"));
         assert!(kept(&format!("claimed:{}", limits().keep_offers - 1)));
+    }
+
+    // On 2026-12-10 the server's giveaway.su list ran 63 giveaways, and 46 of them had been dropped
+    // as failed offers under the cap, so their retries never reached the runner.
+    #[test]
+    fn the_offer_cap_keeps_a_failed_offer_whose_giveaway_its_list_still_runs() {
+        let offer = |id: String, url: &str, status: Status, first_seen: u64| {
+            let mut o = runner_offer(&id, url, status);
+            o.first_seen = first_seen;
+            o
+        };
+        let mut offers = vec![
+            offer(
+                "giveawaysu:2034".into(),
+                "https://giveaway.su/giveaway/view/2034",
+                Status::Failed,
+                1,
+            ),
+            offer(
+                "giveawaysu:1100".into(),
+                "https://giveaway.su/giveaway/view/1100",
+                Status::Failed,
+                2,
+            ),
+        ];
+        offers.extend((0..limits().keep_offers as u64).map(|i| {
+            offer(
+                format!("claimed:{i}"),
+                "https://givee.club/en/event/1",
+                Status::Claimed,
+                10 + i,
+            )
+        }));
+        let mut running = BTreeMap::new();
+        running.insert(
+            "giveawaysu".to_string(),
+            RunningList {
+                read_at: 5,
+                pages: ["https://giveaway.su/giveaway/view/2034".to_string()].into(),
+            },
+        );
+        keep_recent(&mut offers, limits().keep_offers, &running);
+
+        let kept = |id: &str| offers.iter().any(|o| o.id == id);
+        assert!(kept("giveawaysu:2034"));
+        assert!(!kept("giveawaysu:1100"));
+        assert_eq!(offers.len(), limits().keep_offers);
+        assert!(!kept("claimed:0"));
+
+        // Once the list stops running it, the offer is settled like any other.
+        running.get_mut("giveawaysu").unwrap().pages.clear();
+        keep_recent(&mut offers, limits().keep_offers - 1, &running);
+        assert!(!kept_in(&offers, "giveawaysu:2034"));
+    }
+
+    fn kept_in(offers: &[Offer], id: &str) -> bool {
+        offers.iter().any(|o| o.id == id)
     }
 
     #[test]
