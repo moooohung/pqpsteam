@@ -170,7 +170,9 @@ pub fn site_key(url: &str) -> Option<&'static str> {
         "freeanywhere"
     } else if on("humblebundle.com") && path.starts_with("store/") {
         "humble"
-    } else if on("alienwarearena.com") && path.starts_with("ucf/show/") {
+    } else if on("alienwarearena.com")
+        && (path.starts_with("ucf/show/") || path.starts_with("community-giveaways/"))
+    {
         "alienware_giveaways"
     } else {
         return None;
@@ -540,6 +542,10 @@ mod tests {
             (
                 "alienware_giveaways",
                 "https://na.alienwarearena.com/ucf/show/1/x",
+            ),
+            (
+                "alienware_giveaways",
+                "https://www.alienwarearena.com/community-giveaways/2176900",
             ),
         ];
         for (key, url) in pages {
