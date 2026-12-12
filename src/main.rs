@@ -2635,7 +2635,14 @@ fn merge_taskbot(
                 }
                 None => (
                     r.status,
-                    format!("브라우저 러너: {}", redact(&r.detail)),
+                    format!(
+                        "브라우저 러너: {}",
+                        if keyjoker_page(&link) && KEYJOKER_DISCORD_VERIFICATION.is_match(&r.detail) {
+                            "Verify your Discord account, then retry the KeyJoker task.".into()
+                        } else {
+                            redact(&r.detail)
+                        }
+                    ),
                     Vec::new(),
                 ),
             };
@@ -2697,17 +2704,30 @@ fn owner_step(o: &Offer, row: Option<&TaskbotResult>) -> bool {
         && row.is_some_and(|r| {
             step(r)
                 && (LAST_OWNER_STEP.is_match(&r.detail)
-                    || ACCOUNT_OWNER_STEPS.contains(&r.detail.as_str()))
+                    || r.detail == DISCORD_LINK_EXPIRED
+                    || (keyjoker_page(&runner_key(link))
+                        && (KEYJOKER_OWNER_STEPS.contains(&r.detail.as_str())
+                            || KEYJOKER_DISCORD_VERIFICATION.is_match(&r.detail)
+                            || KEYJOKER_ACCOUNT_LINK.is_match(&r.detail)
+                            || r.detail.starts_with("X "))))
         })
 }
 
-/// The bridge's words for an account step only the owner can take, which blocks the giveaway
-/// until it is done: relinking Discord on the PC (bridge.user.js DISCORD_LINK_EXPIRED) and linking
-/// Steam to KeyJoker (earnKeyJokerCredits).
-const ACCOUNT_OWNER_STEPS: [&str; 2] = [
-    "Discord link expired, sign-in needed: [KO_DISCORD_LINK_EXPIRED]",
-    "KeyJoker Steam account not linked",
+const DISCORD_LINK_EXPIRED: &str =
+    "Discord link expired, sign-in needed: [KO_DISCORD_LINK_EXPIRED]";
+const KEYJOKER_OWNER_STEPS: [&str; 2] = [
+    "hCaptcha at Accept Invite on Discord (KeyJoker task)",
+    "‘화면 열기’로 Discord에 로그인해 주시면 저장해 두고 이어서 진행할게요.",
 ];
+static KEYJOKER_DISCORD_VERIFICATION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\ADiscord account verification needed for [^\s]+ \(code 40002\)\z").unwrap()
+});
+static KEYJOKER_ACCOUNT_LINK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\AKeyJoker \S+(?: \S+)* account not linked\z").unwrap());
+
+fn keyjoker_page(canonical: &str) -> bool {
+    canonical.starts_with("https://www.keyjoker.com/giveaways/")
+}
 
 /// The bridge's own words for an Epic order stopped at a check only a person passes.
 const EPIC_OWNER_STEPS: [&str; 2] = ["checkout captcha", "Epic showed a bot check"];
@@ -8363,6 +8383,70 @@ mod tests {
                 None
             ))
         ));
+    }
+
+    #[test]
+    fn keyjoker_runner_stops_reach_the_owner_list_only_when_a_person_is_needed() {
+        let keyjoker = "https://www.keyjoker.com/giveaways/example";
+        let other = "https://giveaway.su/giveaway/view/2104";
+        let person_steps = [
+            "hCaptcha at Accept Invite on Discord (KeyJoker task)",
+            "‘화면 열기’로 Discord에 로그인해 주시면 저장해 두고 이어서 진행할게요.",
+            "Discord account verification needed for example-user (code 40002)",
+            "KeyJoker Discord account not linked",
+            "X sign-in required",
+        ];
+        let cases = person_steps
+            .into_iter()
+            .flat_map(|detail| {
+                [
+                    (keyjoker, detail, Status::NeedsYou, None, Status::NeedsYou),
+                    (other, detail, Status::NeedsYou, None, Status::Failed),
+                    (keyjoker, detail, Status::NeedsYou, Some(60), Status::Tracking),
+                    (keyjoker, detail, Status::Failed, None, Status::Failed),
+                ]
+            })
+            .chain([
+                (
+                    keyjoker,
+                    "KeyJoker has no Steam group, wishlist or curator task to earn credits; 1800/2000 credits",
+                    Status::Tracking,
+                    Some(60),
+                    Status::Tracking,
+                ),
+                (
+                    keyjoker,
+                    "KeyJoker Discord join did not finish (no answer)",
+                    Status::NeedsYou,
+                    None,
+                    Status::Failed,
+                ),
+            ]);
+        let mut mismatches = Vec::new();
+        for (url, detail, status, retry_at, expected) in cases {
+            let mut state = State {
+                offers: vec![runner_offer("example", url, status)],
+                ..State::default()
+            };
+            let runner = HashMap::from([(
+                runner_key(url),
+                TaskbotResult {
+                    url: url.into(),
+                    status,
+                    key: None,
+                    detail: detail.into(),
+                    retry_at,
+                    signin: None,
+                    at: 1,
+                },
+            )]);
+            sort_owner_list(&mut state, &runner);
+            let actual = state.offers[0].status;
+            if actual != expected {
+                mismatches.push(format!("{url} {detail}: expected {expected:?}, got {actual:?}"));
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
 
     #[test]
