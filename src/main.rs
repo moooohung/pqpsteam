@@ -2709,7 +2709,7 @@ fn owner_step(o: &Offer, row: Option<&TaskbotResult>) -> bool {
                         && (KEYJOKER_OWNER_STEPS.contains(&r.detail.as_str())
                             || KEYJOKER_DISCORD_VERIFICATION.is_match(&r.detail)
                             || KEYJOKER_ACCOUNT_LINK.is_match(&r.detail)
-                            || r.detail.starts_with("X "))))
+                            || KEYJOKER_X_WALLS.contains(&r.detail.as_str()))))
         })
 }
 
@@ -2718,6 +2718,12 @@ const DISCORD_LINK_EXPIRED: &str =
 const KEYJOKER_OWNER_STEPS: [&str; 2] = [
     "hCaptcha at Accept Invite on Discord (KeyJoker task)",
     "‘화면 열기’로 Discord에 로그인해 주시면 저장해 두고 이어서 진행할게요.",
+];
+/// The walls a KeyJoker X follow card meets on x.com (taskbot bridge.user.js, `follow-x`).
+const KEYJOKER_X_WALLS: [&str; 3] = [
+    "X sign-in wall at Follow (KeyJoker task)",
+    "X captcha at Follow (KeyJoker task)",
+    "X account locked at Follow (KeyJoker task)",
 ];
 static KEYJOKER_DISCORD_VERIFICATION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\ADiscord account verification needed for [^\s]+ \(code 40002\)\z").unwrap()
@@ -8394,7 +8400,9 @@ mod tests {
             "‘화면 열기’로 Discord에 로그인해 주시면 저장해 두고 이어서 진행할게요.",
             "Discord account verification needed for example-user (code 40002)",
             "KeyJoker Discord account not linked",
-            "X sign-in required",
+            "X sign-in wall at Follow (KeyJoker task)",
+            "X captcha at Follow (KeyJoker task)",
+            "X account locked at Follow (KeyJoker task)",
         ];
         let cases = person_steps
             .into_iter()
@@ -8417,6 +8425,13 @@ mod tests {
                 (
                     keyjoker,
                     "KeyJoker Discord join did not finish (no answer)",
+                    Status::NeedsYou,
+                    None,
+                    Status::Failed,
+                ),
+                (
+                    keyjoker,
+                    "KeyJoker X follow did not finish (failed)",
                     Status::NeedsYou,
                     None,
                     Status::Failed,
