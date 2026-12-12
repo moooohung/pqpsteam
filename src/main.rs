@@ -6781,7 +6781,7 @@ mod tests {
             let rows = json!([{ "url": COMMUNITY, "status": status, "key": null,
                 "detail": "x", "at": 1, "retry_at": retry.then_some(4_000_000_000u64), "signin": signin }])
             .to_string();
-            merge_results("community-wait", &rows, &asf_at("http://127.0.0.1:9"), &mut state);
+            merge_results("awacg-wait", &rows, &asf_at("http://127.0.0.1:9"), &mut state);
             sort_owner_list(&mut state, &parse_runner_rows(&rows).unwrap());
             assert_eq!(status_of(&state, "awa-community:2176900"), Status::Tracking, "{status} {signin:?}");
         }
@@ -6805,23 +6805,23 @@ mod tests {
         };
         let asf = fake_asf(Some("OK"));
         let mut state = fresh_state();
-        merge_results("entered", &row("entered", None, 1), &asf, &mut state);
+        merge_results("awacg-entered", &row("entered", None, 1), &asf, &mut state);
         assert_eq!(status_of(&state, "awa-community:2176900"), Status::Entered);
         sort_owner_list(&mut state, &HashMap::new());
         assert_eq!(status_of(&state, "awa-community:2176900"), Status::Entered);
-        merge_results("lost", &row("lost", None, 2), &asf, &mut state);
+        merge_results("awacg-lost", &row("lost", None, 2), &asf, &mut state);
         assert_eq!(status_of(&state, "awa-community:2176900"), Status::Lost);
 
         let mut won = fresh_state();
-        merge_results("entered", &row("entered", None, 1), &asf, &mut won);
-        merge_results("won", &row("claimed", Some("Q7RZK-4M2PX-9WBTD"), 3), &asf, &mut won);
+        merge_results("awacg-entered-won", &row("entered", None, 1), &asf, &mut won);
+        merge_results("awacg-won", &row("claimed", Some("Q7RZK-4M2PX-9WBTD"), 3), &asf, &mut won);
         assert_eq!(status_of(&won, "awa-community:2176900"), Status::Claimed);
         assert!(won.tried_keys.contains(&key_id("Q7RZK-4M2PX-9WBTD")));
         assert_eq!(won.offers[0].keys, [mask("Q7RZK-4M2PX-9WBTD")]);
 
         let mut code = fresh_state();
-        merge_results("entered", &row("entered", None, 1), &asf, &mut code);
-        merge_results("code", &row("not_steam", None, 3), &asf, &mut code);
+        merge_results("awacg-entered-code", &row("entered", None, 1), &asf, &mut code);
+        merge_results("awacg-code", &row("not_steam", None, 3), &asf, &mut code);
         assert_eq!(status_of(&code, "awa-community:2176900"), Status::NotSteam);
     }
 
