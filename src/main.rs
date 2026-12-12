@@ -2484,7 +2484,7 @@ fn runner_rows(path: &Path) -> Result<Option<HashMap<String, TaskbotResult>>> {
 
 /// What a Community Giveaway offer says until the runner's first word on it.
 const AWA_COMMUNITY_QUEUED: &str =
-    "PLACEHOLDER: Alienware Arena community giveaway, queued for the browser runner to enter";
+    "Alienware Arena 커뮤니티 추첨 · 브라우저 러너가 무료 응모 후 당첨 시 Steam 자동 등록";
 
 /// Queues each open Community Giveaway the account's tier reaches that has no offer yet; the
 /// browser runner enters it and later reads the winner's key. The offer is `Tracking`, so it stays
