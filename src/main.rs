@@ -2638,7 +2638,9 @@ fn merge_taskbot(
                     format!(
                         "브라우저 러너: {}",
                         if keyjoker_page(&link) && KEYJOKER_DISCORD_VERIFICATION.is_match(&r.detail) {
-                            "Verify your Discord account, then retry the KeyJoker task.".into()
+                            KEYJOKER_DISCORD_VERIFY_NOTE.into()
+                        } else if keyjoker_page(&link) && r.detail == KEYJOKER_OWNER_STEPS[1] {
+                            KEYJOKER_DISCORD_SIGNIN_NOTE.into()
                         } else {
                             redact(&r.detail)
                         }
@@ -2719,6 +2721,10 @@ const KEYJOKER_OWNER_STEPS: [&str; 2] = [
     "hCaptcha at Accept Invite on Discord (KeyJoker task)",
     "‘화면 열기’로 Discord에 로그인해 주시면 저장해 두고 이어서 진행할게요.",
 ];
+/// What the owner reads for those two Discord steps (text by Writer): the handle stays out of the
+/// first, and the second also covers a server browser signed in to another Discord account.
+const KEYJOKER_DISCORD_VERIFY_NOTE: &str = "Discord 계정 인증(전화번호나 이메일 확인, 오류 40002)이 필요해 서버 가입을 마치지 못했으니, 인증을 마쳐 주시면 KeyJoker 과제를 다시 시도할게요.";
+const KEYJOKER_DISCORD_SIGNIN_NOTE: &str = "Discord가 로그아웃됐거나 다른 계정으로 로그인돼 있으니, ‘화면 열기’로 KeyJoker에 연결된 Discord 계정에 로그인해 주시면 저장해 두고 이어서 진행할게요.";
 /// The walls a KeyJoker X follow card meets on x.com (taskbot bridge.user.js, `follow-x`).
 const KEYJOKER_X_WALLS: [&str; 3] = [
     "X sign-in wall at Follow (KeyJoker task)",
@@ -5463,6 +5469,24 @@ mod tests {
         let page = "https://key-hub.eu/giveaway/128";
         assert_eq!(state.offers[0].claim_url.as_deref(), Some(page));
         assert_eq!(state.runner_retries, BTreeMap::from([(page.into(), 5_000)]));
+    }
+
+    #[test]
+    fn keyjoker_discord_steps_read_as_the_owner_instruction_without_the_handle() {
+        let page = "https://www.keyjoker.com/giveaways/example";
+        for (detail, shown) in [
+            ("Discord account verification needed for example-user (code 40002)", KEYJOKER_DISCORD_VERIFY_NOTE),
+            ("‘화면 열기’로 Discord에 로그인해 주시면 저장해 두고 이어서 진행할게요.", KEYJOKER_DISCORD_SIGNIN_NOTE),
+        ] {
+            let mut state = State {
+                offers: vec![runner_offer("keyjoker:example", page, Status::Tracking)],
+                ..State::default()
+            };
+            let row = serde_json::json!([{ "url": page, "status": "needs_you", "detail": detail, "at": 1 }]);
+            merge_results("kj-discord-note", &row.to_string(), &fake_asf(Some("OK")), &mut state);
+            assert_eq!(state.offers[0].detail, format!("브라우저 러너: {shown}"));
+            assert!(!state.offers[0].detail.contains("example-user"));
+        }
     }
 
     #[test]
