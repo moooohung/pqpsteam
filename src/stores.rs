@@ -1114,12 +1114,30 @@ pub struct AwaAssignedKey {
     pub is_not_steam: bool,
 }
 
+/// One Community Giveaway of the community list (`/esi/featured-tile-data/CommunityGiveaway`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AwaCommunityGiveaway {
+    pub id: u64,
+    pub title: String,
+    pub tier: u64,
+    /// Unix seconds; `None` once the giveaway is closed.
+    pub closes_at: Option<u64>,
+    /// The site's own flag for the signed-in account.
+    pub user_has_entered: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Alienware {
     pub account: AwaAccount,
     pub vault: Vec<AwaVaultGame>,
     pub assigned_keys: Vec<AwaAssignedKey>,
+    /// The community list, or why it could not be read; a failed read leaves the rest as it is.
+    pub community: std::result::Result<Vec<AwaCommunityGiveaway>, String>,
 }
+
+/// The list is 15 giveaways a page with the open ones first (2026-12-12: 12 open on page 1, none
+/// on page 2), so four pages reach every giveaway still open.
+const AWA_COMMUNITY_PAGES: u64 = 4;
 
 static AWA_NOT_FULL_GAME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:\d+\s*(?:month|months|day|days)\s+of|new players only|subscription|free trial)\b")
@@ -1502,6 +1520,53 @@ pub fn parse_awa_rewards_list(doc: &Value) -> Vec<AwaAssignedKey> {
     out
 }
 
+/// The giveaways of one page of the community list, in the order the site gives them. A row
+/// without an id or a tier is left out: it is never listed on a guess.
+pub fn parse_awa_community_page(doc: &Value) -> Vec<AwaCommunityGiveaway> {
+    let Some(rows) = doc["data"].as_array() else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|r| {
+            Some(AwaCommunityGiveaway {
+                id: json_u64(&r["id"])?,
+                title: r["title"].as_str().unwrap_or_default().trim().to_string(),
+                tier: json_u64(&r["tier"])?,
+                closes_at: r["closesAt"].as_str().and_then(crate::sites::parse_iso_utc),
+                user_has_entered: r["userHasEntered"] == true,
+            })
+        })
+        .collect()
+}
+
+fn awa_community_giveaways(session: &Session, base: &str) -> Result<Vec<AwaCommunityGiveaway>> {
+    let mut out = Vec::new();
+    for page in 1..=AWA_COMMUNITY_PAGES {
+        let suffix = if page == 1 {
+            String::new()
+        } else {
+            format!("/{page}")
+        };
+        let doc: Value = session
+            .http
+            .get(format!(
+                "{base}/esi/featured-tile-data/CommunityGiveaway{suffix}"
+            ))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()?
+            .error_for_status()?
+            .json()?;
+        let rows = parse_awa_community_page(&doc);
+        let any_open = rows.iter().any(|g| g.closes_at.is_some());
+        out.extend(rows);
+        if !any_open {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 impl Alienware {
     pub fn open(dir: &Path) -> Result<std::result::Result<Self, Offer>> {
         let login = format!("{AWA}/login");
@@ -1571,10 +1636,14 @@ impl Alienware {
             }
         }
 
+        let community =
+            awa_community_giveaways(session, base).map_err(|e| format!("{e:#}"));
+
         Ok(Ok(Self {
             account,
             vault,
             assigned_keys,
+            community,
         }))
     }
 }
@@ -2480,6 +2549,51 @@ mod tests {
         assert!(!rew[0].is_fanatical);
     }
 
+    const AWA_TILES_1: &str = include_str!("../tests/fixtures/awa-community/tiles-page1.json");
+    const AWA_TILES_2: &str = include_str!("../tests/fixtures/awa-community/tiles-page2.json");
+
+    #[test]
+    fn the_community_list_gives_each_giveaways_tier_close_time_and_the_accounts_flag() {
+        let page = parse_awa_community_page(&serde_json::from_str(AWA_TILES_1).unwrap());
+        let closes = crate::sites::parse_iso_utc("2026-12-14T20:00:00").unwrap();
+        assert_eq!(
+            page.iter()
+                .map(|g| (g.id, g.tier, g.closes_at, g.user_has_entered))
+                .collect::<Vec<_>>(),
+            [
+                (2176900, 1, Some(closes), false),
+                (2176922, 4, crate::sites::parse_iso_utc("2026-12-18T13:00:00"), false),
+                (2176893, 1, None, false),
+            ]
+        );
+        assert_eq!(page[0].title, "Woodle Tree 2: Deluxe+");
+        let entered = parse_awa_community_page(&json!({ "data": [
+            { "id": 7, "title": "T", "tier": 1, "closesAt": "2026-12-14 20:00:00", "userHasEntered": true },
+            { "id": 8, "title": "no tier", "closesAt": "2026-12-14 20:00:00" },
+            { "title": "no id", "tier": 1 },
+        ]}));
+        assert_eq!(entered.len(), 1);
+        assert!(entered[0].user_has_entered);
+    }
+
+    #[test]
+    fn the_community_list_is_read_page_by_page_until_a_page_has_no_open_giveaway() {
+        let (base, requests) = crate::fake_http::serve(|method, target, _| match (method, target) {
+            ("GET", "/esi/featured-tile-data/CommunityGiveaway") => (200, AWA_TILES_1.to_string()),
+            ("GET", "/esi/featured-tile-data/CommunityGiveaway/2") => (200, AWA_TILES_2.to_string()),
+            _ => (404, String::new()),
+        });
+        let giveaways = awa_community_giveaways(&session(&base, &[]), &base).unwrap();
+        assert_eq!(giveaways.len(), 5);
+        assert_eq!(
+            requests.lock().unwrap().iter().map(|r| r.split(' ').nth(1).unwrap().to_string()).collect::<Vec<_>>(),
+            [
+                "/esi/featured-tile-data/CommunityGiveaway",
+                "/esi/featured-tile-data/CommunityGiveaway/2"
+            ]
+        );
+    }
+
     #[test]
     fn alienware_open_at_handles_logged_out_and_signed_in_responses() {
         let logged_out = Arc::new(AtomicBool::new(true));
@@ -2530,5 +2644,9 @@ mod tests {
         assert_eq!(awa.vault.len(), 1);
         assert_eq!(awa.assigned_keys.len(), 1);
         assert_eq!(awa.assigned_keys[0].key, "Q7RZK-4M2PX-9WBTD");
+        assert!(
+            awa.community.is_err(),
+            "an unreadable community list leaves the vault and keys as read"
+        );
     }
 }

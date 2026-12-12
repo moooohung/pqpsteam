@@ -2225,9 +2225,14 @@ fn settle_alienware(
             continue;
         }
 
+        let community_id = item
+            .id
+            .strip_prefix("awa:giveaway:")
+            .map(|gid| format!("awa-community:{gid}"));
         let norm_url = normalize_url(&item.url);
         let match_idx = state.offers.iter().position(|o| {
             o.id == item.id
+                || community_id.as_deref() == Some(o.id.as_str())
                 || (item.url != stores::AWA_REWARDS_URL
                     && (o.claim_url.as_deref().map(normalize_url).as_ref() == Some(&norm_url)
                         || normalize_url(&o.url) == norm_url))
@@ -2482,6 +2487,44 @@ fn runner_rows(path: &Path) -> Result<Option<HashMap<String, TaskbotResult>>> {
     }
 }
 
+/// What a Community Giveaway offer says until the runner's first word on it.
+const AWA_COMMUNITY_QUEUED: &str =
+    "Alienware Arena 커뮤니티 추첨 · 브라우저 러너가 무료 응모 후 당첨 시 Steam 자동 등록";
+
+/// Queues each open Community Giveaway the account's tier reaches that has no offer yet; the
+/// browser runner enters it and later reads the winner's key. The offer is `Tracking`, so it stays
+/// off the owner's list: only the runner's own sign-in or check report ever brings a step to it.
+/// A giveaway with an offer, closed or above the tier is left as it is.
+fn list_awa_community(state: &mut State, awa: &stores::Alienware, now: u64, errors: &mut Vec<String>) {
+    let giveaways = match &awa.community {
+        Ok(giveaways) => giveaways,
+        Err(why) => {
+            errors.push(format!("Alienware Arena community giveaways: {why}"));
+            return;
+        }
+    };
+    for g in giveaways {
+        let id = format!("awa-community:{}", g.id);
+        if g.closes_at.is_none_or(|closes| closes <= now)
+            || g.tier > awa.account.tier
+            || state.offers.iter().any(|o| o.id == id)
+        {
+            continue;
+        }
+        record(
+            state,
+            Offer::new(
+                id,
+                "Alienware Arena",
+                g.title.clone(),
+                sites::awa_community_url(g.id),
+                Status::Tracking,
+                AWA_COMMUNITY_QUEUED.into(),
+            ),
+        );
+    }
+}
+
 /// Shows the runner's outcome on the offer whose link it worked on; a Steam key it got is
 /// redeemed through ASF like a posted key. Settled offers stay as they are; an entered raffle
 /// takes the runner's word after its draw.
@@ -2678,6 +2721,7 @@ fn runner_visits(o: &Offer, link: &str) -> bool {
     giveaways::is_runner_page(link)
         || giveaways::is_key_giveaway(link)
         || sites::is_awa_giveaway(link)
+        || sites::is_awa_community_giveaway(link)
         || o.id.starts_with("awa:vault:")
         || epic_store_page(link)
         || link
@@ -4877,6 +4921,12 @@ fn main() -> Result<()> {
                     ) {
                         errors.push(format!("Alienware Arena: {e:#}"));
                     }
+                    if settings
+                        .sites
+                        .allows(&sites::awa_community_url(0))
+                    {
+                        list_awa_community(&mut state, &awa, run_now, &mut errors);
+                    }
                 }
                 Ok(Err(signin)) => record(&mut state, signin),
                 Err(e) => errors.push(format!("Alienware Arena: {e:#}")),
@@ -6658,6 +6708,126 @@ mod tests {
         );
         assert_eq!(won.offers[0].status, Status::Claimed);
         assert!(won.tried_keys.contains(&key_id("Q7RZK-4M2PX-9WBTD")));
+    }
+
+    fn community_tiles() -> Vec<stores::AwaCommunityGiveaway> {
+        let page = |raw: &str| stores::parse_awa_community_page(&serde_json::from_str(raw).unwrap());
+        let mut all = page(include_str!("../tests/fixtures/awa-community/tiles-page1.json"));
+        all.extend(page(include_str!("../tests/fixtures/awa-community/tiles-page2.json")));
+        all
+    }
+
+    fn awa_with(tier: u64, community: Result<Vec<stores::AwaCommunityGiveaway>, String>) -> stores::Alienware {
+        stores::Alienware {
+            account: stores::AwaAccount {
+                arp: 0,
+                tier,
+                game_purchased: false,
+                purchases: HashSet::new(),
+            },
+            vault: Vec::new(),
+            assigned_keys: Vec::new(),
+            community,
+        }
+    }
+
+    const COMMUNITY: &str = "https://www.alienwarearena.com/community-giveaways/2176900";
+
+    #[test]
+    fn open_community_giveaways_within_the_tier_are_queued_once_and_stay_off_the_owner_list() {
+        let at = sites::parse_iso_utc("2026-12-12T12:00:00").unwrap();
+        let mut errors = Vec::new();
+        let mut state = State::default();
+        let awa = awa_with(1, Ok(community_tiles()));
+        list_awa_community(&mut state, &awa, at, &mut errors);
+        assert_eq!(
+            state
+                .offers
+                .iter()
+                .map(|o| (o.id.as_str(), o.url.as_str(), o.status))
+                .collect::<Vec<_>>(),
+            [("awa-community:2176900", COMMUNITY, Status::Tracking)],
+            "tier 4 and closed giveaways are not queued"
+        );
+        assert!(errors.is_empty());
+
+        // The runner's word is never overwritten by another listing.
+        state.offers[0].status = Status::Lost;
+        list_awa_community(&mut state, &awa, at, &mut errors);
+        assert_eq!(state.offers.len(), 1);
+        assert_eq!(state.offers[0].status, Status::Lost);
+
+        let mut high = State::default();
+        list_awa_community(&mut high, &awa_with(4, Ok(community_tiles())), at, &mut errors);
+        assert_eq!(high.offers.len(), 2);
+
+        let mut late = State::default();
+        let after_close = sites::parse_iso_utc("2026-12-14T20:00:00").unwrap();
+        list_awa_community(&mut late, &awa, after_close, &mut errors);
+        assert!(late.offers.is_empty(), "an ended giveaway is not queued");
+
+        let mut unread = State::default();
+        list_awa_community(&mut unread, &awa_with(1, Err("503".into())), at, &mut errors);
+        assert!(unread.offers.is_empty());
+        assert_eq!(errors.len(), 1);
+
+        // With no runner row yet, and with rows that wait on the runner, the offer is not a to-do.
+        let mut fresh = State::default();
+        list_awa_community(&mut fresh, &awa, at, &mut errors);
+        sort_owner_list(&mut fresh, &HashMap::new());
+        assert_eq!(status_of(&fresh, "awa-community:2176900"), Status::Tracking);
+        for (status, retry, signin) in [
+            ("tracking", true, None),
+            ("failed", true, None),
+            ("needs_you", true, None),
+            ("needs_you", true, Some("alienware")),
+        ] {
+            let mut state = fresh_state();
+            let rows = json!([{ "url": COMMUNITY, "status": status, "key": null,
+                "detail": "x", "at": 1, "retry_at": retry.then_some(4_000_000_000u64), "signin": signin }])
+            .to_string();
+            merge_results("awacg-wait", &rows, &asf_at("http://127.0.0.1:9"), &mut state);
+            sort_owner_list(&mut state, &parse_runner_rows(&rows).unwrap());
+            assert_eq!(status_of(&state, "awa-community:2176900"), Status::Tracking, "{status} {signin:?}");
+        }
+    }
+
+    fn fresh_state() -> State {
+        let mut state = State::default();
+        list_awa_community(
+            &mut state,
+            &awa_with(1, Ok(community_tiles())),
+            sites::parse_iso_utc("2026-12-12T12:00:00").unwrap(),
+            &mut Vec::new(),
+        );
+        state
+    }
+
+    #[test]
+    fn an_entered_community_giveaway_waits_for_its_draw_then_takes_the_win_or_the_loss() {
+        let row = |status: &str, key: Option<&str>, at: u64| {
+            json!([{ "url": COMMUNITY, "status": status, "key": key, "detail": "d", "at": at }]).to_string()
+        };
+        let asf = fake_asf(Some("OK"));
+        let mut state = fresh_state();
+        merge_results("awacg-entered", &row("entered", None, 1), &asf, &mut state);
+        assert_eq!(status_of(&state, "awa-community:2176900"), Status::Entered);
+        sort_owner_list(&mut state, &HashMap::new());
+        assert_eq!(status_of(&state, "awa-community:2176900"), Status::Entered);
+        merge_results("awacg-lost", &row("lost", None, 2), &asf, &mut state);
+        assert_eq!(status_of(&state, "awa-community:2176900"), Status::Lost);
+
+        let mut won = fresh_state();
+        merge_results("awacg-entered-won", &row("entered", None, 1), &asf, &mut won);
+        merge_results("awacg-won", &row("claimed", Some("Q7RZK-4M2PX-9WBTD"), 3), &asf, &mut won);
+        assert_eq!(status_of(&won, "awa-community:2176900"), Status::Claimed);
+        assert!(won.tried_keys.contains(&key_id("Q7RZK-4M2PX-9WBTD")));
+        assert_eq!(won.offers[0].keys, [mask("Q7RZK-4M2PX-9WBTD")]);
+
+        let mut code = fresh_state();
+        merge_results("awacg-entered-code", &row("entered", None, 1), &asf, &mut code);
+        merge_results("awacg-code", &row("not_steam", None, 3), &asf, &mut code);
+        assert_eq!(status_of(&code, "awa-community:2176900"), Status::NotSteam);
     }
 
     /// The runner's rows for `pages` (id, link, detail, revisit) applied to their offers, then the
@@ -9390,6 +9560,7 @@ mod tests {
                 purchases: HashSet::new(),
             },
             vault: Vec::new(),
+            community: Ok(Vec::new()),
             assigned_keys: vec![
                 stores::AwaAssignedKey {
                     id: "awa:giveaway:2170863".into(),
@@ -9469,6 +9640,73 @@ mod tests {
             .find(|o| o.id == "awa:giveaway:1249")
             .unwrap();
         assert_eq!(fanatical_offer.status, Status::NeedsYou);
+        assert_eq!(commands.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn settle_alienware_matches_a_won_community_giveaway_to_its_existing_offer() {
+        let (asf, commands) = fake_asf_logged(Some("OK"));
+        let gw_doc = json!({
+            "success": true,
+            "giveaways": [
+                {
+                    "giveaway_id": 2176900,
+                    "giveaway_name": "Woodle Tree 2: Deluxe+",
+                    "giveaway_url": null,
+                    "status": "assigned",
+                    "value": "Q7RZK-4M2PX-9WBTD",
+                    "giveaway_redemption_steps": "1. Open Steam"
+                }
+            ]
+        });
+        let awa = stores::Alienware {
+            account: stores::AwaAccount {
+                arp: 100,
+                tier: 1,
+                game_purchased: false,
+                purchases: HashSet::new(),
+            },
+            vault: Vec::new(),
+            assigned_keys: stores::parse_awa_giveaways_list(&gw_doc),
+            community: Ok(Vec::new()),
+        };
+        let mut state = State {
+            offers: vec![Offer::new(
+                "awa-community:2176900".into(),
+                "Alienware Arena",
+                "Woodle Tree 2: Deluxe+".into(),
+                COMMUNITY.into(),
+                Status::Entered,
+                String::new(),
+            )],
+            ..State::default()
+        };
+        let path = std::env::temp_dir().join(format!(
+            "awa-community-settle-test-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut vault = KeyVault::load(&path).unwrap();
+        let (mut keys_left, mut limited) = (limits().max_keys_per_run, false);
+        settle_alienware(
+            &awa,
+            &asf,
+            &HashSet::new(),
+            &mut state,
+            &mut vault,
+            &mut keys_left,
+            &mut limited,
+            false,
+            &all_stores(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(state.offers.len(), 1, "no duplicate Claimed offer");
+        assert_eq!(state.offers[0].id, "awa-community:2176900");
+        assert_eq!(state.offers[0].status, Status::Claimed);
+        assert_eq!(state.offers[0].keys, vec!["Q7RZK-•••••"]);
+        assert!(state.tried_keys.contains(&key_id("Q7RZK-4M2PX-9WBTD")));
         assert_eq!(commands.lock().unwrap().len(), 1);
     }
 
@@ -9648,6 +9886,7 @@ mod tests {
                 is_fanatical: false,
             }],
             assigned_keys: Vec::new(),
+            community: Ok(Vec::new()),
         };
         let path = std::env::temp_dir().join(format!("awa-vault-test-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -9729,6 +9968,7 @@ mod tests {
                 is_fanatical: false,
                 is_not_steam: false,
             }],
+            community: Ok(Vec::new()),
         };
         let path = std::env::temp_dir().join(format!("awa-dry-test-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);

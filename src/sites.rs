@@ -780,6 +780,21 @@ pub fn is_awa_giveaway(url: &str) -> bool {
     CANON_AWA.is_match(url)
 }
 
+/// An Alienware Arena Community Giveaway's page, the link the browser runner works on.
+pub fn awa_community_url(id: u64) -> String {
+    format!("https://www.alienwarearena.com/community-giveaways/{id}")
+}
+
+static CANON_AWA_COMMUNITY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^https://www\.alienwarearena\.com/community-giveaways/\d+/?$").unwrap()
+});
+
+/// Whether `url` is an Alienware Arena Community Giveaway page: a free sweepstakes the runner
+/// enters while it is open and reads the winner's key of after its draw.
+pub fn is_awa_community_giveaway(url: &str) -> bool {
+    CANON_AWA_COMMUNITY.is_match(url)
+}
+
 static AWA_COMMUNITY_EVENT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^https://(?:(?:www|na|eu)\.)?alienwarearena\.com/(?:ajax/user/steam/community-event/start|steam/community-event)/[a-z0-9-]+/?$").unwrap()
 });
