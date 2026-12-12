@@ -2225,9 +2225,14 @@ fn settle_alienware(
             continue;
         }
 
+        let community_id = item
+            .id
+            .strip_prefix("awa:giveaway:")
+            .map(|gid| format!("awa-community:{gid}"));
         let norm_url = normalize_url(&item.url);
         let match_idx = state.offers.iter().position(|o| {
             o.id == item.id
+                || community_id.as_deref() == Some(o.id.as_str())
                 || (item.url != stores::AWA_REWARDS_URL
                     && (o.claim_url.as_deref().map(normalize_url).as_ref() == Some(&norm_url)
                         || normalize_url(&o.url) == norm_url))
@@ -9635,6 +9640,73 @@ mod tests {
             .find(|o| o.id == "awa:giveaway:1249")
             .unwrap();
         assert_eq!(fanatical_offer.status, Status::NeedsYou);
+        assert_eq!(commands.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn settle_alienware_matches_a_won_community_giveaway_to_its_existing_offer() {
+        let (asf, commands) = fake_asf_logged(Some("OK"));
+        let gw_doc = json!({
+            "success": true,
+            "giveaways": [
+                {
+                    "giveaway_id": 2176900,
+                    "giveaway_name": "Woodle Tree 2: Deluxe+",
+                    "giveaway_url": null,
+                    "status": "assigned",
+                    "value": "Q7RZK-4M2PX-9WBTD",
+                    "giveaway_redemption_steps": "1. Open Steam"
+                }
+            ]
+        });
+        let awa = stores::Alienware {
+            account: stores::AwaAccount {
+                arp: 100,
+                tier: 1,
+                game_purchased: false,
+                purchases: HashSet::new(),
+            },
+            vault: Vec::new(),
+            assigned_keys: stores::parse_awa_giveaways_list(&gw_doc),
+            community: Ok(Vec::new()),
+        };
+        let mut state = State {
+            offers: vec![Offer::new(
+                "awa-community:2176900".into(),
+                "Alienware Arena",
+                "Woodle Tree 2: Deluxe+".into(),
+                COMMUNITY.into(),
+                Status::Entered,
+                String::new(),
+            )],
+            ..State::default()
+        };
+        let path = std::env::temp_dir().join(format!(
+            "awa-community-settle-test-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut vault = KeyVault::load(&path).unwrap();
+        let (mut keys_left, mut limited) = (limits().max_keys_per_run, false);
+        settle_alienware(
+            &awa,
+            &asf,
+            &HashSet::new(),
+            &mut state,
+            &mut vault,
+            &mut keys_left,
+            &mut limited,
+            false,
+            &all_stores(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(state.offers.len(), 1, "no duplicate Claimed offer");
+        assert_eq!(state.offers[0].id, "awa-community:2176900");
+        assert_eq!(state.offers[0].status, Status::Claimed);
+        assert_eq!(state.offers[0].keys, vec!["Q7RZK-•••••"]);
+        assert!(state.tried_keys.contains(&key_id("Q7RZK-4M2PX-9WBTD")));
         assert_eq!(commands.lock().unwrap().len(), 1);
     }
 
