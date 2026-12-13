@@ -99,6 +99,7 @@ pub struct Sites {
     pub freeanywhere: bool,
     pub humble: bool,
     pub alienware_giveaways: bool,
+    pub prys: bool,
 }
 
 impl Sites {
@@ -122,6 +123,7 @@ impl Sites {
             "freeanywhere" => self.freeanywhere,
             "humble" => self.humble,
             "alienware_giveaways" => self.alienware_giveaways,
+            "prys" => self.prys,
             _ => true,
         }
     }
@@ -174,6 +176,8 @@ pub fn site_key(url: &str) -> Option<&'static str> {
         && (path.starts_with("ucf/show/") || path.starts_with("community-giveaways/"))
     {
         "alienware_giveaways"
+    } else if on("prys.revadike.com") {
+        "prys"
     } else {
         return None;
     })
@@ -278,6 +282,7 @@ impl Settings {
                 freeanywhere: d.bool("sites.freeanywhere", true),
                 humble: d.bool("sites.humble", true),
                 alienware_giveaways: d.bool("sites.alienware_giveaways", true),
+                prys: d.bool("sites.prys", true),
             },
             // Steam grants about 50 free licenses an hour and FreePackages spends up to 25 of them
             // every 90 minutes; too many failed key activations lock redemption for an hour; store
@@ -365,7 +370,7 @@ mod tests {
                 "opiumpulses": false, "indiedb": false, "freeru": false, "sweepwidget": false,
                 "giveawayhopper": false, "grabfreegame": false, "bananatic": false,
                 "gamesforfarm": false, "keyjoker": false, "freeanywhere": false, "humble": false,
-                "alienware_giveaways": false },
+                "alienware_giveaways": false, "prys": false },
             "runner": { "enabled": false },
             "some_future_group": { "x": 1 }
         })
@@ -435,6 +440,7 @@ mod tests {
             "freeanywhere",
             "humble",
             "alienware_giveaways",
+            "prys",
         ] {
             assert!(!s.sites.get(id), "sites.{id}");
         }
@@ -547,6 +553,7 @@ mod tests {
                 "alienware_giveaways",
                 "https://www.alienwarearena.com/community-giveaways/2176900",
             ),
+            ("prys", "https://prys.revadike.com/giveaway/?id=131"),
         ];
         for (key, url) in pages {
             assert_eq!(site_key(url), Some(key), "{url}");
