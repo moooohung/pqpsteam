@@ -120,6 +120,10 @@ fn giveaway_url(url: &str) -> Option<String> {
         let n = url.query_pairs().find(|(k, _)| k == "n")?.1.into_owned();
         return Some(format!("https://give.gamesforfarm.com{path}?n={n}"));
     }
+    if host == "prys.revadike.com" && path == "/giveaway" {
+        let id = url.query_pairs().find(|(k, _)| k == "id")?.1.into_owned();
+        return (!id.is_empty()).then(|| format!("https://prys.revadike.com/giveaway/?id={id}"));
+    }
     if host == "gleam.io" {
         let code = path.trim_start_matches('/').split('/').next()?;
         return Some(format!("https://gleam.io/{code}"));
@@ -174,6 +178,7 @@ const RUNNER_TASK_HOSTS: &[&str] = &[
     "bananatic.com",
     "keyjoker.com",
     "freeru.cc",
+    "prys.revadike.com",
 ];
 
 /// Whether the curator sweep may treat a giveaway as over for us.

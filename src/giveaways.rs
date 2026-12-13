@@ -83,6 +83,11 @@ static PAGES: LazyLock<Vec<(Regex, &'static str, &'static [&'static str])>> = La
             &[],
         ),
         (
+            r"https?://(?:www\.)?prys\.revadike\.com/giveaway/?\?id=(\d+)",
+            "https://prys.revadike.com/giveaway/?id=",
+            &[],
+        ),
+        (
             r"https?://(?:www\.)?humblebundle\.com/store/([a-z0-9_-]+)",
             "https://www.humblebundle.com/store/",
             &["search", "api"],
@@ -389,6 +394,21 @@ static LISTS: LazyLock<Vec<List>> = LazyLock::new(|| {
             title: Some(re(r#"giveaways/\d+-[a-z0-9]+">([^<]+)<"#)),
             // The directory lists every kind of prize; a Steam key is named in the title.
             wanted: Some(re(r"(?i)^[^<]*<a [^>]*>[^<]*\bsteam\b")),
+        },
+        List {
+            key: "prys",
+            source: "Prys",
+            url: "https://prys.revadike.com/",
+            active: None,
+            running: ("Ongoing Giveaways", "</table>"),
+            card: re(r"<tr(?:\s[^>]*)?>"),
+            id: re(r#"href="/giveaway/\?id=(\d+)""#),
+            page: "https://prys.revadike.com/giveaway/?id={}",
+            title: Some(re(r#"href="/giveaway/\?id=\d+"[^>]*>([^<]+)<"#)),
+            // Steam-ness must come from the list row's title or description, not giveaway step text.
+            wanted: Some(re(
+                r#"(?is)href="/giveaway/\?id=\d+"[^>]*>(?:[^<]*\bsteam\b|[^<]*</a>\s*(?:</td>\s*)?<td[^>]*>(?:[^<]|<(?:/(?:[^tT]|[tT][^dD])|[^/tT]))*?\bsteam\b)"#,
+            )),
         },
     ]
 });
@@ -1488,6 +1508,55 @@ Each key will give you:
                     Some("https://giveaway.su/giveaway/view/2096".into())
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn prys_list_takes_only_steam_giveaways_and_skips_itch_and_mobile_rows() {
+        assert_eq!(
+            page("https://prys.revadike.com/giveaway/?id=131").as_deref(),
+            Some("https://prys.revadike.com/giveaway/?id=131")
+        );
+        let row = |id: u32, title: &str, description: &str, creator: &str, steps: &str| {
+            format!(
+                r#"<tr><td><i class="fa fa-times text-danger"></i></td><td><a href="/giveaway/?id={id}">{title}</a><td>{description}</td><td>{creator}</td><td>{steps}</td></tr>"#
+            )
+        };
+        let html = format!(
+            "<h2>Ongoing Giveaways</h2><table><tbody>{}{}{}{}{}{}{}{}{}{}</tbody></table>",
+            row(177, "AnyWay! - 1,000 crystals - 500 KEYS", "Redeem 1,000 crystals in AnyWay!", "Revadike", "4"),
+            row(175, "Tap Adventure: Time Travel - Beginner's Pack", "In-game starter pack", "Revadike", "5"),
+            row(174, "Mobile Arena Starter Pack", "In-game currency bundle", "Revadike", "4"),
+            row(160, "[ITCH]Anti Mosquito", "Free itch.io key", "Revadike", "3"),
+            row(159, "[ITCH]Space Runner", "Itch.io download key", "Revadike", "3"),
+            row(131, "3x Bullet Life 2010 (Steam)", "Enter to get a free steam key for Bullet Life 2010 & DLC", "Revadike", "6"),
+            row(128, "Random Itch.io Keys", "Claim a random itch.io key", "Revadike", "4"),
+            row(125, "Pocket Heroes Gems Pack", "Mobile game gem code", "Revadike", "4"),
+            row(122, "Itch Indie Bundle", "Key for itch.io", "Revadike", "3"),
+            row(107, "Galaxy Raid Gold Pack", "Mobile starter pack", "SteamFan", "3"),
+        );
+        let got = parse(list("prys"), &html);
+        assert_eq!(ids(&got), ["prys:131"]);
+        assert_eq!(got[0].title, "3x Bullet Life 2010 (Steam)");
+        assert_eq!(got[0].url, "https://prys.revadike.com/giveaway/?id=131");
+        assert!(for_runner(&got[0].url, &got[0].title, &got[0].text, "", true).is_ok());
+        assert_eq!(
+            running_urls("prys", &html).unwrap(),
+            BTreeSet::from(["https://prys.revadike.com/giveaway/?id=131".to_string()])
+        );
+        assert!(is_listed_site_page("https://prys.revadike.com/"));
+        assert!(is_key_giveaway("https://prys.revadike.com/giveaway/?id=131"));
+        assert_eq!(
+            for_runner(
+                "https://prys.revadike.com/giveaway/?id=160",
+                "[ITCH]Anti Mosquito",
+                "Ongoing Giveaways\nFree itch.io key",
+                "",
+                true,
+            )
+            .unwrap_err()
+            .0,
+            Status::NotSteam
         );
     }
 }
