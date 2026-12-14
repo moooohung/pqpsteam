@@ -2626,10 +2626,19 @@ fn merge_taskbot(
                     }
                     let mut detail = redeemed.details.join("\n");
                     // The runner's file is rewritten on its next pass, so a key Steam refused
-                    // stays only in the vault, for the owner.
-                    if redeemed.status() == Status::Failed && !dry_run {
-                        vault.keep(&source.id, KeptKey::of(&source, &key))?;
-                        vault.refuse(&source.id)?;
+                    // stays only in the vault, for the owner, beside any key its offer keeps.
+                    if redeemed.status() == Status::Failed {
+                        let id = (0..)
+                            .map(|n| match n {
+                                0 => source.id.clone(),
+                                _ => format!("{}#{n}", source.id),
+                            })
+                            .find(|id| vault.keys.get(id).is_none_or(|kept| kept.key == key))
+                            .expect("a vault id free for this key");
+                        if !vault.keys.contains_key(&id) {
+                            vault.keep(&id, KeptKey::of(&source, &key))?;
+                        }
+                        vault.refuse(&id)?;
                         detail = format!("{detail}\n{}", kept_key_note());
                     }
                     (redeemed.status(), detail, vec![mask(&key)])
