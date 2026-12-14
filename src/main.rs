@@ -10630,4 +10630,97 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn aliexpress_signin_cause_round_trips_migrates_on_load_and_updates_on_record() {
+        let plain = Offer::new(
+            "gog:test".into(),
+            "GOG",
+            "Test".into(),
+            "https://www.gog.com/en/game/test".into(),
+            Status::Claimed,
+            "ok".into(),
+        );
+        let plain_json = serde_json::to_value(&plain).unwrap();
+        assert!(plain_json.get("signin_cause").is_none());
+        let plain_back: Offer = serde_json::from_value(plain_json).unwrap();
+        assert_eq!(plain_back.signin_cause, None);
+
+        for (cause, wire) in [
+            (SigninCause::SessionExpired, "session_expired"),
+            (SigninCause::Risk, "risk"),
+            (SigninCause::Unknown, "unknown"),
+        ] {
+            let mut ali = Offer::new(
+                ALIEXPRESS_CHECK.into(),
+                "AliExpress",
+                "AliExpress 확인 필요".into(),
+                "https://m.aliexpress.com/p/coin-index/index.html".into(),
+                Status::NeedsYou,
+                "detail".into(),
+            );
+            ali.signin_cause = Some(cause);
+            let serialized = serde_json::to_value(&ali).unwrap();
+            assert_eq!(serialized["signin_cause"], wire);
+            let round_tripped: Offer = serde_json::from_value(serialized).unwrap();
+            assert_eq!(round_tripped.signin_cause, Some(cause));
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "pqpsteam-ali-cause-migrate-{}.json",
+            std::process::id()
+        ));
+        let legacy = json!({
+            "schema_version": CURRENT_SCHEMA_VERSION,
+            "offers": [
+                {
+                    "id": "signin:aliexpress",
+                    "source": "AliExpress",
+                    "title": "AliExpress 확인 필요",
+                    "url": "https://m.aliexpress.com/p/coin-index/index.html",
+                    "status": "needs_you",
+                    "detail": "AliExpress 응답 'FAIL_SYS_SESSION_EXPIRED::Session过期' · ‘화면 열기’로 로그인이나 확인을 마쳐 주시면 이어서 진행할게요.",
+                    "first_seen": 1700000000
+                },
+                {
+                    "id": "signin:gog",
+                    "source": "GOG",
+                    "title": "GOG 로그인 필요",
+                    "url": "https://www.gog.com/",
+                    "status": "needs_you",
+                    "detail": "‘화면 열기’로 GOG에 로그인해 주시면 저장해 두고 이어서 진행할게요.",
+                    "first_seen": 1700000001
+                }
+            ]
+        });
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+        let loaded = load_state(&tmp).unwrap();
+        assert_eq!(
+            loaded.offers[0].signin_cause,
+            Some(SigninCause::SessionExpired)
+        );
+        assert_eq!(loaded.offers[1].signin_cause, None);
+
+        save_state(&tmp, &loaded).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&tmp).unwrap()).unwrap();
+        assert_eq!(saved["offers"][0]["signin_cause"], "session_expired");
+        assert!(saved["offers"][1].get("signin_cause").is_none());
+        let _ = std::fs::remove_file(&tmp);
+
+        let mut state = loaded;
+        let mut replacement = Offer::new(
+            ALIEXPRESS_CHECK.into(),
+            "AliExpress",
+            "AliExpress 확인 필요".into(),
+            "https://m.aliexpress.com/p/coin-index/index.html".into(),
+            Status::NeedsYou,
+            "new".into(),
+        );
+        replacement.first_seen = 1900000000;
+        replacement.signin_cause = Some(SigninCause::Risk);
+        record(&mut state, replacement);
+        assert_eq!(state.offers[0].first_seen, 1700000000);
+        assert_eq!(state.offers[0].signin_cause, Some(SigninCause::Risk));
+    }
 }

@@ -2649,4 +2649,65 @@ mod tests {
             "an unreadable community list leaves the vault and keys as read"
         );
     }
+
+    #[test]
+    fn aliexpress_signin_cause_classifies_expiry_risk_mixed_and_unknown() {
+        let cases = [
+            (
+                vec!["FAIL_SYS_SESSION_EXPIRED::Session过期"],
+                crate::SigninCause::SessionExpired,
+            ),
+            (
+                vec!["RGV587_ERROR::SM::哎哟喂,被挤爆啦,请稍后休息"],
+                crate::SigninCause::Risk,
+            ),
+            (
+                vec!["FAIL_BIZ_RISK_CONTROL::风控拦截"],
+                crate::SigninCause::Risk,
+            ),
+            (
+                vec!["FAIL_SYS_USER_VALIDATE::需要验证"],
+                crate::SigninCause::Risk,
+            ),
+            (
+                vec![
+                    "FAIL_SYS_SESSION_EXPIRED::Session过期",
+                    "RGV587_ERROR::SM::被挤爆啦",
+                ],
+                crate::SigninCause::Risk,
+            ),
+            (
+                vec!["FAIL_SYS_ILLEGAL_ACCESS::非法请求"],
+                crate::SigninCause::Unknown,
+            ),
+        ];
+        for (ret, expected) in cases {
+            let (gateway, _) = coin_gateway(false, move |_, _| {
+                Some((
+                    200,
+                    json!({ "ret": ret, "data": { "url": "https://punish" } }).to_string(),
+                ))
+            });
+            let run = coin_run(&gateway, true);
+            assert_eq!(run.offers.len(), 1);
+            assert_eq!(run.offers[0].id, "signin:aliexpress");
+            assert_eq!(run.offers[0].signin_cause, Some(expected), "ret={ret:?}");
+        }
+
+        for body in [
+            json!({ "ret": [] }).to_string(),
+            "<html>captcha</html>".to_string(),
+        ] {
+            let (gateway, _) = coin_gateway(false, move |_, _| Some((200, body.clone())));
+            let run = coin_run(&gateway, true);
+            assert_eq!(run.offers.len(), 1);
+            assert_eq!(run.offers[0].signin_cause, Some(crate::SigninCause::Unknown));
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("pqpsteam-other-store-{}", std::process::id()));
+        let unity_run = unity(&dir, &HashSet::new());
+        assert_eq!(unity_run.offers[0].id, "signin:unity");
+        assert_eq!(unity_run.offers[0].signin_cause, None);
+    }
 }
