@@ -4,7 +4,7 @@
 //! is found and checked against the account here, while its checkout is left to a browser. Every
 //! call goes out through the home address the sessions were made on.
 
-use crate::{Offer, Status, StoreRun, plain};
+use crate::{Offer, SigninCause, Status, StoreRun, plain};
 use anyhow::{Context, Result, bail};
 use md5::{Digest, Md5};
 use regex::Regex;
@@ -431,6 +431,12 @@ const SIGN_EXECUTE: &str = "mtop.aliexpress.coin.channel.sign.execute";
 const SIGN_MODEL_QUERY_LIST: &str = "mtop.aliexpress.social.interactive.sign.model.query.list";
 const SIGN_RECEIVE_PRIZE: &str = "mtop.aliexpress.social.interactive.sign.user.receive.prize";
 
+#[derive(Debug, PartialEq)]
+struct MtopStop {
+    reason: String,
+    cause: SigninCause,
+}
+
 /// How AliExpress's mtop gateway answered one call.
 #[derive(Debug, PartialEq)]
 enum Mtop {
@@ -438,27 +444,44 @@ enum Mtop {
     /// The request token ran out; the answer carries a fresh one in its cookies.
     Token,
     /// Anything else, such as a lost sign-in or a slider; only the owner can clear it.
-    Stop(String),
+    Stop(MtopStop),
+}
+
+pub(crate) fn classify_mtop_ret<'a>(entries: impl IntoIterator<Item = &'a str>) -> SigninCause {
+    let mut cause = SigninCause::Unknown;
+    for entry in entries {
+        let code = entry.split("::").next().unwrap_or(entry).trim();
+        match code {
+            "RGV587_ERROR" | "FAIL_BIZ_RISK_CONTROL" | "FAIL_SYS_USER_VALIDATE" => {
+                return SigninCause::Risk;
+            }
+            "FAIL_SYS_SESSION_EXPIRED" => {
+                cause = SigninCause::SessionExpired;
+            }
+            _ => {}
+        }
+    }
+    cause
 }
 
 fn mtop_answer(doc: &Value) -> Mtop {
-    let ret = doc["ret"]
+    let entries: Vec<&str> = doc["ret"]
         .as_array()
-        .map(|r| {
-            r.iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(",")
-        })
+        .map(|r| r.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
+    let ret = entries.join(",");
     if ret.starts_with("SUCCESS") {
         Mtop::Done(doc["data"].clone())
     } else if ret.contains("FAIL_SYS_TOKEN_EXOIRED") || ret.contains("FAIL_SYS_TOKEN_EMPTY") {
         Mtop::Token
     } else if ret.is_empty() {
-        Mtop::Stop("빈 mtop 응답".into())
+        Mtop::Stop(MtopStop {
+            reason: "빈 mtop 응답".into(),
+            cause: SigninCause::Unknown,
+        })
     } else {
-        Mtop::Stop(ret)
+        let cause = classify_mtop_ret(entries);
+        Mtop::Stop(MtopStop { reason: ret, cause })
     }
 }
 
@@ -476,7 +499,7 @@ fn mtop(
     acs: &str,
     api: &str,
     data: &Value,
-) -> Result<std::result::Result<Value, String>> {
+) -> Result<std::result::Result<Value, MtopStop>> {
     let data = data.to_string();
     let call = || -> Result<Mtop> {
         let cookie = s.live_cookie(acs, "_m_h5_tk").unwrap_or_default();
@@ -524,7 +547,10 @@ fn mtop(
             .with_context(|| format!("AliExpress {api}"))?;
         Ok(match serde_json::from_str::<Value>(&body) {
             Ok(doc) if doc["ret"].is_array() => mtop_answer(&doc),
-            _ => Mtop::Stop(format!("{status}, mtop 응답이 아닌 페이지")),
+            _ => Mtop::Stop(MtopStop {
+                reason: format!("{status}, mtop 응답이 아닌 페이지"),
+                cause: SigninCause::Unknown,
+            }),
         })
     };
     let answer = match call()? {
@@ -533,8 +559,11 @@ fn mtop(
     };
     Ok(match answer {
         Mtop::Done(data) => Ok(data),
-        Mtop::Token => Err("요청 토큰을 새로 받은 뒤에도 토큰 만료".into()),
-        Mtop::Stop(reason) => Err(reason),
+        Mtop::Token => Err(MtopStop {
+            reason: "요청 토큰을 새로 받은 뒤에도 토큰 만료".into(),
+            cause: SigninCause::Unknown,
+        }),
+        Mtop::Stop(stop) => Err(stop),
     })
 }
 
@@ -633,12 +662,14 @@ fn verify_coin_reset(data: &Value) {
 
 /// An AliExpress answer only the owner can clear, such as a lost sign-in or a slider, in the
 /// browser the jar came from.
-fn coin_check(reason: &str) -> Offer {
+fn coin_check(stop: &MtopStop) -> Offer {
     let mut offer = signin("aliexpress", "AliExpress", COIN_PAGE);
     offer.title = "AliExpress 확인 필요".into();
     offer.detail = format!(
-        "AliExpress 응답 '{reason}' · ‘화면 열기’로 로그인이나 확인을 마쳐 주시면 이어서 진행할게요."
+        "AliExpress 응답 '{}' · ‘화면 열기’로 로그인이나 확인을 마쳐 주시면 이어서 진행할게요.",
+        stop.reason
     );
+    offer.signin_cause = Some(stop.cause);
     offer
 }
 
@@ -698,8 +729,9 @@ fn aliexpress_pass(
                     "출석 완료".to_string()
                 }
                 Ok(Ok(_)) => "출석 요청 성공 · 목록에는 아직 출석이 안 보임".to_string(),
-                Ok(Err(reason)) => {
-                    run.offers.push(coin_check(&reason));
+                Ok(Err(stop)) => {
+                    let reason = stop.reason.clone();
+                    run.offers.push(coin_check(&stop));
                     format!("출석 요청 성공 · 목록 확인 응답 '{reason}'")
                 }
                 Err(e) => format!("출석 요청 성공 · 목록 확인 실패: {e:#}"),
@@ -2648,5 +2680,62 @@ mod tests {
             awa.community.is_err(),
             "an unreadable community list leaves the vault and keys as read"
         );
+    }
+
+    #[test]
+    fn aliexpress_signin_cause_classifies_expiry_risk_mixed_and_unknown() {
+        let cases = [
+            (
+                vec!["FAIL_SYS_SESSION_EXPIRED::Session过期"],
+                crate::SigninCause::SessionExpired,
+            ),
+            (
+                vec!["RGV587_ERROR::SM::哎哟喂,被挤爆啦,请稍后休息"],
+                crate::SigninCause::Risk,
+            ),
+            (
+                vec!["FAIL_BIZ_RISK_CONTROL::风控拦截"],
+                crate::SigninCause::Risk,
+            ),
+            (
+                vec!["FAIL_SYS_USER_VALIDATE::需要验证"],
+                crate::SigninCause::Risk,
+            ),
+            (
+                vec![
+                    "FAIL_SYS_SESSION_EXPIRED::Session过期",
+                    "RGV587_ERROR::SM::被挤爆啦",
+                ],
+                crate::SigninCause::Risk,
+            ),
+            (
+                vec!["FAIL_SYS_ILLEGAL_ACCESS::非法请求"],
+                crate::SigninCause::Unknown,
+            ),
+        ];
+        for (ret, expected) in cases {
+            let payload = json!({ "ret": ret, "data": { "url": "https://punish" } }).to_string();
+            let (gateway, _) = coin_gateway(false, move |_, _| Some((200, payload.clone())));
+            let run = coin_run(&gateway, true);
+            assert_eq!(run.offers.len(), 1);
+            assert_eq!(run.offers[0].id, "signin:aliexpress");
+            assert_eq!(run.offers[0].signin_cause, Some(expected), "ret={ret:?}");
+        }
+
+        for body in [
+            json!({ "ret": [] }).to_string(),
+            "<html>captcha</html>".to_string(),
+        ] {
+            let (gateway, _) = coin_gateway(false, move |_, _| Some((200, body.clone())));
+            let run = coin_run(&gateway, true);
+            assert_eq!(run.offers.len(), 1);
+            assert_eq!(run.offers[0].signin_cause, Some(crate::SigninCause::Unknown));
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("pqpsteam-other-store-{}", std::process::id()));
+        let unity_run = unity(&dir, &HashSet::new());
+        assert_eq!(unity_run.offers[0].id, "signin:unity");
+        assert_eq!(unity_run.offers[0].signin_cause, None);
     }
 }

@@ -67,6 +67,7 @@ fn offer_of(row: Row) -> Offer {
         first_seen: crate::sites::parse_iso_utc(&row.created_at).unwrap_or(0),
         notified_at: None,
         signin_site: None,
+        signin_cause: None,
     }
 }
 

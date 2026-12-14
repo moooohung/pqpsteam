@@ -58,6 +58,14 @@ pub(crate) enum Status {
     Tracking,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SigninCause {
+    SessionExpired,
+    Risk,
+    Unknown,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct Offer {
     id: String,
@@ -82,6 +90,8 @@ struct Offer {
     /// to push again. The ASF dashboard counts the waiting offers per jar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     signin_site: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signin_cause: Option<SigninCause>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -198,6 +208,7 @@ impl Offer {
             first_seen: now(),
             notified_at: None,
             signin_site: None,
+            signin_cause: None,
         }
     }
 }
@@ -3584,9 +3595,30 @@ fn parse_args() -> Result<Args> {
     parse_args_from(std::env::args().skip(1))
 }
 
+fn derive_aliexpress_signin_cause(detail: &str) -> SigninCause {
+    let reason = detail
+        .strip_prefix("AliExpress 응답 '")
+        .and_then(|rest| rest.split_once("' · "))
+        .map(|(raw, _)| raw)
+        .unwrap_or(detail);
+    stores::classify_mtop_ret(reason.split(','))
+}
+
+fn migrate_aliexpress_signin_cause(state: &mut State) {
+    for offer in &mut state.offers {
+        if offer.id == ALIEXPRESS_CHECK && offer.signin_cause.is_none() {
+            offer.signin_cause = Some(derive_aliexpress_signin_cause(&offer.detail));
+        }
+    }
+}
+
 fn load_state(path: &Path) -> Result<State> {
     match std::fs::read_to_string(path) {
-        Ok(raw) => Ok(serde_json::from_str(&raw)?),
+        Ok(raw) => {
+            let mut state: State = serde_json::from_str(&raw)?;
+            migrate_aliexpress_signin_cause(&mut state);
+            Ok(state)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
         Err(e) => Err(e.into()),
     }
@@ -4552,6 +4584,7 @@ fn main() -> Result<()> {
             first_seen: run_now,
             notified_at: None,
             signin_site: None,
+            signin_cause: None,
         };
         if let Some(match_idx) = state
             .offers
@@ -10304,6 +10337,7 @@ mod tests {
             first_seen: 100,
             notified_at: None,
             signin_site: None,
+            signin_cause: None,
         };
         // As `listed` hands a key giveaway on before its key is collected: no license, no key yet.
         let giveaway = Offer {
@@ -10320,6 +10354,7 @@ mod tests {
             first_seen: 101,
             notified_at: None,
             signin_site: None,
+            signin_cause: None,
         };
         assert!(!dedup_compatible(&license, &giveaway));
         assert!(!dedup_compatible(&giveaway, &license));
@@ -10352,6 +10387,7 @@ mod tests {
             first_seen: 100,
             notified_at: None,
             signin_site: None,
+            signin_cause: None,
         };
         let gp_offer = Offer {
             id: "gamerpower:3859".into(),
@@ -10367,6 +10403,7 @@ mod tests {
             first_seen: 90,
             notified_at: None,
             signin_site: None,
+            signin_cause: None,
         };
         let keylol_offer = Offer {
             id: "keylol:t999".into(),
@@ -10382,6 +10419,7 @@ mod tests {
             first_seen: 80,
             notified_at: None,
             signin_site: None,
+            signin_cause: None,
         };
         let mut offers = vec![igb_offer, gp_offer, keylol_offer];
         deduplicate_offers(&mut offers);
@@ -10405,6 +10443,7 @@ mod tests {
             first_seen: 100,
             notified_at: None,
             signin_site: None,
+            signin_cause: None,
         };
         let dlc_b = Offer {
             id: "gamerpower:11".into(),
@@ -10420,6 +10459,7 @@ mod tests {
             first_seen: 101,
             notified_at: None,
             signin_site: None,
+            signin_cause: None,
         };
         let same_steam = Offer {
             id: "igb:starter".into(),
@@ -10435,6 +10475,7 @@ mod tests {
             first_seen: 102,
             notified_at: None,
             signin_site: None,
+            signin_cause: None,
         };
         let mut dlc_offers = vec![dlc_a, dlc_b, same_steam];
         deduplicate_offers(&mut dlc_offers);
@@ -10629,5 +10670,98 @@ mod tests {
                 offers.iter().map(|o| &o.id).collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn aliexpress_signin_cause_round_trips_migrates_on_load_and_updates_on_record() {
+        let plain = Offer::new(
+            "gog:test".into(),
+            "GOG",
+            "Test".into(),
+            "https://www.gog.com/en/game/test".into(),
+            Status::Claimed,
+            "ok".into(),
+        );
+        let plain_json = serde_json::to_value(&plain).unwrap();
+        assert!(plain_json.get("signin_cause").is_none());
+        let plain_back: Offer = serde_json::from_value(plain_json).unwrap();
+        assert_eq!(plain_back.signin_cause, None);
+
+        for (cause, wire) in [
+            (SigninCause::SessionExpired, "session_expired"),
+            (SigninCause::Risk, "risk"),
+            (SigninCause::Unknown, "unknown"),
+        ] {
+            let mut ali = Offer::new(
+                ALIEXPRESS_CHECK.into(),
+                "AliExpress",
+                "AliExpress 확인 필요".into(),
+                "https://m.aliexpress.com/p/coin-index/index.html".into(),
+                Status::NeedsYou,
+                "detail".into(),
+            );
+            ali.signin_cause = Some(cause);
+            let serialized = serde_json::to_value(&ali).unwrap();
+            assert_eq!(serialized["signin_cause"], wire);
+            let round_tripped: Offer = serde_json::from_value(serialized).unwrap();
+            assert_eq!(round_tripped.signin_cause, Some(cause));
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "pqpsteam-ali-cause-migrate-{}.json",
+            std::process::id()
+        ));
+        let legacy = json!({
+            "schema_version": CURRENT_SCHEMA_VERSION,
+            "offers": [
+                {
+                    "id": "signin:aliexpress",
+                    "source": "AliExpress",
+                    "title": "AliExpress 확인 필요",
+                    "url": "https://m.aliexpress.com/p/coin-index/index.html",
+                    "status": "needs_you",
+                    "detail": "AliExpress 응답 'FAIL_SYS_SESSION_EXPIRED::Session过期' · ‘화면 열기’로 로그인이나 확인을 마쳐 주시면 이어서 진행할게요.",
+                    "first_seen": 1700000000
+                },
+                {
+                    "id": "signin:gog",
+                    "source": "GOG",
+                    "title": "GOG 로그인 필요",
+                    "url": "https://www.gog.com/",
+                    "status": "needs_you",
+                    "detail": "‘화면 열기’로 GOG에 로그인해 주시면 저장해 두고 이어서 진행할게요.",
+                    "first_seen": 1700000001
+                }
+            ]
+        });
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+        let loaded = load_state(&tmp).unwrap();
+        assert_eq!(
+            loaded.offers[0].signin_cause,
+            Some(SigninCause::SessionExpired)
+        );
+        assert_eq!(loaded.offers[1].signin_cause, None);
+
+        save_state(&tmp, &loaded).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&tmp).unwrap()).unwrap();
+        assert_eq!(saved["offers"][0]["signin_cause"], "session_expired");
+        assert!(saved["offers"][1].get("signin_cause").is_none());
+        let _ = std::fs::remove_file(&tmp);
+
+        let mut state = loaded;
+        let mut replacement = Offer::new(
+            ALIEXPRESS_CHECK.into(),
+            "AliExpress",
+            "AliExpress 확인 필요".into(),
+            "https://m.aliexpress.com/p/coin-index/index.html".into(),
+            Status::NeedsYou,
+            "new".into(),
+        );
+        replacement.first_seen = 1900000000;
+        replacement.signin_cause = Some(SigninCause::Risk);
+        record(&mut state, replacement);
+        assert_eq!(state.offers[0].first_seen, 1700000000);
+        assert_eq!(state.offers[0].signin_cause, Some(SigninCause::Risk));
     }
 }
