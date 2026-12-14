@@ -2532,6 +2532,7 @@ fn merge_taskbot(
     path: &Path,
     asf: &Asf,
     state: &mut State,
+    vault: &mut KeyVault,
     keys_left: &mut usize,
     key_rate_limited: &mut bool,
     dry_run: bool,
@@ -2623,11 +2624,24 @@ fn merge_taskbot(
                     if redeemed.retry {
                         continue;
                     }
-                    (
-                        redeemed.status(),
-                        redeemed.details.join("\n"),
-                        vec![mask(&key)],
-                    )
+                    let mut detail = redeemed.details.join("\n");
+                    // The runner's file is rewritten on its next pass, so a key Steam refused
+                    // stays only in the vault, for the owner, beside any key its offer keeps.
+                    if redeemed.status() == Status::Failed {
+                        let id = (0..)
+                            .map(|n| match n {
+                                0 => source.id.clone(),
+                                _ => format!("{}#{n}", source.id),
+                            })
+                            .find(|id| vault.keys.get(id).is_none_or(|kept| kept.key == key))
+                            .expect("a vault id free for this key");
+                        if !vault.keys.contains_key(&id) {
+                            vault.keep(&id, KeptKey::of(&source, &key))?;
+                        }
+                        vault.refuse(&id)?;
+                        detail = format!("{detail}\n{}", kept_key_note());
+                    }
+                    (redeemed.status(), detail, vec![mask(&key)])
                 }
                 // This detail is pqpsteam's own owner-step wording, not runner narration.
                 None if r.detail == sites::AWA_GIVEAWAY_DETAIL => {
@@ -4812,6 +4826,7 @@ fn main() -> Result<()> {
         &args.taskbot_results,
         &asf,
         &mut state,
+        &mut vault,
         &mut keys_left,
         &mut key_rate_limited,
         args.dry_run,
@@ -6217,13 +6232,108 @@ mod tests {
         assert_eq!(run("/list", "/gone"), (true, kept), "event removed");
     }
 
-    fn merge_results(name: &str, results: &str, asf: &Asf, state: &mut State) {
+    /// A vault on a fresh file of its own.
+    fn fresh_vault(name: &str) -> KeyVault {
+        let path =
+            std::env::temp_dir().join(format!("taskbot-{name}-vault-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        KeyVault::load(&path).unwrap()
+    }
+
+    /// Merges `results` as the runner's file, with a fresh vault it returns.
+    fn merge_results(name: &str, results: &str, asf: &Asf, state: &mut State) -> KeyVault {
+        let mut vault = fresh_vault(name);
+        merge_results_into(name, results, asf, state, &mut vault);
+        vault
+    }
+
+    fn merge_results_into(
+        name: &str,
+        results: &str,
+        asf: &Asf,
+        state: &mut State,
+        vault: &mut KeyVault,
+    ) {
         let path = std::env::temp_dir().join(format!("taskbot-{name}-{}.json", std::process::id()));
         std::fs::write(&path, results).unwrap();
         let (mut keys_left, mut limited) = (limits().max_keys_per_run, false);
-        let merged = merge_taskbot(&path, asf, state, &mut keys_left, &mut limited, false);
+        let merged = merge_taskbot(
+            &path,
+            asf,
+            state,
+            vault,
+            &mut keys_left,
+            &mut limited,
+            false,
+        );
         std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_file(&vault.path);
         merged.unwrap();
+    }
+
+    #[test]
+    fn a_runner_key_steam_refuses_is_kept_for_the_owner_and_a_taken_one_is_not() {
+        let results = r#"[{"url":"https://opquests.com/quests/411","status":"claimed","key":"Q7RZK-4M2PX-9WBTD","detail":"","at":1}]"#;
+        let open = || State {
+            offers: vec![runner_offer("opquests:411", "https://opquests.com/quests/411", Status::Tracking)],
+            ..State::default()
+        };
+        let mut refused = open();
+        let vault = merge_results(
+            "dlc",
+            results,
+            &fake_asf(Some("Fail/DoesNotOwnRequiredApp")),
+            &mut refused,
+        );
+        assert_eq!(refused.offers[0].status, Status::Failed);
+        let kept: Vec<_> = vault
+            .owner_keys()
+            .into_iter()
+            .map(|k| (k.id, k.key, k.kind))
+            .collect();
+        assert_eq!(
+            kept,
+            [(
+                "opquests:411".to_string(),
+                "Q7RZK-4M2PX-9WBTD".to_string(),
+                owner_keys::Kind::SteamManual
+            )]
+        );
+
+        let mut taken = open();
+        let vault = merge_results("dlc-taken", results, &fake_asf(Some("OK")), &mut taken);
+        assert_eq!(taken.offers[0].status, Status::Claimed);
+        assert!(vault.owner_keys().is_empty());
+    }
+
+    #[test]
+    fn a_refused_runner_key_is_kept_beside_a_key_its_offer_already_keeps() {
+        let results = r#"[{"url":"https://opquests.com/quests/411","status":"claimed","key":"Q7RZK-4M2PX-9WBTD","detail":"","at":1}]"#;
+        let mut state = State {
+            offers: vec![runner_offer("opquests:411", "https://opquests.com/quests/411", Status::Failed)],
+            ..State::default()
+        };
+        let mut vault = fresh_vault("dlc-beside");
+        vault
+            .keep("opquests:411", KeptKey::of(&state.offers[0], "AAAAA-BBBBB-CCCCC"))
+            .unwrap();
+        vault.refuse("opquests:411").unwrap();
+        merge_results_into(
+            "dlc-beside",
+            results,
+            &fake_asf(Some("Fail/DoesNotOwnRequiredApp")),
+            &mut state,
+            &mut vault,
+        );
+        let mut kept: Vec<_> = vault.owner_keys().into_iter().map(|k| (k.id, k.key)).collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            [
+                ("opquests:411".to_string(), "AAAAA-BBBBB-CCCCC".to_string()),
+                ("opquests:411#1".to_string(), "Q7RZK-4M2PX-9WBTD".to_string()),
+            ]
+        );
     }
 
     #[test]
@@ -8361,7 +8471,16 @@ mod tests {
         )
         .unwrap();
         let (mut keys_left, mut limited) = (limits().max_keys_per_run, false);
-        let merged = merge_taskbot(&path, &asf, &mut state, &mut keys_left, &mut limited, false);
+        let mut vault = KeyVault::load(&path.with_extension("vault.json")).unwrap();
+        let merged = merge_taskbot(
+            &path,
+            &asf,
+            &mut state,
+            &mut vault,
+            &mut keys_left,
+            &mut limited,
+            false,
+        );
         std::fs::remove_file(&path).unwrap();
         merged.unwrap();
         assert_eq!(
@@ -8507,7 +8626,11 @@ mod tests {
             bot: "main".into(),
             password: String::new(),
         };
-        merge_taskbot(&path, &asf, &mut state, &mut 0, &mut false, false).unwrap();
+        let mut vault = KeyVault::load(&path.with_extension("vault.json")).unwrap();
+        merge_taskbot(
+            &path, &asf, &mut state, &mut vault, &mut 0, &mut false, false,
+        )
+        .unwrap();
         assert_eq!(state.offers[0].status, Status::Failed);
         let row = TaskbotResult {
             url: url.into(),
