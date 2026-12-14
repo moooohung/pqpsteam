@@ -6223,28 +6223,43 @@ mod tests {
         assert_eq!(run("/list", "/gone"), (true, kept), "event removed");
     }
 
+    /// A vault on a fresh file of its own.
+    fn fresh_vault(name: &str) -> KeyVault {
+        let path =
+            std::env::temp_dir().join(format!("taskbot-{name}-vault-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        KeyVault::load(&path).unwrap()
+    }
+
     /// Merges `results` as the runner's file, with a fresh vault it returns.
     fn merge_results(name: &str, results: &str, asf: &Asf, state: &mut State) -> KeyVault {
+        let mut vault = fresh_vault(name);
+        merge_results_into(name, results, asf, state, &mut vault);
+        vault
+    }
+
+    fn merge_results_into(
+        name: &str,
+        results: &str,
+        asf: &Asf,
+        state: &mut State,
+        vault: &mut KeyVault,
+    ) {
         let path = std::env::temp_dir().join(format!("taskbot-{name}-{}.json", std::process::id()));
         std::fs::write(&path, results).unwrap();
-        let vault_path =
-            std::env::temp_dir().join(format!("taskbot-{name}-vault-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&vault_path);
-        let mut vault = KeyVault::load(&vault_path).unwrap();
         let (mut keys_left, mut limited) = (limits().max_keys_per_run, false);
         let merged = merge_taskbot(
             &path,
             asf,
             state,
-            &mut vault,
+            vault,
             &mut keys_left,
             &mut limited,
             false,
         );
         std::fs::remove_file(&path).unwrap();
-        let _ = std::fs::remove_file(&vault_path);
+        let _ = std::fs::remove_file(&vault.path);
         merged.unwrap();
-        vault
     }
 
     #[test]
@@ -6280,6 +6295,36 @@ mod tests {
         let vault = merge_results("dlc-taken", results, &fake_asf(Some("OK")), &mut taken);
         assert_eq!(taken.offers[0].status, Status::Claimed);
         assert!(vault.owner_keys().is_empty());
+    }
+
+    #[test]
+    fn a_refused_runner_key_is_kept_beside_a_key_its_offer_already_keeps() {
+        let results = r#"[{"url":"https://opquests.com/quests/411","status":"claimed","key":"Q7RZK-4M2PX-9WBTD","detail":"","at":1}]"#;
+        let mut state = State {
+            offers: vec![runner_offer("opquests:411", "https://opquests.com/quests/411", Status::Failed)],
+            ..State::default()
+        };
+        let mut vault = fresh_vault("dlc-beside");
+        vault
+            .keep("opquests:411", KeptKey::of(&state.offers[0], "AAAAA-BBBBB-CCCCC"))
+            .unwrap();
+        vault.refuse("opquests:411").unwrap();
+        merge_results_into(
+            "dlc-beside",
+            results,
+            &fake_asf(Some("Fail/DoesNotOwnRequiredApp")),
+            &mut state,
+            &mut vault,
+        );
+        let mut kept: Vec<_> = vault.owner_keys().into_iter().map(|k| (k.id, k.key)).collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            [
+                ("opquests:411".to_string(), "AAAAA-BBBBB-CCCCC".to_string()),
+                ("opquests:411#1".to_string(), "Q7RZK-4M2PX-9WBTD".to_string()),
+            ]
+        );
     }
 
     #[test]
