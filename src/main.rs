@@ -6217,13 +6217,55 @@ mod tests {
         assert_eq!(run("/list", "/gone"), (true, kept), "event removed");
     }
 
-    fn merge_results(name: &str, results: &str, asf: &Asf, state: &mut State) {
+    /// Merges `results` as the runner's file, with a fresh vault it returns.
+    fn merge_results(name: &str, results: &str, asf: &Asf, state: &mut State) -> KeyVault {
         let path = std::env::temp_dir().join(format!("taskbot-{name}-{}.json", std::process::id()));
         std::fs::write(&path, results).unwrap();
+        let vault_path =
+            std::env::temp_dir().join(format!("taskbot-{name}-vault-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&vault_path);
+        let vault = KeyVault::load(&vault_path).unwrap();
         let (mut keys_left, mut limited) = (limits().max_keys_per_run, false);
         let merged = merge_taskbot(&path, asf, state, &mut keys_left, &mut limited, false);
         std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_file(&vault_path);
         merged.unwrap();
+        vault
+    }
+
+    #[test]
+    fn a_runner_key_steam_refuses_is_kept_for_the_owner_and_a_taken_one_is_not() {
+        let results = r#"[{"url":"https://opquests.com/quests/411","status":"claimed","key":"Q7RZK-4M2PX-9WBTD","detail":"","at":1}]"#;
+        let open = || State {
+            offers: vec![runner_offer("opquests:411", "https://opquests.com/quests/411", Status::Tracking)],
+            ..State::default()
+        };
+        let mut refused = open();
+        let vault = merge_results(
+            "dlc",
+            results,
+            &fake_asf(Some("Fail/DoesNotOwnRequiredApp")),
+            &mut refused,
+        );
+        assert_eq!(refused.offers[0].status, Status::Failed);
+        let kept: Vec<_> = vault
+            .owner_keys()
+            .into_iter()
+            .map(|k| (k.id, k.key, k.kind))
+            .collect();
+        assert_eq!(
+            kept,
+            [(
+                "opquests:411".to_string(),
+                "Q7RZK-4M2PX-9WBTD".to_string(),
+                owner_keys::Kind::SteamManual
+            )]
+        );
+
+        let mut taken = open();
+        let vault = merge_results("dlc-taken", results, &fake_asf(Some("OK")), &mut taken);
+        assert_eq!(taken.offers[0].status, Status::Claimed);
+        assert!(vault.owner_keys().is_empty());
     }
 
     #[test]
