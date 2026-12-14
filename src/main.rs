@@ -2532,6 +2532,7 @@ fn merge_taskbot(
     path: &Path,
     asf: &Asf,
     state: &mut State,
+    vault: &mut KeyVault,
     keys_left: &mut usize,
     key_rate_limited: &mut bool,
     dry_run: bool,
@@ -2623,11 +2624,15 @@ fn merge_taskbot(
                     if redeemed.retry {
                         continue;
                     }
-                    (
-                        redeemed.status(),
-                        redeemed.details.join("\n"),
-                        vec![mask(&key)],
-                    )
+                    let mut detail = redeemed.details.join("\n");
+                    // The runner's file is rewritten on its next pass, so a key Steam refused
+                    // stays only in the vault, for the owner.
+                    if redeemed.status() == Status::Failed && !dry_run {
+                        vault.keep(&source.id, KeptKey::of(&source, &key))?;
+                        vault.refuse(&source.id)?;
+                        detail = format!("{detail}\n{}", kept_key_note());
+                    }
+                    (redeemed.status(), detail, vec![mask(&key)])
                 }
                 // This detail is pqpsteam's own owner-step wording, not runner narration.
                 None if r.detail == sites::AWA_GIVEAWAY_DETAIL => {
@@ -4812,6 +4817,7 @@ fn main() -> Result<()> {
         &args.taskbot_results,
         &asf,
         &mut state,
+        &mut vault,
         &mut keys_left,
         &mut key_rate_limited,
         args.dry_run,
@@ -6224,9 +6230,17 @@ mod tests {
         let vault_path =
             std::env::temp_dir().join(format!("taskbot-{name}-vault-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&vault_path);
-        let vault = KeyVault::load(&vault_path).unwrap();
+        let mut vault = KeyVault::load(&vault_path).unwrap();
         let (mut keys_left, mut limited) = (limits().max_keys_per_run, false);
-        let merged = merge_taskbot(&path, asf, state, &mut keys_left, &mut limited, false);
+        let merged = merge_taskbot(
+            &path,
+            asf,
+            state,
+            &mut vault,
+            &mut keys_left,
+            &mut limited,
+            false,
+        );
         std::fs::remove_file(&path).unwrap();
         let _ = std::fs::remove_file(&vault_path);
         merged.unwrap();
@@ -8403,7 +8417,16 @@ mod tests {
         )
         .unwrap();
         let (mut keys_left, mut limited) = (limits().max_keys_per_run, false);
-        let merged = merge_taskbot(&path, &asf, &mut state, &mut keys_left, &mut limited, false);
+        let mut vault = KeyVault::load(&path.with_extension("vault.json")).unwrap();
+        let merged = merge_taskbot(
+            &path,
+            &asf,
+            &mut state,
+            &mut vault,
+            &mut keys_left,
+            &mut limited,
+            false,
+        );
         std::fs::remove_file(&path).unwrap();
         merged.unwrap();
         assert_eq!(
@@ -8549,7 +8572,11 @@ mod tests {
             bot: "main".into(),
             password: String::new(),
         };
-        merge_taskbot(&path, &asf, &mut state, &mut 0, &mut false, false).unwrap();
+        let mut vault = KeyVault::load(&path.with_extension("vault.json")).unwrap();
+        merge_taskbot(
+            &path, &asf, &mut state, &mut vault, &mut 0, &mut false, false,
+        )
+        .unwrap();
         assert_eq!(state.offers[0].status, Status::Failed);
         let row = TaskbotResult {
             url: url.into(),
