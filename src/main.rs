@@ -58,6 +58,14 @@ pub(crate) enum Status {
     Tracking,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SigninCause {
+    SessionExpired,
+    Risk,
+    Unknown,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct Offer {
     id: String,
@@ -82,6 +90,8 @@ struct Offer {
     /// to push again. The ASF dashboard counts the waiting offers per jar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     signin_site: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signin_cause: Option<SigninCause>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -198,6 +208,7 @@ impl Offer {
             first_seen: now(),
             notified_at: None,
             signin_site: None,
+            signin_cause: None,
         }
     }
 }
@@ -3584,9 +3595,30 @@ fn parse_args() -> Result<Args> {
     parse_args_from(std::env::args().skip(1))
 }
 
+fn derive_aliexpress_signin_cause(detail: &str) -> SigninCause {
+    let reason = detail
+        .strip_prefix("AliExpress 응답 '")
+        .and_then(|rest| rest.split_once("' · "))
+        .map(|(raw, _)| raw)
+        .unwrap_or(detail);
+    stores::classify_mtop_ret(reason.split(','))
+}
+
+fn migrate_aliexpress_signin_cause(state: &mut State) {
+    for offer in &mut state.offers {
+        if offer.id == ALIEXPRESS_CHECK && offer.signin_cause.is_none() {
+            offer.signin_cause = Some(derive_aliexpress_signin_cause(&offer.detail));
+        }
+    }
+}
+
 fn load_state(path: &Path) -> Result<State> {
     match std::fs::read_to_string(path) {
-        Ok(raw) => Ok(serde_json::from_str(&raw)?),
+        Ok(raw) => {
+            let mut state: State = serde_json::from_str(&raw)?;
+            migrate_aliexpress_signin_cause(&mut state);
+            Ok(state)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
         Err(e) => Err(e.into()),
     }
@@ -4552,6 +4584,7 @@ fn main() -> Result<()> {
             first_seen: run_now,
             notified_at: None,
             signin_site: None,
+            signin_cause: None,
         };
         if let Some(match_idx) = state
             .offers
@@ -10304,6 +10337,7 @@ mod tests {
             first_seen: 100,
             notified_at: None,
             signin_site: None,
+            signin_cause: None,
         };
         // As `listed` hands a key giveaway on before its key is collected: no license, no key yet.
         let giveaway = Offer {
@@ -10320,6 +10354,7 @@ mod tests {
             first_seen: 101,
             notified_at: None,
             signin_site: None,
+            signin_cause: None,
         };
         assert!(!dedup_compatible(&license, &giveaway));
         assert!(!dedup_compatible(&giveaway, &license));
@@ -10352,6 +10387,7 @@ mod tests {
             first_seen: 100,
             notified_at: None,
             signin_site: None,
+            signin_cause: None,
         };
         let gp_offer = Offer {
             id: "gamerpower:3859".into(),
@@ -10367,6 +10403,7 @@ mod tests {
             first_seen: 90,
             notified_at: None,
             signin_site: None,
+            signin_cause: None,
         };
         let keylol_offer = Offer {
             id: "keylol:t999".into(),
@@ -10382,6 +10419,7 @@ mod tests {
             first_seen: 80,
             notified_at: None,
             signin_site: None,
+            signin_cause: None,
         };
         let mut offers = vec![igb_offer, gp_offer, keylol_offer];
         deduplicate_offers(&mut offers);
@@ -10405,6 +10443,7 @@ mod tests {
             first_seen: 100,
             notified_at: None,
             signin_site: None,
+            signin_cause: None,
         };
         let dlc_b = Offer {
             id: "gamerpower:11".into(),
@@ -10420,6 +10459,7 @@ mod tests {
             first_seen: 101,
             notified_at: None,
             signin_site: None,
+            signin_cause: None,
         };
         let same_steam = Offer {
             id: "igb:starter".into(),
@@ -10435,6 +10475,7 @@ mod tests {
             first_seen: 102,
             notified_at: None,
             signin_site: None,
+            signin_cause: None,
         };
         let mut dlc_offers = vec![dlc_a, dlc_b, same_steam];
         deduplicate_offers(&mut dlc_offers);
