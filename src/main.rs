@@ -2727,6 +2727,9 @@ fn owner_step(o: &Offer, row: Option<&TaskbotResult>) -> bool {
                         || LAST_OWNER_STEP.is_match(&r.detail))
             });
     }
+    if unity_package_page(link) {
+        return row.is_some_and(|r| step(r) && r.detail.starts_with(UNITY_BILLING_STEP));
+    }
     giveaways::is_key_giveaway(link)
         && row.is_some_and(|r| {
             step(r)
@@ -2773,6 +2776,15 @@ fn epic_store_page(link: &str) -> bool {
     link.starts_with("https://store.epicgames.com/") && link.contains("p/")
 }
 
+/// The Unity checkout's stop for the account's billing address, which only the owner saves
+/// (taskbot bridge.user.js, `unityCheckout`).
+const UNITY_BILLING_STEP: &str = "Unity billing address not saved: ";
+
+fn unity_package_page(link: &str) -> bool {
+    link.strip_prefix("https://assetstore.unity.com/packages/")
+        .is_some_and(|p| !p.is_empty())
+}
+
 /// Pages taskbot visits on its timer, as its `site` names them.
 fn runner_visits(o: &Offer, link: &str) -> bool {
     giveaways::is_runner_page(link)
@@ -2781,9 +2793,7 @@ fn runner_visits(o: &Offer, link: &str) -> bool {
         || sites::is_awa_community_giveaway(link)
         || o.id.starts_with("awa:vault:")
         || epic_store_page(link)
-        || link
-            .strip_prefix("https://assetstore.unity.com/packages/")
-            .is_some_and(|p| !p.is_empty())
+        || unity_package_page(link)
 }
 
 /// Whether something comes back to a waiting offer without the owner: the store pass for its own
@@ -8565,6 +8575,37 @@ mod tests {
                 None
             ))
         ));
+    }
+
+    #[test]
+    fn a_unity_checkout_waiting_for_the_owners_billing_address_reaches_the_owner_list() {
+        let unity = "https://assetstore.unity.com/packages/package/id/335792?coupon=ZAKHAN";
+        let billing = "Unity billing address not saved: first name, city";
+        let cases = [
+            (billing, None, Status::NeedsYou),
+            (billing, Some(60), Status::Tracking),
+            ("the Unity checkout form did not load", None, Status::Failed),
+        ];
+        for (detail, retry_at, expected) in cases {
+            let mut state = State {
+                offers: vec![runner_offer("unity:335792", unity, Status::Tracking)],
+                ..State::default()
+            };
+            let runner = HashMap::from([(
+                runner_key(unity),
+                TaskbotResult {
+                    url: unity.into(),
+                    status: Status::NeedsYou,
+                    key: None,
+                    detail: detail.into(),
+                    retry_at,
+                    signin: None,
+                    at: 1,
+                },
+            )]);
+            sort_owner_list(&mut state, &runner);
+            assert_eq!(state.offers[0].status, expected, "{detail} {retry_at:?}");
+        }
     }
 
     #[test]
