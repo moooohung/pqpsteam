@@ -4,7 +4,7 @@
 //! is found and checked against the account here, while its checkout is left to a browser. Every
 //! call goes out through the home address the sessions were made on.
 
-use crate::{Offer, SigninCause, Status, StoreRun, plain};
+use crate::{Offer, SigninCause, Status, StoreRun, UnitySelection, plain};
 use anyhow::{Context, Result, bail};
 use md5::{Digest, Md5};
 use regex::Regex;
@@ -928,11 +928,22 @@ fn unity_pass(
         .error_for_status()?
         .text()?;
     let Some(gift) = unity_gift(&page) else {
+        // Do not expire the owner's job on a challenge, empty response or a half-parsed gift.
+        let sale = plain(&page).to_ascii_lowercase();
+        if !(sale.contains("publisher sale") && sale.contains("check back soon"))
+            || sale.contains("publisher asset giveaway")
+        {
+            bail!("Unity Publisher Sale availability could not be read");
+        }
         println!("Unity: signed in, no Publisher Sale gift running");
+        run.unity_selection = Some(UnitySelection::NoGift);
         return Ok(());
     };
     let id = format!("unity:{}", gift.package);
+    let url = format!("{UNITY}/packages/package/id/{}", gift.package);
+    let claim = format!("{url}?coupon={}", gift.coupon);
     if settled.contains(&id) {
+        run.unity_selection = Some(UnitySelection::NoGift);
         return Ok(());
     }
     let product = unity_query(
@@ -946,8 +957,8 @@ fn unity_pass(
     if product["product"].is_null() {
         bail!("Unity has no package {}", gift.package);
     }
-    let url = format!("{UNITY}/packages/package/id/{}", gift.package);
     if product["product"]["userEntitlement"].is_object() {
+        run.unity_selection = Some(UnitySelection::NoGift);
         run.offers.push(Offer::new(
             id,
             "Unity",
@@ -958,6 +969,7 @@ fn unity_pass(
         ));
         return Ok(());
     }
+    run.unity_selection = Some(UnitySelection::Gift(claim.clone()));
     // The store page hands a `coupon` parameter on to the checkout it opens.
     let mut offer = Offer::new(
         id,
@@ -970,7 +982,7 @@ fn unity_pass(
             gift.coupon
         ),
     );
-    offer.claim_url = Some(format!("{url}?coupon={}", gift.coupon));
+    offer.claim_url = Some(claim);
     run.offers.push(offer);
     Ok(())
 }
@@ -2343,6 +2355,14 @@ mod tests {
     }
 
     fn unity_run(signed_in: bool, owned: bool) -> (StoreRun, Vec<String>) {
+        unity_run_with_sale(signed_in, owned, UNITY_SALE)
+    }
+
+    fn unity_run_with_sale(
+        signed_in: bool,
+        owned: bool,
+        sale: &'static str,
+    ) -> (StoreRun, Vec<String>) {
         let (base, requests) = crate::fake_http::serve(move |method, target, body| {
             match (method, target) {
                 ("POST", "/api/graphql/batch") if body.contains("ProductEntitlement") => {
@@ -2364,7 +2384,7 @@ mod tests {
                         json!([{ "data": { "organizations": orgs } }]).to_string(),
                     )
                 }
-                ("GET", "/publisher-sale") => (200, UNITY_SALE.into()),
+                ("GET", "/publisher-sale") => (200, sale.into()),
                 _ => (404, String::new()),
             }
         });
@@ -2393,6 +2413,22 @@ mod tests {
         assert!(run.errors.is_empty(), "{:?}", run.errors);
         assert_eq!(run.offers[0].id, "unity:163194");
         assert_eq!(run.offers[0].status, Status::Owned);
+        assert_eq!(run.unity_selection, Some(UnitySelection::NoGift));
+    }
+
+    #[test]
+    fn only_the_successfully_read_unity_sale_can_end_the_current_gift() {
+        let (run, _) = unity_run_with_sale(true, false, UNITY_SALE_PAUSED);
+        assert!(run.errors.is_empty());
+        assert_eq!(run.unity_selection, Some(UnitySelection::NoGift));
+        let (run, _) = unity_run_with_sale(true, false, "<html>Checking your browser</html>");
+        assert_eq!(run.errors.len(), 1);
+        assert_eq!(run.unity_selection, None);
+        let (run, _) = unity_run_with_sale(
+            true, false, "<p>Publisher Sale / Publisher asset giveaway: no coupon loaded</p>",
+        );
+        assert_eq!(run.errors.len(), 1);
+        assert_eq!(run.unity_selection, None);
     }
 
     #[test]
