@@ -117,6 +117,9 @@ struct State {
     last_errors: Vec<String>,
     #[serde(default)]
     stores_checked: u64,
+    /// Last conclusive unclaimed Unity offer. Null/absent means never checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unity_selection: Option<UnitySelection>,
     /// When the runner sites' own giveaway lists were last read.
     #[serde(default)]
     lists_checked: u64,
@@ -219,6 +222,14 @@ impl Offer {
 struct StoreRun {
     offers: Vec<Offer>,
     errors: Vec<String>,
+    unity_selection: Option<UnitySelection>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum UnitySelection {
+    NoGift,
+    Gift(String),
 }
 
 /// A store's pass, or nothing while its switch in the settings is off.
@@ -311,6 +322,176 @@ fn record(state: &mut State, mut offer: Offer) {
         }
         None => state.offers.push(offer),
     }
+}
+
+const UNITY_BILLING_REASON: &str = "Unity billing address not saved: ";
+const UNITY_EXPIRED: &str = "Unity Publisher Sale gift ended";
+const UNITY_EXPIRED_PREFIX: &str = "unity-expired:";
+
+fn unity_offer_link(o: &Offer) -> &str {
+    o.claim_url.as_deref().unwrap_or(&o.url)
+}
+
+/// Match only the weekly checkout jobs emitted by the Unity store pass.
+fn unity_weekly_link(link: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(link) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url.host_str() == Some("assetstore.unity.com")
+        && url
+            .path()
+            .strip_prefix("/packages/package/id/")
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        && url
+            .query_pairs()
+            .any(|(k, v)| k == "coupon" && !v.is_empty())
+}
+
+fn unity_billing_detail(detail: &str) -> Option<&str> {
+    let detail = detail.strip_prefix("브라우저 러너: ").unwrap_or(detail);
+    if detail
+        .strip_prefix(UNITY_BILLING_REASON)
+        .is_some_and(|fields| !fields.is_empty())
+    {
+        return Some(detail);
+    }
+    // A pre-upgrade runner may already have stopped retrying this exact billing gate.
+    let (visits, reason) = detail
+        .strip_prefix("gave up after ")?
+        .split_once(" visits: ")?;
+    if visits.parse::<u64>().is_ok() {
+        return reason
+            .strip_prefix(UNITY_BILLING_REASON)
+            .filter(|fields| !fields.is_empty())
+            .map(|_| reason);
+    }
+    None
+}
+
+fn unity_billing_row(r: &TaskbotResult) -> Option<&str> {
+    (r.status == Status::NeedsYou && r.signin.is_none() && unity_weekly_link(&r.url))
+        .then(|| unity_billing_detail(&r.detail))
+        .flatten()
+}
+
+fn unity_is_current(selection: &UnitySelection, link: &str) -> bool {
+    matches!(selection, UnitySelection::Gift(current) if runner_key(current) == runner_key(link))
+}
+
+fn unity_retire(o: &mut Offer) {
+    o.status = Status::Lost;
+    o.detail = UNITY_EXPIRED.into();
+    o.signin_site = None;
+    o.signin_cause = None;
+}
+
+fn record_store_run(state: &mut State, run: StoreRun, errors: &mut Vec<String>) {
+    errors.extend(run.errors);
+    let Some(selection) = run.unity_selection else {
+        for offer in run.offers {
+            record(state, offer);
+        }
+        return;
+    };
+    // An address belongs to the same account across coupons. Carry the visible stop and its
+    // notification only straight to a new unowned gift, never through a no-gift observation.
+    let carry = state.offers.iter().find_map(|o| {
+        (o.id.starts_with("unity:") && matches!(o.status, Status::NeedsYou | Status::Notified))
+            .then(|| unity_billing_detail(&o.detail))
+            .flatten()
+            .map(|detail| (detail.to_owned(), o.notified_at))
+    });
+    let mut retired = Vec::new();
+    for old in &mut state.offers {
+        if old.id.starts_with("unity:")
+            && unity_weekly_link(unity_offer_link(old))
+            && !unity_is_current(&selection, unity_offer_link(old))
+            && !matches!(old.status, Status::Claimed | Status::Owned)
+        {
+            unity_retire(old);
+            // A package can return with a different coupon. Keep the old URL paired even if
+            // recording the new coupon replaces the offer with the same package ID.
+            if run.offers.iter().any(|new| new.id == old.id) {
+                retired.push(unity_expired_marker(unity_offer_link(old)));
+            }
+        }
+    }
+    state.offers.retain(|o| {
+        !o.id.starts_with(UNITY_EXPIRED_PREFIX)
+            || !unity_is_current(&selection, unity_offer_link(o))
+    });
+    for old in retired {
+        record(state, old);
+    }
+    for mut offer in run.offers {
+        if offer.id.starts_with("unity:") && offer.status == Status::NeedsYou {
+            let same_job = state.offers.iter().find(|old| {
+                old.id == offer.id
+                    && runner_key(unity_offer_link(old)) == runner_key(unity_offer_link(&offer))
+                    && old.detail != UNITY_EXPIRED
+            });
+            if let Some(old) = same_job {
+                offer.notified_at = old.notified_at;
+                if matches!(old.status, Status::NeedsYou | Status::Notified)
+                    && unity_billing_detail(&old.detail).is_some()
+                {
+                    offer.status = old.status;
+                    offer.detail.clone_from(&old.detail);
+                }
+            } else if let Some((detail, notified_at)) = &carry {
+                offer.detail.clone_from(detail);
+                offer.notified_at = *notified_at;
+                if notified_at.is_some() {
+                    offer.status = Status::Notified;
+                }
+            }
+        }
+        record(state, offer);
+    }
+    state.unity_selection = Some(selection);
+}
+
+fn unity_expired_marker(link: &str) -> Offer {
+    let mut marker = Offer::new(
+        format!("{UNITY_EXPIRED_PREFIX}{}", key_id(link)),
+        "Unity",
+        "Unity Publisher Sale".into(),
+        link.into(),
+        Status::Lost,
+        UNITY_EXPIRED.into(),
+    );
+    marker.first_seen = 0;
+    marker
+}
+
+/// avr shows an unmatched runner-only billing row. Keep a non-queued companion offer for
+/// past links, including rows from before the upgrade, so the owner cannot reopen an old gift.
+fn mask_retired_unity_rows(state: &mut State, runner: &HashMap<String, TaskbotResult>) {
+    let Some(selection) = &state.unity_selection else {
+        return;
+    };
+    let missing: Vec<_> = runner
+        .values()
+        .filter(|r| {
+            unity_billing_row(r).is_some()
+                && !unity_is_current(selection, &r.url)
+                && !state.offers.iter().any(|o| {
+                    runner_key(unity_offer_link(o)) == runner_key(&r.url)
+                        || runner_key(&o.url) == runner_key(&r.url)
+                })
+        })
+        .map(|r| unity_expired_marker(&r.url))
+        .collect();
+    state.offers.extend(missing);
+    // A hidden companion is needed only as long as its raw stop can appear in avr.
+    state.offers.retain(|o| {
+        !o.id.starts_with(UNITY_EXPIRED_PREFIX)
+            || runner
+                .get(&runner_key(unity_offer_link(o)))
+                .and_then(unity_billing_row)
+                .is_some()
+    });
 }
 
 /// Where an announcement came from, which decides what happens when it has nothing to claim.
@@ -2814,6 +2995,36 @@ fn sort_owner_list(state: &mut State, runner: &HashMap<String, TaskbotResult>) {
             continue;
         }
         let row = runner.get(&link);
+        if o.id.starts_with("unity:") && unity_weekly_link(unity_offer_link(o)) {
+            if state.unity_selection.as_ref().is_some_and(|sale| !unity_is_current(sale, &link))
+                && !matches!(o.status, Status::Owned | Status::Claimed)
+            {
+                unity_retire(o);
+                continue;
+            }
+            // Returned by the store as an owned/claimed offer, or retired on a later sale read.
+            if matches!(o.status, Status::Owned | Status::Claimed | Status::Lost) {
+                continue;
+            }
+            if let Some(detail) = row.and_then(unity_billing_row) {
+                o.detail = detail.to_owned();
+                o.status = if o.notified_at.is_some() {
+                    Status::Notified
+                } else {
+                    Status::NeedsYou
+                };
+                o.signin_site = None;
+                continue;
+            }
+            // On rollover, keep the proven account-level stop until the new coupon has its
+            // own result. A non-billing result follows the existing owner-list rules below.
+            if row.is_none()
+                && matches!(o.status, Status::NeedsYou | Status::Notified)
+                && unity_billing_detail(&o.detail).is_some()
+            {
+                continue;
+            }
+        }
         let retrying = o.status == Status::Failed
             && row.is_some_and(|r| r.status == Status::Failed && r.retry_at.is_some());
         // An Epic order closed before such stops reached the owner comes back while it runs. An
@@ -2865,6 +3076,7 @@ fn sort_owner_list_with_sites(
     runner: &HashMap<String, TaskbotResult>,
     sites: &settings::Sites,
 ) {
+    mask_retired_unity_rows(state, runner);
     let offers = std::mem::take(&mut state.offers);
     let (enabled, mut disabled): (Vec<_>, Vec<_>) = offers
         .into_iter()
@@ -2929,6 +3141,7 @@ fn keep_recent(offers: &mut Vec<Offer>, keep: usize, running: &BTreeMap<String, 
         .collect();
     let held = |o: &Offer| {
         in_play(o.status)
+            || o.id.starts_with(UNITY_EXPIRED_PREFIX)
             || giveaways::page_of(o.claim_url.as_deref().unwrap_or(&o.url))
                 .is_some_and(|page| running.contains(&page))
     };
@@ -4892,10 +5105,7 @@ fn main() -> Result<()> {
             }),
             store_pass(stores.unity, || stores::unity(&args.cookies, &done)),
         ] {
-            errors.extend(run.errors);
-            for offer in run.offers {
-                record(&mut state, offer);
-            }
+            record_store_run(&mut state, run, &mut errors);
         }
         match stores::Alienware::open(&args.cookies) {
             Ok(Ok(awa)) => {
@@ -4958,10 +5168,7 @@ fn main() -> Result<()> {
                 store_pass(stores.unity, || stores::unity(&args.cookies, &done)),
             ];
             for run in runs {
-                errors.extend(run.errors);
-                for offer in run.offers {
-                    record(&mut state, offer);
-                }
+                record_store_run(&mut state, run, &mut errors);
             }
             match stores
                 .fanatical
@@ -5023,7 +5230,8 @@ fn main() -> Result<()> {
     }
 
     name_mystery_prizes(&mut state);
-    match runner_rows(&args.taskbot_results) {
+    let runner = runner_rows(&args.taskbot_results);
+    match &runner {
         Ok(runner) => {
             sort_owner_list_with_sites(
                 &mut state,
@@ -5102,6 +5310,9 @@ fn main() -> Result<()> {
     }
 
     keep_recent(&mut state.offers, limits.keep_offers, &state.running_lists);
+    if let Ok(Some(runner)) = &runner {
+        mask_retired_unity_rows(&mut state, runner);
+    }
     state.last_run = now();
     for e in &errors {
         eprintln!("{e}");
@@ -8565,6 +8776,191 @@ mod tests {
                 None
             ))
         ));
+    }
+
+    fn unity_test_gift(package: &str, coupon: &str) -> Offer {
+        let url = format!("https://assetstore.unity.com/packages/package/id/{package}");
+        let mut o = Offer::new(
+            format!("unity:{package}"),
+            "Unity",
+            "Test gift".into(),
+            url.clone(),
+            Status::NeedsYou,
+            "Coupon ready.".into(),
+        );
+        o.claim_url = Some(format!("{url}?coupon={coupon}"));
+        o
+    }
+
+    fn unity_test_sale(state: &mut State, gift: Offer) {
+        record_store_run(
+            state,
+            StoreRun {
+                unity_selection: Some(UnitySelection::Gift(unity_offer_link(&gift).into())),
+                offers: vec![gift],
+                ..StoreRun::default()
+            },
+            &mut Vec::new(),
+        );
+    }
+
+    fn unity_test_row(url: &str, status: Status, detail: &str) -> HashMap<String, TaskbotResult> {
+        parse_runner_rows(
+            &serde_json::json!([{
+                "url": url, "status": status, "detail": detail, "at": 50, "retry_at": 21650
+            }])
+            .to_string(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn unity_billing_remains_one_owner_item_across_repeated_runs_without_renotifying() {
+        let gift = unity_test_gift("100001", "FIXTURE_A");
+        let url = unity_offer_link(&gift).to_owned();
+        let reason = "Unity billing address not saved: address";
+        let rows = unity_test_row(&url, Status::NeedsYou, reason);
+        let mut state = State::default();
+        unity_test_sale(&mut state, gift.clone());
+        sort_owner_list_with_sites(&mut state, &rows, &all_sites());
+        assert_eq!(state.offers.len(), 1);
+        assert_eq!(state.offers[0].status, Status::NeedsYou);
+        assert_eq!(state.offers[0].detail, reason);
+        state.offers[0].status = Status::Notified;
+        state.offers[0].notified_at = Some(100);
+        for _ in 0..3 {
+            unity_test_sale(&mut state, gift.clone());
+            sort_owner_list_with_sites(&mut state, &rows, &all_sites());
+            assert_eq!(state.offers.len(), 1);
+            assert_eq!(state.offers[0].status, Status::Notified);
+            assert_eq!(state.offers[0].notified_at, Some(100));
+            assert_eq!(state.offers[0].detail, reason);
+        }
+        let path = std::env::temp_dir().join(format!(
+            "pqpsteam-unity-owner-test-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            serde_json::json!([{
+                "url": url, "status": "claimed", "detail": "Order complete", "at": 101
+            }]).to_string(),
+        ).unwrap();
+        let mut vault = KeyVault::load(&path.with_extension("vault.json")).unwrap();
+        let merged = merge_taskbot(
+            &path, &fake_asf(None), &mut state, &mut vault, &mut 0, &mut false, true,
+        );
+        let complete = runner_rows(&path).unwrap().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        merged.unwrap();
+        sort_owner_list_with_sites(&mut state, &complete, &all_sites());
+        assert_eq!(state.offers[0].status, Status::Claimed);
+    }
+
+    #[test]
+    fn unity_rollover_keeps_only_the_current_billing_task_even_if_the_package_repeats() {
+        for package in ["100001", "100002"] {
+            let old = unity_test_gift("100001", "FIXTURE_A");
+            let old_url = unity_offer_link(&old).to_owned();
+            let new = unity_test_gift(package, "FIXTURE_B");
+            let new_url = unity_offer_link(&new).to_owned();
+            let rows = unity_test_row(
+                &old_url,
+                Status::NeedsYou,
+                "Unity billing address not saved: city",
+            );
+            let mut state = State::default();
+            unity_test_sale(&mut state, old);
+            sort_owner_list_with_sites(&mut state, &rows, &all_sites());
+            state.offers[0].status = Status::Notified;
+            state.offers[0].notified_at = Some(100);
+
+            unity_test_sale(&mut state, new);
+            sort_owner_list_with_sites(&mut state, &rows, &all_sites());
+            keep_recent(&mut state.offers, 1, &BTreeMap::new());
+            mask_retired_unity_rows(&mut state, &rows);
+            let mut work = state.offers.iter().filter(|o| in_play(o.status));
+            let current = work.next().unwrap();
+            assert!(work.next().is_none());
+            assert_eq!(unity_offer_link(current), new_url);
+            assert_eq!(current.status, Status::Notified);
+            assert_eq!(current.notified_at, Some(100));
+            assert!(
+                state
+                    .offers
+                    .iter()
+                    .any(|o| unity_offer_link(o) == old_url && o.status == Status::Lost)
+            );
+
+            // A temporary store failure is not evidence the live offer disappeared.
+            record_store_run(
+                &mut state,
+                StoreRun {
+                    errors: vec!["unreadable".into()],
+                    ..StoreRun::default()
+                },
+                &mut Vec::new(),
+            );
+            sort_owner_list_with_sites(&mut state, &rows, &all_sites());
+            assert!(
+                state
+                    .offers
+                    .iter()
+                    .any(|o| unity_offer_link(o) == new_url && o.status == Status::Notified)
+            );
+            // A newer non-billing stop isn't a stale billing task.
+            let price = unity_test_row(&new_url, Status::NotFree, "Nonzero order total");
+            sort_owner_list_with_sites(&mut state, &price, &all_sites());
+            assert!(
+                !state
+                    .offers
+                    .iter()
+                    .any(|o| matches!(o.status, Status::Notified | Status::NeedsYou))
+            );
+        }
+    }
+
+    #[test]
+    fn unity_no_gift_hides_legacy_and_current_runner_rows_including_after_retention() {
+        let old = unity_test_gift("100001", "FIXTURE_A");
+        let old_url = unity_offer_link(&old).to_owned();
+        let legacy_url = unity_offer_link(&unity_test_gift("100099", "FIXTURE_X")).to_owned();
+        let reason = "gave up after 6 visits: Unity billing address not saved: address";
+        let mut rows = unity_test_row(&old_url, Status::NeedsYou, reason);
+        rows.extend(unity_test_row(&legacy_url, Status::NeedsYou, reason));
+        let mut state = State::default();
+        unity_test_sale(&mut state, old);
+        sort_owner_list_with_sites(&mut state, &rows, &all_sites());
+        assert_eq!(
+            state
+                .offers
+                .iter()
+                .filter(|o| o.status == Status::NeedsYou)
+                .count(),
+            1
+        );
+        record_store_run(
+            &mut state,
+            StoreRun {
+                unity_selection: Some(UnitySelection::NoGift),
+                ..StoreRun::default()
+            },
+            &mut Vec::new(),
+        );
+        sort_owner_list_with_sites(&mut state, &rows, &all_sites());
+        keep_recent(&mut state.offers, 0, &BTreeMap::new());
+        mask_retired_unity_rows(&mut state, &rows);
+        assert_eq!(state.offers.len(), 2);
+        for url in [&old_url, &legacy_url] {
+            assert!(
+                state
+                    .offers
+                    .iter()
+                    .any(|o| unity_offer_link(o) == url && o.status == Status::Lost)
+            );
+        }
+        mask_retired_unity_rows(&mut state, &HashMap::new());
+        assert!(state.offers.is_empty());
     }
 
     #[test]
