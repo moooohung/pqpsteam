@@ -3018,6 +3018,7 @@ fn owner_step(o: &Offer, row: Option<&TaskbotResult>) -> bool {
             step(r)
                 && (LAST_OWNER_STEP.is_match(&r.detail)
                     || r.detail == DISCORD_LINK_EXPIRED
+                    || RUNNER_OWNER_STEPS.contains(&r.detail.as_str())
                     || (keyjoker_page(&runner_key(link))
                         && (KEYJOKER_OWNER_STEPS.contains(&r.detail.as_str())
                             || KEYJOKER_DISCORD_VERIFICATION.is_match(&r.detail)
@@ -3028,6 +3029,22 @@ fn owner_step(o: &Offer, row: Option<&TaskbotResult>) -> bool {
 
 const DISCORD_LINK_EXPIRED: &str =
     "Discord link expired, sign-in needed: [KO_DISCORD_LINK_EXPIRED]";
+/// The bridge's stops on a key giveaway that only the owner can pass: a sign-in or subscription on
+/// an account the server has no session for, a linked giveaway to enter first, or a prize to read
+/// from mail or the site after the runner could not.
+const RUNNER_OWNER_STEPS: [&str; 11] = [
+    "Twitch sign-in needed to finish the giveaway.su task",
+    "GamesForFarm requires a Telegram subscription",
+    "Gleam: enter the linked giveaway in the browser, then verify the entry in the original campaign",
+    "Gleam linked entry not confirmed",
+    "Gleam delivered the reward by email; check your inbox",
+    "Gleam entries complete; check the reward in the browser",
+    "Gleam did not display a code after reveal; check the reward in the browser",
+    "IndieDB draw closed; prize issuance unconfirmed. Check the prize list or email.",
+    "IndieDB draw closed; prizes page unavailable",
+    "IndieDB draw closed; check the prize email or prize list for this giveaway",
+    "raffle won; account reward list unavailable",
+];
 const KEYJOKER_OWNER_STEPS: [&str; 2] = [
     "hCaptcha at Accept Invite on Discord (KeyJoker task)",
     "‘화면 열기’로 Discord에 로그인해 주시면 저장해 두고 이어서 진행할게요.",
@@ -8902,13 +8919,26 @@ mod tests {
         };
         let keyjoker = "https://www.keyjoker.com/giveaways/kinglike";
         let giveawaysu = "https://giveaway.su/giveaway/view/2104";
-        for (url, detail) in [
+        let gleam = "https://gleam.io/27MEe/free-x2500-super-clown-spookyland-steam-keys";
+        let indiedb = "https://www.indiedb.com/giveaways/mossback";
+        let mut cases = vec![
             (keyjoker, "KeyJoker Steam account not linked"),
             (
                 giveawaysu,
                 "Discord link expired, sign-in needed: [KO_DISCORD_LINK_EXPIRED]",
             ),
-        ] {
+        ];
+        for detail in RUNNER_OWNER_STEPS {
+            let url = match detail.split_whitespace().next() {
+                Some("Twitch") => giveawaysu,
+                Some("GamesForFarm") => "https://give.gamesforfarm.com/game?n=210",
+                Some("Gleam" | "Gleam:") => gleam,
+                Some("IndieDB") => indiedb,
+                _ => "https://givee.club/en/event/1531",
+            };
+            cases.push((url, detail));
+        }
+        for (url, detail) in cases {
             let offer = runner_offer("x", url, Status::Tracking);
             assert!(
                 owner_step(&offer, Some(&row(url, detail, None))),
