@@ -3019,7 +3019,6 @@ fn owner_step(o: &Offer, row: Option<&TaskbotResult>) -> bool {
                 && (LAST_OWNER_STEP.is_match(&r.detail)
                     || r.detail == DISCORD_LINK_EXPIRED
                     || RUNNER_OWNER_STEPS.contains(&r.detail.as_str())
-                    || SCREEN_SIGN_IN.is_match(&r.detail)
                     || (keyjoker_page(&runner_key(link))
                         && (KEYJOKER_OWNER_STEPS.contains(&r.detail.as_str())
                             || KEYJOKER_DISCORD_VERIFICATION.is_match(&r.detail)
@@ -3046,10 +3045,6 @@ const RUNNER_OWNER_STEPS: [&str; 11] = [
     "IndieDB draw closed; check the prize email or prize list for this giveaway",
     "raffle won; account reward list unavailable",
 ];
-/// The runner's ask to sign in on its screen when a site's Steam sign-in or account session stopped.
-static SCREEN_SIGN_IN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^‘화면 열기’로 [^;]+에 로그인해 주시면 저장해 두고 이어서 진행할게요\.$").unwrap()
-});
 const KEYJOKER_OWNER_STEPS: [&str; 2] = [
     "hCaptcha at Accept Invite on Discord (KeyJoker task)",
     "‘화면 열기’로 Discord에 로그인해 주시면 저장해 두고 이어서 진행할게요.",
@@ -8931,10 +8926,6 @@ mod tests {
             (
                 giveawaysu,
                 "Discord link expired, sign-in needed: [KO_DISCORD_LINK_EXPIRED]",
-            ),
-            (
-                "https://prys.revadike.com/giveaway/?id=131",
-                "‘화면 열기’로 Prys에 로그인해 주시면 저장해 두고 이어서 진행할게요.",
             ),
         ];
         for detail in RUNNER_OWNER_STEPS {
