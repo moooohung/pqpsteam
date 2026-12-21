@@ -948,16 +948,17 @@ fn gamerpower_landing(http: &reqwest::blocking::Client, open: &str, epic: bool) 
     bail!("{open}: more than {MAX_REDIRECTS} redirects")
 }
 
-/// GamerPower's new giveaways and the errors met opening them. Every Steam giveaway is opened;
-/// the others, listed only when they lead to a runner page, share a budget of `max_threads` opens
-/// a run. A landing page is cached in `routes` for `ROUTE_CACHE_TTL_SECS`, and a cached one opens
-/// nothing. `http` must not follow redirects.
 struct GamerPowerPass {
     now_unix: u64,
     max_threads: usize,
     epic_enabled: bool,
 }
 
+/// GamerPower's new giveaways and the errors met opening them. Every Steam giveaway is opened;
+/// the others, listed only when they lead to a runner page, share a budget of `max_threads` opens
+/// a run. A landing page is cached in `routes` for `ROUTE_CACHE_TTL_SECS`, and a cached one opens
+/// nothing. Epic product pages are listed only while the Epic store is switched on. `http` must
+/// not follow redirects.
 fn gamerpower(
     http: &reqwest::blocking::Client,
     list: &[GamerPower],
