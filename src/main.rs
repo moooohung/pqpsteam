@@ -699,13 +699,19 @@ struct DedupKeys {
     licensed: bool,
 }
 
+fn canonical_offer_target(link: &str) -> Option<String> {
+    epic_product_slug(link)
+        .map(|slug| format!("epic:{slug}"))
+        .or_else(|| sites::canonical_external_target(link))
+}
+
 impl DedupKeys {
     fn of(title: &str, url: &str, claim_url: Option<&str>, licenses: &[String]) -> Self {
         Self {
             steam: (licenses.len() == 1).then(|| licenses[0].clone()),
             target: claim_url
-                .map(|c| sites::canonical_external_target(c).unwrap_or_else(|| runner_key(c)))
-                .or_else(|| sites::canonical_external_target(url)),
+                .map(|c| canonical_offer_target(c).unwrap_or_else(|| runner_key(c)))
+                .or_else(|| canonical_offer_target(url)),
             title: normalize_offer_title(title),
             licensed: !licenses.is_empty(),
         }
@@ -850,9 +856,46 @@ struct GamerPower {
     open_giveaway_url: String,
 }
 
-/// Platforms whose keys are no Steam keys: another pass covers Epic and GOG, and the owner does not
-/// collect itch.io or DRM-free copies.
-const GAMERPOWER_NOT_STEAM: [&str; 4] = ["Epic Games Store", "GOG", "Itch.io", "DRM-Free"];
+/// GOG has its own pass; the owner does not collect itch.io or DRM-free copies.
+const GAMERPOWER_NOT_STEAM: [&str; 3] = ["GOG", "Itch.io", "DRM-Free"];
+
+/// The weekly pass and GamerPower must hand the runner the same desktop product link.
+fn epic_product_slug(link: &str) -> Option<String> {
+    let url = reqwest::Url::parse(link).ok()?;
+    if url.scheme() != "https"
+        || url.host_str() != Some("store.epicgames.com")
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let parts: Vec<_> = url
+        .path()
+        .trim_end_matches('/')
+        .strip_prefix('/')?
+        .split('/')
+        .collect();
+    let slug = match parts.as_slice() {
+        ["p", slug] => *slug,
+        [locale, "p", slug] => {
+            let (lang, region) = locale.split_once('-')?;
+            if lang.len() != 2
+                || region.len() != 2
+                || !lang
+                    .bytes()
+                    .chain(region.bytes())
+                    .all(|c| c.is_ascii_alphabetic())
+            {
+                return None;
+            }
+            *slug
+        }
+        _ => return None,
+    };
+    (!slug.is_empty() && slug.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        .then(|| slug.to_ascii_lowercase())
+}
 /// Redirects an open link may take before it names its page; reqwest's own default.
 const MAX_REDIRECTS: usize = 10;
 
@@ -873,8 +916,9 @@ fn is_steam_store(url: &str) -> bool {
 /// answers, except that a Steam store page or a runner giveaway page ends the chain unrequested. A
 /// failed request, a server error or rate limit on the way, or an open link that does not redirect
 /// is an error, so the giveaway is tried again next run.
-fn gamerpower_landing(http: &reqwest::blocking::Client, open: &str) -> Result<String> {
+fn gamerpower_landing(http: &reqwest::blocking::Client, open: &str, epic: bool) -> Result<String> {
     let mut url = reqwest::Url::parse(open)?;
+    let origin = url.origin();
     for hop in 0..=MAX_REDIRECTS {
         let reply = http.get(url.clone()).send()?;
         let status = reply.status();
@@ -893,7 +937,11 @@ fn gamerpower_landing(http: &reqwest::blocking::Client, open: &str) -> Result<St
             .with_context(|| format!("{url}: {status} without Location"))?
             .to_str()?;
         url = url.join(to)?;
-        if is_steam_store(url.as_str()) || giveaways::is_runner_page(url.as_str()) {
+        // Do not fetch a third-party destination when classifying an Epic feed entry.
+        if (epic && url.origin() != origin)
+            || is_steam_store(url.as_str())
+            || giveaways::is_runner_page(url.as_str())
+        {
             return Ok(url.into());
         }
     }
@@ -922,6 +970,14 @@ fn gamerpower(
         }
         let platforms: Vec<&str> = g.platforms.split(',').map(str::trim).collect();
         let on_steam = platforms.contains(&"Steam");
+        let epic = !on_steam && platforms.contains(&"Epic Games Store");
+        if epic
+            && (!g.offer_type.eq_ignore_ascii_case("game")
+                || !platforms.contains(&"PC")
+                || sites::parse_iso_utc(&g.end_date).is_some_and(|end| end <= now_unix))
+        {
+            continue;
+        }
         if !on_steam {
             if !platforms.contains(&"PC")
                 || platforms.iter().any(|p| GAMERPOWER_NOT_STEAM.contains(p))
@@ -936,7 +992,7 @@ fn gamerpower(
             }
         }
         let url = match resolve_gamerpower_route(routes, &g.open_giveaway_url, now_unix, |open| {
-            gamerpower_landing(http, open)
+            gamerpower_landing(http, open, epic)
         }) {
             Ok(url) => url,
             Err(e) => {
@@ -944,6 +1000,38 @@ fn gamerpower(
                 continue;
             }
         };
+        if epic {
+            let Some(slug) = epic_product_slug(&url) else {
+                continue;
+            };
+            let epic_id = format!("epic:{slug}");
+            if known.contains(&epic_id) || out.iter().any(|f: &Found| f.id == epic_id) {
+                continue;
+            }
+            let page = format!("https://store.epicgames.com/en-US/p/{slug}");
+            out.push(Found {
+                id: epic_id,
+                source: "GamerPower",
+                title: g.title.clone(),
+                url: page.clone(),
+                claim_url: Some(page),
+                ends: (!g.end_date.is_empty() && g.end_date != "N/A").then_some(g.end_date.clone()),
+                licenses: Vec::new(),
+                keys: Vec::new(),
+                offer_type: g.offer_type.clone(),
+                description: g.description.clone(),
+                instructions: g.instructions.clone(),
+                text: String::new(),
+                from_giveaway_list: true,
+                pre_status: Some((
+                    Status::Tracking,
+                    "Epic 무료 경품 · 브라우저 러너 대기".into(),
+                )),
+                dungeonloot_claim: false,
+                origin: Origin::Post(id),
+            });
+            continue;
+        }
         // Only a Steam store page can be claimed directly here.
         let licenses = if is_steam_store(&url) {
             licenses_in(&url)
@@ -2951,7 +3039,7 @@ fn keyjoker_page(canonical: &str) -> bool {
 const EPIC_OWNER_STEPS: [&str; 2] = ["checkout captcha", "Epic showed a bot check"];
 
 fn epic_store_page(link: &str) -> bool {
-    link.starts_with("https://store.epicgames.com/") && link.contains("p/")
+    epic_product_slug(link).is_some()
 }
 
 /// Pages taskbot visits on its timer, as its `site` names them.
@@ -2991,6 +3079,20 @@ fn revisited(o: &Offer, link: &str, row: Option<&TaskbotResult>) -> bool {
 fn sort_owner_list(state: &mut State, runner: &HashMap<String, TaskbotResult>) {
     for o in &mut state.offers {
         let link = runner_key(o.claim_url.as_deref().unwrap_or(&o.url));
+        if o.source == "GamerPower"
+            && o.id.starts_with("epic:")
+            && epic_store_page(&link)
+            && o.ends
+                .as_deref()
+                .and_then(sites::parse_iso_utc)
+                .is_some_and(|end| end <= now())
+        {
+            if in_play(o.status) {
+                o.status = Status::Failed;
+                o.signin_site = None;
+            }
+            continue;
+        }
         if retry_pending(&state.runner_retries, &link).is_some() {
             continue;
         }
@@ -3188,6 +3290,9 @@ fn normalize_url(url: &str) -> String {
 /// The key a runner row and an offer share: a runner giveaway page in its listed form (no `www.`,
 /// no query, SweepWidget's `/c/` as `/view/`), any other link normalized.
 fn runner_key(url: &str) -> String {
+    if let Some(slug) = epic_product_slug(url) {
+        return format!("https://store.epicgames.com/en-US/p/{slug}");
+    }
     giveaways::page_of(url).map_or_else(|| normalize_url(url), |page| normalize_url(&page))
 }
 
@@ -9659,6 +9764,135 @@ mod tests {
         let steam = by_id("gamerpower:6");
         assert_eq!(steam.licenses, ["a/10"]);
         assert!(matches!(steam.origin, Origin::Listing));
+    }
+
+    #[test]
+    fn gamerpower_epic_pc_product_queues_one_canonical_offer_without_fetching_epic() {
+        let (base, log) = fake_http::serve(|_, target, _| match target {
+            "/open/desktop" => (
+                302,
+                "https://store.epicgames.com/p/sample-game?ref=feed".into(),
+            ),
+            "/open/duplicate" => (
+                302,
+                "https://store.epicgames.com/ko-KR/p/sample-game/".into(),
+            ),
+            "/open/collection" => (
+                302,
+                "https://store.epicgames.com/sales-and-specials/epic-extras".into(),
+            ),
+            "/open/other" => (
+                302,
+                "https://na.alienwarearena.com/ucf/show/1/example".into(),
+            ),
+            _ => (404, String::new()),
+        });
+        let pc = "PC, Epic Games Store";
+        let mut desktop = gp(&base, 11, "Sample Game", pc, "desktop");
+        desktop.end_date = "2099-01-03 23:59:00".into();
+        let mut expired = gp(&base, 16, "Expired", pc, "expired");
+        expired.end_date = "2020-01-01 23:59:00".into();
+        let mut inactive = gp(&base, 17, "Inactive", pc, "inactive");
+        inactive.status = "Expired".into();
+        let mut loot = gp(&base, 18, "Loot", pc, "loot");
+        loot.offer_type = "Loot".into();
+        let list = [
+            desktop,
+            gp(&base, 12, "Same game", pc, "duplicate"),
+            gp(&base, 13, "Collection", pc, "collection"),
+            gp(&base, 14, "External", pc, "other"),
+            gp(
+                &base,
+                15,
+                "Mobile",
+                "Epic Games Store, Android, iOS",
+                "mobile",
+            ),
+            expired,
+            inactive,
+            loot,
+            gp(
+                &base,
+                19,
+                "Excluded",
+                "PC, Epic Games Store, DRM-Free",
+                "excluded",
+            ),
+        ];
+        let mut routes = HashMap::new();
+        let run = |known: &HashSet<String>, routes: &mut HashMap<_, _>| {
+            gamerpower(
+                &no_redirects(),
+                &list,
+                known,
+                &BTreeSet::new(),
+                routes,
+                1_700_000_000,
+                15,
+            )
+        };
+        let (found, errors) = run(&HashSet::new(), &mut routes);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            requested(&log),
+            [
+                "/open/desktop",
+                "/open/duplicate",
+                "/open/collection",
+                "/open/other"
+            ]
+        );
+        let found = queue_runner_pages(&mut State::default(), found, &all_sites());
+        let [f] = found.as_slice() else {
+            panic!("expected one desktop listing");
+        };
+        assert_eq!(f.id, "epic:sample-game");
+        assert_eq!(
+            f.claim_url.as_deref(),
+            Some("https://store.epicgames.com/en-US/p/sample-game")
+        );
+        assert_eq!(f.ends.as_deref(), Some("2099-01-03 23:59:00"));
+        assert_eq!(
+            f.pre_status.as_ref().map(|(status, _)| *status),
+            Some(Status::Tracking)
+        );
+        assert!(f.licenses.is_empty() && f.keys.is_empty());
+        let (again, errors) = run(&HashSet::from([f.id.clone()]), &mut routes);
+        assert!(errors.is_empty() && again.is_empty());
+        assert_eq!(requested(&log).len(), 4);
+    }
+
+    #[test]
+    fn gamerpower_epic_and_weekly_links_share_offer_and_runner_identity() {
+        let plain = "https://store.epicgames.com/p/sample-game?ref=feed";
+        let weekly = "https://store.epicgames.com/en-US/p/sample-game";
+        let localized = "https://store.epicgames.com/ko-KR/p/sample-game/#section";
+        assert_eq!(runner_key(plain), runner_key(weekly));
+        assert_eq!(runner_key(localized), runner_key(weekly));
+        for bad in [
+            "https://store.epicgames.com/sales-and-specials/epic-extras",
+            "https://store.epicgames.com/en-US/p/",
+            "https://store.epicgames.com/en-US/p/game/other",
+            "https://store.epicgames.com.example.invalid/p/game",
+            "http://store.epicgames.com/p/game",
+            "https://store.epicgames.com:444/p/game",
+        ] {
+            assert!(!epic_store_page(bad), "{bad}");
+        }
+        let mut from_feed = runner_offer("epic:sample-game", plain, Status::Tracking);
+        from_feed.source = "GamerPower".into();
+        from_feed.ends = Some("2020-01-01 23:59:00".into());
+        let from_weekly = runner_offer("epic:sample-game", weekly, Status::Owned);
+        assert!(dedup_compatible(&from_feed, &from_weekly));
+        let mut state = State {
+            offers: vec![from_feed],
+            ..State::default()
+        };
+        sort_owner_list(&mut state, &HashMap::new());
+        assert_eq!(state.offers[0].status, Status::Failed);
+        record(&mut state, from_weekly);
+        assert_eq!(state.offers.len(), 1);
+        assert_eq!(state.offers[0].status, Status::Owned);
     }
 
     #[test]
