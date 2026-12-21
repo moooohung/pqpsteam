@@ -2721,6 +2721,17 @@ fn settle_alienware(
     Ok(())
 }
 
+/// The event number of a givee.club event link (`/en/event/<n>`).
+fn givee_event(url: &str) -> Option<&str> {
+    let n = url
+        .strip_prefix("https://givee.club/")?
+        .split_once("/event/")?
+        .1
+        .split(['/', '?', '#'])
+        .next()?;
+    (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then_some(n)
+}
+
 /// The giveaway code of a SteamGifts giveaway link (`/giveaway/<code>/<slug>`).
 fn steamgifts_code(url: &str) -> Option<&str> {
     let code = url
@@ -2869,6 +2880,21 @@ fn merge_taskbot(
                     r.url.clone(),
                     Status::NeedsYou,
                     "SteamGifts 당첨 키".into(),
+                ));
+            }
+        }
+        // A givee raffle is drawn after its event leaves the list, which drops its offer, so the
+        // won key comes back to an offer of its own.
+        if let (Some(_), Some(event)) = (&r.key, givee_event(&r.url)) {
+            let id = format!("givee:{event}");
+            if !state.offers.iter().any(|o| o.id == id) {
+                state.offers.push(Offer::new(
+                    id,
+                    "Givee.Club",
+                    format!("Givee event {event}"),
+                    r.url.clone(),
+                    Status::NeedsYou,
+                    String::new(),
                 ));
             }
         }
@@ -7213,6 +7239,29 @@ mod tests {
         let mut quiet = State::default();
         merge_results("sg-pass", pass, &asf_at("http://127.0.0.1:9"), &mut quiet);
         assert!(quiet.offers.is_empty());
+    }
+
+    #[test]
+    fn a_givee_key_won_after_its_event_left_the_list_is_redeemed() {
+        // givee events 1531 and 1533 (2026-12-21): drawn after the list dropped their offers.
+        let won = json!([{ "url": "https://givee.club/en/event/1531", "status": "claimed", "key": "Q7RZK-4M2PX-9WBTD", "detail": "raffle won", "at": 1 }]).to_string();
+        let mut state = State::default();
+        merge_results("givee", &won, &fake_asf(Some("OK")), &mut state);
+        merge_results("givee-again", &won, &fake_asf(Some("OK")), &mut state);
+        assert_eq!(state.offers.len(), 1);
+        let o = &state.offers[0];
+        assert_eq!(
+            (o.id.as_str(), o.source.as_str(), o.status),
+            ("givee:1531", "Givee.Club", Status::Claimed)
+        );
+        assert_eq!(o.keys, [mask("Q7RZK-4M2PX-9WBTD")]);
+
+        let entered = r#"[{"url":"https://givee.club/en/event/1549","status":"entered","detail":"entered","at":1}]"#;
+        let mut quiet = State::default();
+        merge_results("givee-entered", entered, &asf_at("http://127.0.0.1:9"), &mut quiet);
+        assert!(quiet.offers.is_empty());
+        assert_eq!(givee_event("https://givee.club/en/event/1533?x=1"), Some("1533"));
+        assert_eq!(givee_event("https://evil.example/givee.club/en/event/1"), None);
     }
 
     #[test]
