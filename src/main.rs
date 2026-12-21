@@ -312,12 +312,17 @@ fn clear_signins(state: &mut State, stores: &settings::Stores, ali_skipped: bool
     });
 }
 
-/// A store's latest word on an offer replaces the earlier one; its first sighting stays.
+/// A store's latest word on an offer replaces the earlier one; its first sighting stays, and so
+/// does a notice the owner already got for a step that still waits on them.
 fn record(state: &mut State, mut offer: Offer) {
     println!("{}: {:?} {}", offer.id, offer.status, offer.title);
     match state.offers.iter_mut().find(|o| o.id == offer.id) {
         Some(old) => {
             offer.first_seen = old.first_seen;
+            if offer.status == Status::NeedsYou && old.notified_at.is_some() {
+                offer.notified_at = old.notified_at;
+                offer.status = Status::Notified;
+            }
             *old = offer;
         }
         None => state.offers.push(offer),
@@ -5522,6 +5527,35 @@ pub(crate) mod fake_http {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_store_asking_again_for_a_step_the_owner_was_told_about_sends_no_second_notice() {
+        let waiting = || {
+            Offer::new(
+                "epic:graveyard-keeper-fa5116".into(),
+                "Epic Games",
+                "Graveyard Keeper".into(),
+                "https://store.epicgames.com/en-US/p/graveyard-keeper-fa5116".into(),
+                Status::NeedsYou,
+                "checkout".into(),
+            )
+        };
+        let mut state = State::default();
+        record(&mut state, waiting());
+        assert_eq!(state.offers[0].status, Status::NeedsYou);
+        state.offers[0].status = Status::Notified;
+        state.offers[0].notified_at = Some(100);
+
+        record(&mut state, waiting());
+        assert_eq!(state.offers.len(), 1);
+        assert_eq!(state.offers[0].status, Status::Notified);
+        assert_eq!(state.offers[0].notified_at, Some(100));
+
+        let mut claimed = waiting();
+        claimed.status = Status::Claimed;
+        record(&mut state, claimed);
+        assert_eq!(state.offers[0].status, Status::Claimed);
+    }
 
     fn limits() -> settings::Limits {
         settings::Settings::default().limits
