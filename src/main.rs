@@ -952,15 +952,25 @@ fn gamerpower_landing(http: &reqwest::blocking::Client, open: &str, epic: bool) 
 /// the others, listed only when they lead to a runner page, share a budget of `max_threads` opens
 /// a run. A landing page is cached in `routes` for `ROUTE_CACHE_TTL_SECS`, and a cached one opens
 /// nothing. `http` must not follow redirects.
+struct GamerPowerPass {
+    now_unix: u64,
+    max_threads: usize,
+    epic_enabled: bool,
+}
+
 fn gamerpower(
     http: &reqwest::blocking::Client,
     list: &[GamerPower],
     known: &HashSet<String>,
     seen: &BTreeSet<String>,
     routes: &mut HashMap<String, CachedRoute>,
-    now_unix: u64,
-    max_threads: usize,
+    pass: GamerPowerPass,
 ) -> (Vec<Found>, Vec<String>) {
+    let GamerPowerPass {
+        now_unix,
+        max_threads,
+        epic_enabled,
+    } = pass;
     let (mut out, mut errors) = (Vec::new(), Vec::new());
     let mut off_steam_opened = 0;
     for g in list {
@@ -972,7 +982,8 @@ fn gamerpower(
         let on_steam = platforms.contains(&"Steam");
         let epic = !on_steam && platforms.contains(&"Epic Games Store");
         if epic
-            && (!g.offer_type.eq_ignore_ascii_case("game")
+            && (!epic_enabled
+                || !g.offer_type.eq_ignore_ascii_case("game")
                 || !platforms.contains(&"PC")
                 || sites::parse_iso_utc(&g.end_date).is_some_and(|end| end <= now_unix))
         {
@@ -4431,8 +4442,11 @@ fn main() -> Result<()> {
                 &known,
                 &state.seen_threads,
                 &mut state.gamerpower_routes,
-                run_now,
-                limits.max_threads_per_run,
+                GamerPowerPass {
+                    now_unix: run_now,
+                    max_threads: limits.max_threads_per_run,
+                    epic_enabled: settings.stores.epic,
+                },
             );
             found.extend(gp_found);
             errors.extend(gp_errors);
@@ -9732,8 +9746,11 @@ mod tests {
             &HashSet::new(),
             &seen,
             &mut HashMap::new(),
-            1_700_000_000,
-            limits().max_threads_per_run,
+            GamerPowerPass {
+                now_unix: 1_700_000_000,
+                max_threads: limits().max_threads_per_run,
+                epic_enabled: true,
+            },
         );
         assert!(errors.is_empty(), "{errors:?}");
         let queued = queue_runner_pages(&mut State::default(), found, &all_sites());
@@ -9764,6 +9781,46 @@ mod tests {
         let steam = by_id("gamerpower:6");
         assert_eq!(steam.licenses, ["a/10"]);
         assert!(matches!(steam.origin, Origin::Listing));
+    }
+
+    #[test]
+    fn gamerpower_disabled_epic_does_not_resolve_or_queue_the_product() {
+        let (base, log) = fake_http::serve(|_, target, _| match target {
+            "/open/epic" => (302, "https://store.epicgames.com/p/test-game".into()),
+            "/open/steam" => (302, "https://store.steampowered.com/app/570/".into()),
+            _ => (404, String::new()),
+        });
+        let list = [
+            gp(&base, 31, "Epic game", "PC, Epic Games Store", "epic"),
+            gp(&base, 32, "Steam game", "PC, Steam", "steam"),
+        ];
+        let run = |epic_enabled| {
+            gamerpower(
+                &no_redirects(),
+                &list,
+                &HashSet::new(),
+                &BTreeSet::new(),
+                &mut HashMap::new(),
+                GamerPowerPass {
+                    now_unix: 1_700_000_000,
+                    max_threads: 15,
+                    epic_enabled,
+                },
+            )
+        };
+
+        let (off, errors) = run(false);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(requested(&log), ["/open/steam"]);
+        assert_eq!(
+            off.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(),
+            ["gamerpower:32"]
+        );
+
+        let (on, errors) = run(true);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(on.iter().any(|f| f.id == "epic:test-game"));
+        assert!(on.iter().any(|f| f.id == "gamerpower:32"));
     }
 
     #[test]
@@ -9827,8 +9884,11 @@ mod tests {
                 known,
                 &BTreeSet::new(),
                 routes,
-                1_700_000_000,
-                15,
+                GamerPowerPass {
+                    now_unix: 1_700_000_000,
+                    max_threads: 15,
+                    epic_enabled: true,
+                },
             )
         };
         let (found, errors) = run(&HashSet::new(), &mut routes);
@@ -9917,8 +9977,11 @@ mod tests {
             &HashSet::new(),
             &BTreeSet::new(),
             &mut HashMap::new(),
-            1_700_000_000,
-            limits().max_threads_per_run,
+            GamerPowerPass {
+                now_unix: 1_700_000_000,
+                max_threads: limits().max_threads_per_run,
+                epic_enabled: true,
+            },
         );
         assert!(found.is_empty());
         assert_eq!(errors.len(), 2, "{errors:?}");
@@ -9929,8 +9992,11 @@ mod tests {
             &HashSet::new(),
             &BTreeSet::new(),
             &mut HashMap::new(),
-            1_700_000_000,
-            limits().max_threads_per_run,
+            GamerPowerPass {
+                now_unix: 1_700_000_000,
+                max_threads: limits().max_threads_per_run,
+                epic_enabled: true,
+            },
         );
         assert_eq!(
             found
@@ -9956,8 +10022,11 @@ mod tests {
             &HashSet::new(),
             &BTreeSet::new(),
             &mut HashMap::new(),
-            1_700_000_000,
-            limits().max_threads_per_run,
+            GamerPowerPass {
+                now_unix: 1_700_000_000,
+                max_threads: limits().max_threads_per_run,
+                epic_enabled: true,
+            },
         );
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(found[0].url, "https://store.steampowered.com/app/10/");
@@ -9988,8 +10057,11 @@ mod tests {
             &HashSet::new(),
             &BTreeSet::new(),
             &mut HashMap::new(),
-            1_700_000_000,
-            limits().max_threads_per_run,
+            GamerPowerPass {
+                now_unix: 1_700_000_000,
+                max_threads: limits().max_threads_per_run,
+                epic_enabled: true,
+            },
         );
         assert!(errors.is_empty(), "{errors:?}");
         // Links inside a redirect's query are no landing: the chain goes on past them, and the
@@ -10026,8 +10098,11 @@ mod tests {
             &HashSet::new(),
             &BTreeSet::new(),
             &mut HashMap::new(),
-            1_700_000_000,
-            limits().max_threads_per_run,
+            GamerPowerPass {
+                now_unix: 1_700_000_000,
+                max_threads: limits().max_threads_per_run,
+                epic_enabled: true,
+            },
         );
         let opened = requested(&log);
         assert_eq!(
@@ -10065,8 +10140,11 @@ mod tests {
             &HashSet::new(),
             &BTreeSet::new(),
             &mut routes,
-            t0 + 86_400,
-            limits().max_threads_per_run,
+            GamerPowerPass {
+                now_unix: t0 + 86_400,
+                max_threads: limits().max_threads_per_run,
+                epic_enabled: true,
+            },
         );
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(found.len(), limits().max_threads_per_run + 1);
