@@ -372,6 +372,17 @@ pub struct Epic {
     account: String,
 }
 
+/// Epic's launcher refuses to order the 2026 holiday giveaways (My Time at Sandrock, PlateUp!,
+/// Graveyard Keeper from 2026-12-18) with this code, while their store pages offer Get.
+const LAUNCHER_REFUSED: &str =
+    "errors.com.epicgames.ecommerce.orderprocessor.invalid_offers_code_redemption_only";
+
+/// What a launcher order Epic answered with an error says about the offer: one the launcher may
+/// not order is left to the store page's own checkout, as a `CHECKOUT` answer is.
+fn refused_order(code: &str) -> Option<Claim> {
+    (code == LAUNCHER_REFUSED).then_some(Claim::Checkout)
+}
+
 fn error_code(resp: reqwest::blocking::Response) -> String {
     let status = resp.status();
     resp.json::<EpicError>()
@@ -643,7 +654,11 @@ impl Epic {
             .send()?;
         let status = resp.status();
         if !status.is_success() {
-            bail!("quickPurchase {status}: {}", error_code(resp));
+            let code = error_code(resp);
+            if let Some(claim) = refused_order(&code) {
+                return Ok(claim);
+            }
+            bail!("quickPurchase {status}: {code}");
         }
         let answer: Value = resp.json()?;
         let outcome = answer["quickPurchaseStatus"]
@@ -759,6 +774,18 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn a_free_game_the_launcher_may_not_order_goes_to_the_web_checkout() {
+        assert_eq!(refused_order(LAUNCHER_REFUSED), Some(Claim::Checkout));
+        for other in [
+            "errors.com.epicgames.ecommerce.orderprocessor.region_blocked",
+            "HTTP 400 Bad Request",
+            "",
+        ] {
+            assert_eq!(refused_order(other), None, "{other}");
+        }
+    }
 
     fn basic(client: (&str, &str)) -> String {
         let req = reqwest::blocking::Client::new()
