@@ -356,6 +356,13 @@ fn recorded_needs(file: &File) -> BTreeMap<&str, Vec<Need>> {
     for (name, links) in file.autotask.iter().chain(file.autotask_curators.iter()) {
         let needs = records.entry(name).or_default();
         needs.extend(links.iter().map(|link| {
+            // A link that names no target keeps its address, as the runner's own needs do.
+            let Some(target) = target_of_link(link) else {
+                return Need {
+                    kind: "unknown".into(),
+                    target: link.clone(),
+                };
+            };
             Need {
                 kind: if link.contains("/curator/") {
                     "follow_curator"
@@ -365,7 +372,7 @@ fn recorded_needs(file: &File) -> BTreeMap<&str, Vec<Need>> {
                     "join_group"
                 }
                 .into(),
-                target: target_of_link(link).unwrap_or_default(),
+                target,
             }
         }));
     }
@@ -1540,6 +1547,11 @@ mod tests {
         f.needs.insert(
             "gasTasks-2104".into(),
             vec![need("unknown", "https://store.steampowered.com/curators/")],
+        );
+        // auto-task's list holds the same link as the need made from it.
+        f.autotask_curators.insert(
+            "gasTasks-2104".into(),
+            vec!["https://store.steampowered.com/curators/".into()],
         );
         f.needs
             .insert(page.into(), vec![need("follow_curator", "333")]);
