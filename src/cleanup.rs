@@ -10,6 +10,7 @@ use std::path::Path;
 /// giveaway.su warns that removing a wishlist entry within 7 days can bar future giveaways.
 const UNDO_DELAY_SECS: u64 = 7 * 24 * 60 * 60;
 const MAX_AGE_SECS: u64 = 45 * 60;
+const CURATOR_DIRECTORY: &str = "https://store.steampowered.com/curators";
 
 #[derive(Deserialize, Serialize, Default)]
 struct File {
@@ -639,6 +640,12 @@ fn plan_with_options(
     let mut unknown_running_needs = false;
     let mut unknown_running_records = BTreeSet::new();
     let mut unresolved_group_needs = false;
+    let records = recorded_needs(file);
+    let names_curators: BTreeSet<String> = records
+        .iter()
+        .filter(|(_, needs)| needs.iter().any(|need| need.kind == "follow_curator"))
+        .filter_map(|(name, _)| giveaway_of_record(name))
+        .collect();
     // Each giveaway's own Steam tasks: an action is undone only for a target its giveaway named.
     let mut needs_of: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
     let mut add_needs = |name: &str, needs: &[Need]| -> Result<()> {
@@ -666,7 +673,13 @@ fn plan_with_options(
                 }
                 // Only a giveaway something still works on can lose a curator its tasks followed;
                 // one left open with no offer and no revisit is never finished by anyone.
-                if lifecycle == Lifecycle::Running {
+                // A group is no curator, and Steam sends a deleted curator's page to the curator
+                // directory, which adds nothing to the curators the giveaway's records name.
+                let no_curator = need.target.starts_with("/groups/")
+                    || need.target.starts_with("/gid/")
+                    || (need.target.trim_end_matches('/') == CURATOR_DIRECTORY
+                        && names_curators.contains(&giveaway));
+                if lifecycle == Lifecycle::Running && !no_curator {
                     unknown_running_needs = true;
                     unknown_running_records.insert(giveaway.clone());
                 }
@@ -686,7 +699,7 @@ fn plan_with_options(
         }
         Ok(())
     };
-    for (name, needs) in recorded_needs(file) {
+    for (name, needs) in records {
         add_needs(name, &needs)?;
     }
     for entry in &file.steamgifts {
@@ -1503,6 +1516,52 @@ mod tests {
                 .leave
                 .is_empty()
         );
+    }
+
+    // On 2026-12-22 two unread KeyJoker groups and 2104's curator directory link stopped every
+    // sweep while the account sat at Steam's 100 curators.
+    #[test]
+    fn a_worked_giveaway_s_unread_group_or_deleted_curator_does_not_block_the_sweep() {
+        let keyjoker = "https://keyjoker.com/giveaways/baston-3862070";
+        let page = "https://giveaway.su/giveaway/view/2104";
+        let need = |kind: &str, target: &str| Need {
+            kind: kind.into(),
+            target: target.into(),
+        };
+        let mut f: File =
+            serde_json::from_str(include_str!("../testdata/steam-groups-curators.json")).unwrap();
+        f.needs.insert(
+            "https://www.keyjoker.com/giveaways/baston-3862070".into(),
+            vec![
+                need("unknown", "/groups/CritBerry"),
+                need("wishlist", "4815320"),
+            ],
+        );
+        f.needs.insert(
+            "gasTasks-2104".into(),
+            vec![need("unknown", "https://store.steampowered.com/curators/")],
+        );
+        f.needs
+            .insert(page.into(), vec![need("follow_curator", "333")]);
+        let st = offers(vec![
+            offer("https://giveaway.su/giveaway/view/1504", Status::Claimed),
+            offer("https://giveaway.su/giveaway/view/2075", Status::Claimed),
+            offer(keyjoker, Status::Tracking),
+            offer(page, Status::Tracking),
+        ]);
+        let rows = HashMap::new();
+        let swept = classify_curators(&f, &st, &rows, 604810);
+        assert_eq!(swept.sweep_blocked, None);
+        assert!(swept.unfollow.contains("444"));
+        assert_eq!(swept.curators["333"], CuratorDisposition::KeepActive);
+
+        // An unread store page may be a curator's.
+        f.needs
+            .get_mut("https://www.keyjoker.com/giveaways/baston-3862070")
+            .unwrap()
+            .push(need("unknown", "555"));
+        let blocked = classify_curators(&f, &st, &rows, 604810);
+        assert_eq!(blocked.sweep_blocked, Some("unknown_running_needs"));
     }
 
     #[test]
